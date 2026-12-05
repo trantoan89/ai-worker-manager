@@ -293,7 +293,10 @@ Rules:
 - Notification (`notify`, default on; `src/notify.ts`): the daemon notifies once per message to `human` when it prints it, including `system` messages about failures.
   - On Windows it starts a hidden Windows PowerShell 5.1 process that shows a toast through WinRT (title `AI Worker Manager - from <sender>`, the first 200 characters of the body) and beeps. Other platforms: nothing yet.
   - The PowerShell script is a fixed constant (`-EncodedCommand`). The title and body reach it only through the `AWM_NOTIFY_TITLE` / `AWM_NOTIFY_BODY` environment variables and are XML-escaped inside the script, so message text is never part of a command line or of code.
-  - Fire-and-forget: the scheduler never waits for it, and a failure (spawn error, non-zero exit, 30 s timeout) is logged as one line and otherwise ignored.
+  - Before that, one sanitizer (`toastFields`, behind both `toastText` and the summary toast's `summaryToastText`) removes the characters XML 1.0 does not allow (C0 controls other than tab, LF and CR; lone UTF-16 surrogates; U+FFFE, U+FFFF), then cuts the body. Emoji (valid surrogate pairs) are kept.
+  - Burst limit: at most 2 toast processes run at once. A notification arriving while both are running starts no process and is held as pending (count and distinct senders). When a slot frees, a single pending notification is shown as usual; two or more become one summary toast (`AI Worker Manager - N more messages`, body `from coder, reviewer`), and pending is cleared.
+  - A slot is freed exactly once: when the process closes or errors, when spawn throws, or after our own 30 s timer, which tries to kill the process and frees the slot even if the kill fails or the process ignores it.
+  - Fire-and-forget: the scheduler never waits for it, and a failure (spawn error, non-zero exit, timeout) is logged as one line and otherwise ignored.
 - The human starts work by sending a message to a worker, for example `awm send --to planner "..."`.
 - Messages from the human are delivered like any others, with `from = human`.
 
