@@ -90,4 +90,4 @@ Measured with Agent SDK 0.3.337 and Claude Code 2.1.337 on Windows. Details are 
 - `close()` does **not** kill background shells; they keep running as orphans. Call `stopTask` before closing (`WorkerSession.stopBackgroundTasks`).
 - `session_state_changed` is in the types but was never emitted, so don't depend on it.
 - Transcript cleanup (`cleanupPeriodDays`) ages files by **mtime** and also runs in SDK sessions. A missing transcript on resume makes the manager start a fresh session seeded from the worker's notes file.
-- `claude --resume <id>` on an SDK-created session keeps the same session id. That is what makes `awm attach`/`detach` work.
+- `claude --resume <id>` on an SDK-created session keeps the same session id, both with `-p` and interactively (checked by hand). That is what makes `awm attach`/`detach` work. Spend during an attach shows up in the worker's next manager turn, because `total_cost_usd` continues from the transcript.
