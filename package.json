@@ -1,0 +1,27 @@
+{
+  "name": "ai_worker_manager",
+  "version": "1.0.0",
+  "description": "Run a team of Claude Agent SDK workers under resource and context limits",
+  "main": "src/cli.ts",
+  "scripts": {
+    "awm": "node --no-warnings src/cli.ts",
+    "typecheck": "tsc -p .",
+    "probe": "node --no-warnings probe/sdk-probe.ts"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "^0.3.337",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
+  },
+  "bin": {
+    "awm": "bin/awm"
+  }
+}

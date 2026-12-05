@@ -1,0 +1,4 @@
+.probe/
+.awm/
+node_modules/
+/awm.config.json

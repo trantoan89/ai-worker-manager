@@ -1,0 +1,47 @@
+# AI Worker Manager
+
+Runs a team of Claude Agent SDK workers on one machine, with at most `M` sessions open at once. Workers talk to each other only through inboxes. The manager closes idle sessions, resumes them when they get mail, and compacts their context at the right moment for the prompt cache. See [DESIGN.md](DESIGN.md).
+
+## Requirements
+
+- Node.js 24 or newer. TypeScript and SQLite run natively, so there is no build step.
+- A working Claude Code login. By default, workers copy `apiKeyHelper` and `env.ANTHROPIC_BASE_URL` from `~/.claude/settings.json`. Everything else in your user settings, including hooks and permission mode, is **not** given to workers.
+
+## Setup
+
+```sh
+npm install
+cp awm.config.example.json awm.config.json   # then edit the workers
+```
+
+Each worker has a `name` (its address), a `role`, a `workdir`, and optionally `model`, `effort`, `instructions`, `allowedTools`, `disallowedTools` and `notes`. Workers run with `permissionMode: "dontAsk"`, so anything not in `allowedTools` is denied, never asked.
+
+Add `bin/` to your PATH, or call `bin/awm` (bash) or `bin\awm.cmd` (cmd/PowerShell) directly. `AWM_CONFIG` selects another config file.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `awm start` | Run the scheduler daemon in the foreground. Stop it with Ctrl+C or `awm stop`. |
+| `awm send --to <worker> "text"` | Send a message as the human (`--reply-to <id>` to answer one). |
+| `awm status` | Each worker's state, inbox size, context size, cache warmth and background tasks. |
+| `awm inbox [--peek]` | Read messages addressed to you (marks them read). |
+| `awm log [<worker>] [--thread <id>] [-n 30]` | Message history. |
+| `awm events [<worker>] [-n 40]` | Manager event log: open, close, deliver, compact, failures. |
+| `awm attach <worker> [--interrupt]` | Take over a worker's session. Prints the `claude --resume` command to run. |
+| `awm detach <worker>` | Give the worker back to the manager. |
+
+Workers send messages with their `send_message` tool. Detached jobs started by a worker report back with `awm send --to <worker> "..."`. The sender is taken from the worker's environment.
+
+## Development
+
+```sh
+npm run typecheck
+npm run probe -- all     # SDK behaviour checks (DESIGN.md §16.4); makes a few real API calls
+```
+
+`examples/smoke/awm.config.json` is a two-worker smoke-test setup (`M=1`, 60 s cache lifetime, isolated `CLAUDE_CONFIG_DIR`; its data goes to the gitignored `.probe/smoke/`):
+
+```sh
+AWM_CONFIG=examples/smoke/awm.config.json bin/awm start
+```

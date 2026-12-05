@@ -1,0 +1,174 @@
+import { query, type Options, type Query, type SDKResultMessage, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import { setTimeout as sleep } from "node:timers/promises";
+
+/** Async input stream for streaming-input mode. */
+class Inbox implements AsyncIterable<SDKUserMessage> {
+  private q: SDKUserMessage[] = [];
+  private wake?: () => void;
+  private done = false;
+
+  push(text: string) {
+    this.q.push({ type: "user", message: { role: "user", content: text }, parent_tool_use_id: null });
+    this.wake?.();
+  }
+
+  end() {
+    this.done = true;
+    this.wake?.();
+  }
+
+  async *[Symbol.asyncIterator]() {
+    for (;;) {
+      while (this.q.length) yield this.q.shift()!;
+      if (this.done) return;
+      await new Promise<void>((r) => (this.wake = r));
+      this.wake = undefined;
+    }
+  }
+}
+
+export interface SessionHooks {
+  /** A turn started (each turn begins with a system/init message), prompted or not. */
+  onTurnStart(): void;
+  onResult(r: SDKResultMessage): void;
+  onCompact(trigger: "manual" | "auto", preTokens: number): void;
+  onBackgroundTasks(count: number): void;
+  /** The stream ended. `closing` is true when close() was called. */
+  onEnded(closing: boolean, error: unknown): void;
+}
+
+/** One live Agent SDK session in streaming-input mode (DESIGN.md §15.1). */
+export class WorkerSession {
+  private readonly q: Query;
+  private readonly inbox = new Inbox();
+  private readonly hooks: SessionHooks;
+  private resultWaiters = new Set<(r: SDKResultMessage | null) => void>();
+  private closing = false;
+
+  sessionId: string | undefined;
+  lastApiTime: number | undefined;
+  lastUsageTokens: number | undefined;
+  bgTasks: { task_id: string; description: string }[] = [];
+  ended = false;
+  readonly stderr: string[] = [];
+
+  constructor(options: Options, hooks: SessionHooks) {
+    this.hooks = hooks;
+    this.q = query({
+      prompt: this.inbox,
+      options: {
+        ...options,
+        stderr: (d) => {
+          this.stderr.push(d);
+          if (this.stderr.length > 50) this.stderr.shift();
+        },
+      },
+    });
+    void this.pump();
+  }
+
+  private async pump() {
+    let error: unknown;
+    try {
+      for await (const m of this.q) {
+        if (m.type === "system") {
+          if (m.subtype === "init") {
+            this.sessionId = m.session_id;
+            this.hooks.onTurnStart();
+          } else if (m.subtype === "background_tasks_changed") {
+            this.bgTasks = m.tasks.filter((t) => !t.ambient).map((t) => ({ task_id: t.task_id, description: t.description }));
+            this.hooks.onBackgroundTasks(this.bgTasks.length);
+          } else if (m.subtype === "compact_boundary") {
+            this.hooks.onCompact(m.compact_metadata.trigger, m.compact_metadata.pre_tokens);
+          }
+        } else if (m.type === "assistant") {
+          if (m.message.model !== "<synthetic>") {
+            this.lastApiTime = Date.now();
+            const u = m.message.usage;
+            if (u) {
+              this.lastUsageTokens =
+                (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.output_tokens ?? 0);
+            }
+          }
+        } else if (m.type === "result") {
+          this.sessionId = m.session_id;
+          const waiters = [...this.resultWaiters];
+          this.resultWaiters.clear();
+          waiters.forEach((w) => w(m));
+          this.hooks.onResult(m);
+        }
+      }
+    } catch (e) {
+      error = e;
+    } finally {
+      this.ended = true;
+      const waiters = [...this.resultWaiters];
+      this.resultWaiters.clear();
+      waiters.forEach((w) => w(null));
+      this.hooks.onEnded(this.closing, error);
+    }
+  }
+
+  send(text: string) {
+    this.inbox.push(text);
+  }
+
+  /** Resolves with the next result message, or null on timeout / end of stream. */
+  nextResult(timeoutMs: number): Promise<SDKResultMessage | null> {
+    if (this.ended) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const done = (r: SDKResultMessage | null) => {
+        clearTimeout(timer);
+        this.resultWaiters.delete(done);
+        resolve(r);
+      };
+      const timer = setTimeout(() => done(null), timeoutMs);
+      this.resultWaiters.add(done);
+    });
+  }
+
+  /** Current context size: getContextUsage (summary mode, no API calls), else last response usage. */
+  async contextTokens(): Promise<number | undefined> {
+    try {
+      const u = await this.q.getContextUsage({ detail: "summary" });
+      return u.totalTokens;
+    } catch {
+      return this.lastUsageTokens;
+    }
+  }
+
+  async autoCompactThreshold(): Promise<number | undefined> {
+    try {
+      return (await this.q.getContextUsage({ detail: "summary" })).autoCompactThreshold;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async interrupt() {
+    try {
+      await this.q.interrupt();
+    } catch {
+      /* already idle or ended */
+    }
+  }
+
+  /** stopTask each live background task, then wait (bounded) for the set to empty. */
+  async stopBackgroundTasks(timeoutMs = 10_000) {
+    for (const t of this.bgTasks) {
+      try {
+        await this.q.stopTask(t.task_id);
+      } catch {
+        /* ignore */
+      }
+    }
+    const until = Date.now() + timeoutMs;
+    while (this.bgTasks.length && !this.ended && Date.now() < until) await sleep(200);
+  }
+
+  close() {
+    this.closing = true;
+    this.inbox.end();
+    this.q.close();
+  }
+}

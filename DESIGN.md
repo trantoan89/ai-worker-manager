@@ -1,0 +1,474 @@
+# AI Worker Manager — Design
+
+## 1. Purpose
+
+A computer can run only a few Claude sessions at a time, and each session has a limited context window.
+AI Worker Manager runs a team of AI workers (Claude sessions) under these limits:
+
+- At most **M** sessions are open at once. The others are closed and resumed when they have work.
+- Workers talk to each other only through **inboxes**. A worker with nothing to do is closed.
+- Context size is controlled by **compaction**. Compaction is timed against the prompt-cache lifetime so it costs as little as possible.
+
+## 2. Glossary
+
+| Term | Meaning |
+|---|---|
+| Worker | A long-lived AI agent (one Claude session) with a unique name and one role. |
+| Open / Closed | Open means a live session process is running. Closed means the process has exited but its `session_id` is kept so the session can be resumed. |
+| Turn | One prompt sent to a worker plus all the work it does until it stops and waits for input. |
+| Idle time | `now - last_api_time`, where `last_api_time` is when the worker's last model request finished. |
+| Cache warm | `idle time < C - CACHE_MARGIN`. The prompt cache is still valid, so re-reading the context is cheap. |
+| Context tokens | The context size reported by the worker's last response: input + cache-read + cache-creation tokens. |
+
+## 3. Configuration
+
+| Name | Default | Meaning |
+|---|---|---|
+| `M` | 3 | Maximum number of **open** sessions (busy or idle). |
+| `C` | 5 min | Prompt-cache lifetime. |
+| `CACHE_MARGIN` | 30 s | Safety margin so decisions are not made right at the cache-expiry boundary. |
+| `W` | model's window | Context window of the model in use. |
+| `T1` | 253K | Compaction threshold when the cache is cold. |
+| `T2` | 393K | Compaction threshold when the cache is warm. |
+| `BG_HOLD_MAX` | 30 min | Longest time an idle worker is kept open because one of its in-session background shells is still running. |
+| `MAX_HOPS` | 20 | Message budget per thread before the thread is escalated to the human. |
+| `BUSY_TIMEOUT` | 60 min | A turn running longer than this is treated as stuck. |
+| `MAX_RETRIES` | 3 | Delivery attempts before a message is marked failed. |
+
+Validation at startup:
+
+- `T1 < T2`.
+- `T2` must be clearly below the worker's auto-compact point, with room for one full turn of growth. Otherwise the session compacts itself mid-turn before the manager does.
+  - Measured (§16.4): auto-compaction triggers at `autoCompactWindow − 33K` (reported as `autoCompactThreshold` by `getContextUsage()`).
+    - With `"auto"`, Opus 5.5 uses its full 1M window, so it compacts at 967K. That is far above `T2`, which is safe but much later than we want.
+    - With `500000`, it compacts at 467K, which leaves 74K of headroom above `T2 = 393K` for one turn.
+  - Workers set `autoCompactWindow` explicitly (§16). At startup the manager checks that `autoCompactThreshold > T2 + turn headroom`.
+- `T1` and `T2` above 200K require a model with a large (for example 1M-token) context window. Store the thresholds as fractions of `W` if more than one model is supported.
+
+## 4. Data model
+
+### Worker
+
+| Field | Notes |
+|---|---|
+| `name` | Unique. It is the worker's address. |
+| `role` | Short description of what this worker is responsible for. In v1, one worker per role. |
+| `system_prompt` | Role instructions, list of the other workers, messaging rules (§9). |
+| `workdir` | The worker's own git worktree or directory (§12). |
+| `notes_path` | Persistent notes/handoff file the worker maintains (§7). |
+| `session_id` | Used to resume the session after it has been closed. |
+| `state` | `CLOSED`, `STARTING`, `IDLE`, `BUSY`, `COMPACTING`, `CLOSING` or `ATTACHED` (§5). |
+| `last_api_time` | Updated after every model response. |
+| `context_tokens` | Updated after every model response. |
+| `idle_since` | When the current `IDLE` period started. |
+| `turn_started_at` | Used for `BUSY_TIMEOUT`. |
+
+### Message
+
+| Field | Notes |
+|---|---|
+| `id` | Unique. |
+| `from` | Worker name, `human`, or `system`. **Set by the manager**, never by the worker. |
+| `to` | Worker name or `human`. |
+| `time` | Set by the manager when the message is queued. |
+| `body` | Text. |
+| `reply_to` | Optional id of the message being answered. |
+| `thread_id` | Copied from `reply_to`'s thread, or a new id for a new conversation. |
+| `hops` | Number of messages so far in the thread (§10). |
+| `status` | `queued`, `in_flight`, `done` or `failed`. |
+| `attempts` | Number of delivery attempts. |
+
+An **inbox** is all messages with `to = worker` and `status = queued`, ordered by `time`.
+
+### Storage
+
+Use one SQLite database (`awm.db`) for workers and messages. Transactions give atomic inbox writes and status changes, even when several workers send messages at the same moment.
+
+## 5. Worker state machine
+
+```
+          open()               deliver()            turn ends
+ CLOSED ─────────► STARTING ─────────► BUSY ─────────────────► IDLE
+   ▲                                    ▲                       │
+   │                                    │ deliver()             │
+   │         close()                    └───────────────────────┤
+   └──────── CLOSING ◄───────────────────────────────────────────┘
+                                         (idle > C, empty inbox, no bg job)
+
+ IDLE/STARTING ──needCompact──► COMPACTING ──► (then BUSY via deliver)
+
+ IDLE/CLOSED ──awm attach──► (close SDK session) ──► ATTACHED ──awm detach──► CLOSED
+```
+
+Rules:
+
+- A prompt is sent **only** to a worker in `IDLE` or `STARTING`.
+- **Open count** is the number of workers not in `CLOSED`, and it never goes above `M`.
+  - `ATTACHED` counts as open, because the human's interactive session uses the machine just like a worker session.
+- The manager never delivers to, closes or compacts an `ATTACHED` worker (§11). Messages for it queue until it is detached.
+- If a background shell finishes and wakes the worker by itself, the worker goes `IDLE → BUSY` without being prompted (confirmed, §16.4). The manager must watch for this.
+  - It tracks state from the stream (a turn starts with a `system`/`init` message and ends with a `result`), not only from its own prompts.
+  - It never sends a prompt while that self-started turn is still running.
+- Only the scheduler changes worker state (§6). There are no independent async rules for each worker.
+
+## 6. Scheduler
+
+One loop, driven by events. It wakes on:
+
+- a message being queued,
+- a turn ending,
+- a session finishing opening, closing or compacting,
+- a background shell ending,
+- a timer tick every 15 s, which catches idle timeouts and stuck turns.
+
+```
+cacheWarm(w)   = now - w.last_api_time < C - CACHE_MARGIN
+needCompact(w) = w.context_tokens >= (cacheWarm(w) ? T2 : T1)
+hasMail(w)     = exists message to w with status = queued
+openCount      = count of workers with state != CLOSED
+
+on wake:
+  # 1. Deliver to open idle workers (they need no new slot)
+  for w in workers where state == IDLE and hasMail(w):
+      deliver(w)
+
+  # 2. Bring in closed workers with mail, oldest waiting message first
+  for w in workers where state == CLOSED and hasMail(w),
+           ordered by oldest queued message time:
+      if openCount < M:
+          open(w); deliver(w)
+      else:
+          v = the IDLE worker with longest idle time where
+                not hasMail(v) and no running bg shell
+          if v exists:
+              close(v); open(w); deliver(w)
+          else:
+              break                     # no slot; wait for next event
+
+  # 3. Close idle workers
+  for w in workers where state == IDLE and not hasMail(w)
+                     and now - w.last_api_time > C:
+      if no running bg shell
+         or now - w.idle_since > BG_HOLD_MAX:
+          close(w)
+
+  # 4. Stuck turns
+  for w in workers where state == BUSY
+                     and now - w.turn_started_at > BUSY_TIMEOUT:
+      abort turn; requeue its in_flight messages; notify human
+```
+
+### Fairness
+
+- Closed workers are served in order of their **oldest waiting message**.
+- When slots are full, the idle worker unused the longest is closed to make room (step 2).
+- Optional for later: a worker that has taken N turns in a row gives up its slot when others are waiting.
+
+## 7. Delivery and compaction
+
+```
+deliver(w):
+  msgs = all queued messages to w, ordered by time   # batch, not one at a time
+  mark msgs in_flight, attempts += 1
+  if needCompact(w):
+      w.state = COMPACTING
+      compact(w)
+  w.state = BUSY; w.turn_started_at = now
+  prompt(w, format_batch(msgs))
+  on success:
+      mark msgs done
+      update w.last_api_time, w.context_tokens
+      w.state = IDLE; w.idle_since = now
+  on failure (crash, API error, rate limit):
+      mark msgs queued again (failed if attempts > MAX_RETRIES -> notify human)
+      w.state = CLOSED or IDLE depending on session health
+      retry with exponential backoff
+```
+
+### Batch format
+
+```
+You have 2 new messages.
+
+--- message id=m41 from=planner time=2026-12-05T10:02:11Z thread=t7 reply_to=m39
+<body>
+
+--- message id=m42 from=human time=2026-12-05T10:03:40Z thread=t9
+<body>
+```
+
+### Compaction
+
+- **Why two thresholds:** compaction is itself a pass over the whole context.
+  - With a cold cache, every new prompt already pays the full uncached price, so it is worth compacting early (`T1`).
+  - With a warm cache, reading the context is cheap, so the worker can grow until `T2`.
+- **Default method:** before the prompt, send `/compact` (optionally followed by focus instructions) as an ordinary prompt and wait for its result.
+  - The SDK emits a `compact_boundary` system message when compaction happens, and the `PreCompact` hook reports `trigger = manual | auto`.
+  - Any compaction with `trigger = auto` means `T2` or `autoCompactWindow` needs tuning. Log it.
+- **Notes file:** each worker keeps `notes_path` up to date with goals, decisions, current state and open items. This keeps the important details that compaction loses.
+- **Alternative** (config `compact_mode = fresh`): above the threshold, start a **new session** and seed it with the notes file instead of compacting. This is cheaper and more predictable, but the worker must keep its notes in good shape.
+- The manager checks thresholds only before delivery. Growth during a turn is handled by the session's own auto-compaction, which is why `T2` must sit below it.
+
+## 8. Closing and background work
+
+- **Recommended pattern:** workers do not keep long jobs as in-session background shells. They run them **detached**, with output going to a log file, and when the job finishes it calls:
+  ```
+  awm send --to <self> "job <name> finished, exit=<code>, log=<path>"
+  ```
+  The worker can then be closed while the job runs and is woken by its inbox when the job finishes.
+- **Safety net:** if a worker still has an in-session background shell running, the manager keeps it open (it is not chosen as a victim in step 2) for up to `BG_HOLD_MAX` after it became idle. After that it is closed and the shell dies.
+- **The manager never prompts a worker to ask whether it can stop.** With a cold cache, that question costs a full uncached context pass, and asking it again every `C` minutes repeats the cost.
+- Closing means the session process exits and `session_id` is kept. Opening resumes from `session_id`.
+- Facts from the SDK docs and our tests (§16.4):
+  - The Bash tool's `run_in_background` works in the SDK. In unattended runs a background command has a 30-minute default limit (2 h maximum).
+  - **Detecting running shells:** the stream emits `background_tasks_changed` with the full set of live background tasks every time that set changes, so the manager just stores the latest set. `task_started` and `task_notification` (`completed`/`failed`/`stopped`) mark each task's start and end.
+  - **An idle session wakes up by itself** when a background shell finishes. It starts a new turn, which costs tokens and counts as `BUSY`.
+  - **`close()` does not kill background shells (tested on Windows).** The shell process keeps running as an orphan, and its result is lost. Background tasks are also not restored on resume; the transcript only notes that they did not finish.
+- So before closing a worker whose background-task set is not empty, the manager must do one of two things:
+  - keep the worker open (up to `BG_HOLD_MAX`), or
+  - call `stopTask(task_id)` for each task and wait for its `task_notification`, then close.
+- These findings are why detached jobs that post to the inbox are the recommended pattern.
+
+## 9. Messaging tool and worker system prompt
+
+### Tool
+
+Expose it as a custom tool (Agent SDK / MCP) named `send_message`, and also as a CLI command for detached jobs:
+
+```
+send_message(to: string, body: string, reply_to?: string) -> message_id
+awm send --to <name> [--reply-to <id>] "<body>"
+```
+
+The tool handler is not told which session called it.
+
+- The manager therefore builds **one in-process MCP server per worker**, created by `create_sdk_mcp_server` / `createSdkMcpServer`.
+- That server's handler has the worker's name built in.
+- Each worker gets only its own server, so `from` is always correct.
+
+The manager:
+
+- sets `from` (from the worker the server was built for), `time`, `thread_id` and `hops`,
+- rejects an unknown `to` with an error listing the valid names,
+- writes the message in a single transaction.
+
+### System prompt template
+
+This is set once per worker and survives compaction; it is **not** repeated in every prompt.
+
+```
+You are <name>. Your role: <role>.
+
+Other workers you can message:
+- <name>: <role>
+- ...
+- human: the person overseeing this team; message them for decisions,
+  approvals, final results, or when you are blocked.
+
+Rules:
+- To ask or tell another worker something, call send_message(to, body, reply_to?).
+  Do not wait or poll for an answer: end your turn. Replies arrive as new messages.
+- You cannot ask questions interactively (AskUserQuestion is unavailable).
+  To ask the human anything, send_message(to="human", ...) and end your turn.
+- Answer a message by sending a reply with reply_to set to its id.
+- Keep <notes_path> up to date with goals, decisions, current state and open items.
+- Run long jobs detached, with output to a log file, and make them run
+  `awm send --to <name> "..."` when done. Do not leave background shells running.
+- Work only inside <workdir>.
+```
+
+## 10. Loop protection
+
+- Each message carries `thread_id` and `hops` (the previous message in the thread's hops + 1).
+- When `hops > MAX_HOPS`, the message is not delivered. The manager instead sends a `system` message to `human` with a summary of the thread.
+- Optional: a token or cost budget for each thread and for each worker per day.
+
+## 11. The human
+
+- `human` is a reserved address. Messages to `human` appear in the manager's UI or log and can trigger a notification.
+- The human starts work by sending a message to a worker, for example `awm send --to planner "..."`.
+- Messages from the human are delivered like any others, with `from = human`.
+
+### Talking to a worker directly (attach/detach)
+
+SDK sessions are stored in the same place as the CLI's sessions (`<config dir>/projects/<encoded-cwd>/<session-id>.jsonl`). So the human can open a worker's session in an interactive terminal:
+
+```
+awm attach planner             # manager: wait for the turn to end, close the session,
+                               #          state = ATTACHED (holds a slot), print session_id
+claude --resume <session_id>   # human chats with the worker in the CLI
+awm detach planner             # manager: state = CLOSED; queued messages are delivered
+                               #          on the normal schedule (resumes the same session)
+```
+
+- **Only one process may use a session at a time.** The docs warn that two processes resuming the same session write into one transcript, and messages can go missing. The SDK has no lock, so the `ATTACHED` state is that lock. The manager must not resume an attached worker.
+- If `attach` is run while the worker is `BUSY`, it waits for the turn to end. `awm attach --interrupt` interrupts the turn first.
+- To look at a worker without taking it over, use `claude --resume <session_id> --fork-session`. This creates a separate copy, so the worker's session is unaffected.
+- If workers use their own `CLAUDE_CONFIG_DIR` (§16), the human must set the same `CLAUDE_CONFIG_DIR` before `claude --resume`. `awm attach` prints the full command for this.
+- Optional: `awm detach` asks the human for a one-line summary of what was done and delivers it to the worker as a `system` message, so the worker's notes stay current.
+
+## 12. Workspace and permissions
+
+- Each worker gets its own git worktree, or a clearly owned set of directories, so two workers don't edit the same files at once.
+- Workers run unattended, so a permission prompt would hang a turn forever.
+  - Each worker runs with `permission_mode = "dontAsk"` and a **pre-approved permission allowlist** (`allowed_tools`) for its role.
+  - `disallowed_tools` holds dangerous patterns, which are denied in every mode.
+  - In `dontAsk`, anything that would prompt is denied instead of waiting.
+  - Never use `bypassPermissions`: `allowed_tools` does not limit it.
+  - `BUSY_TIMEOUT` catches anything that still hangs.
+
+## 13. Failure handling
+
+| Failure | Handling |
+|---|---|
+| Session fails to open or resume | Retry with backoff. After `MAX_RETRIES`, mark the messages `failed` and notify human. Optionally start a fresh session seeded from the notes file. |
+| API error or rate limit (429) during a turn | Put the messages back in the queue and retry with exponential backoff. |
+| Usage limit reached | Pause all deliveries until it resets, and notify human. |
+| Turn exceeds `BUSY_TIMEOUT` | Abort the turn, put the messages back in the queue, notify human. |
+| Manager restarts | On startup, treat all sessions as `CLOSED` (keep `ATTACHED` as is) and set `in_flight` messages back to `queued`. |
+| Session transcript missing (deleted by cleanup, §16) | Start a fresh session seeded from the worker's notes file, store the new `session_id`, and log it. |
+
+Because of this, a message may be delivered **at least once**. Workers should treat a repeated message id as already handled.
+
+## 14. Observability
+
+- An append-only event log: state changes, deliveries, compactions, closes, failures.
+- `awm status`: each worker's state, inbox size, context tokens, idle time and whether its cache is warm.
+- `awm log <worker|thread>`: message history.
+
+## 15. Agent SDK mapping
+
+Build on the **Claude Agent SDK** (Claude Code as a library) instead of driving the interactive CLI.
+Language: **TypeScript** (recommended; see §15.3).
+
+### 15.1 Manager action → SDK call
+
+| Manager action | TypeScript | Python |
+|---|---|---|
+| Open or resume a worker | `query({ prompt: inputStream, options: { resume: sessionId, ... } })` (streaming-input mode) | `ClaudeSDKClient(options=ClaudeAgentOptions(resume=...))`, then `connect()` |
+| Deliver a batch | push an `SDKUserMessage` into the input stream | `await client.query(text)` |
+| Detect start of a turn | each turn begins with a `system`/`init` message (observed); `session_state_changed` exists in the types but was never emitted in our tests | same stream messages |
+| Detect end of turn | message with `type === "result"` (check `subtype`) | `ResultMessage` from `receive_response()` |
+| Detect a turn the worker started by itself | an `init` message while the worker is `IDLE` and has nothing in flight | same stream messages |
+| Get the `session_id` to store | result message `session_id` | `ResultMessage.session_id` |
+| Context tokens (for `T1`/`T2`) | `query.getContextUsage()` | `await client.get_context_usage()` |
+| `last_api_time` | timestamp of the last assistant message | same |
+| Compact | send `"/compact"` as a prompt | same |
+| Notice auto-compaction | `compact_boundary` system message, `PreCompact`/`PostCompact` hooks | `compact_boundary`, `PreCompact` |
+| Abort a stuck turn | `query.interrupt()`, then drain to the result | `await client.interrupt()` |
+| Close | `query.close()` | `await client.disconnect()` |
+| Detect running background shells | latest `background_tasks_changed` payload (the full set of live tasks) | same stream messages |
+| Stop a background shell | `query.stopTask(taskId)` | `stop_task(task_id)` |
+| `send_message` tool | `tool()` + `createSdkMcpServer` (one per worker) | `@tool` + `create_sdk_mcp_server` |
+| Per-worker directory | `cwd` option | `cwd` option |
+
+Notes:
+
+- `continue` (most recent session in the cwd) must **not** be used, because several workers may share a directory. Always resume by id.
+- After `interrupt()`, read messages until the result arrives before sending the next prompt.
+- Token usage in a resumed session includes earlier spend. Use `getContextUsage()` for the context size, not summed usage.
+
+### 15.2 Manager CLI
+
+`awm start`, `awm stop`, `awm send`, `awm status`, `awm log`, `awm attach`, `awm detach`.
+
+### 15.3 Why TypeScript
+
+- Note: `backgroundTasks()` does **not** list running shells. It moves foreground tasks into the background, the same as pressing Ctrl+B. Running shells are detected through `background_tasks_changed` (§8).
+- TypeScript has more lifecycle hooks: `SessionStart`, `SessionEnd`, `PostCompact`, `StopFailure`, `PermissionDenied`, `TaskCreated`/`TaskCompleted`.
+- New SDK options tend to appear in TypeScript first (for example `persistSession`, custom system prompt objects).
+- `node:sqlite` is built into recent Node versions, so storage needs no extra dependency.
+- Python would also work. It has a cleaner long-lived client (`ClaudeSDKClient`), but resuming with that client is not shown in the docs.
+
+## 16. Worker configuration
+
+### 16.1 Do not inherit the human's user settings
+
+The SDK loads `~/.claude/settings.json` by default (`settingSources` defaults to `["user", "project", "local"]`). The human's interactive settings contain things that are wrong for workers:
+
+| User setting | Problem for workers |
+|---|---|
+| `hooks.Stop` (beep, task-watcher exe) | Runs at the end of every turn of every worker. Noisy, and the external task watcher was presumably written for one interactive session. |
+| `permissions.defaultMode: "auto"` | If `permission_mode` is ever left unset, workers run in auto mode, using an `autoMode.environment` written for a different repo. |
+| `modelSettings.<model>.autoCompactWindow: "auto"` | Opus 5.5 auto-compacts at 967K (measured), far later than our `T1`/`T2`. Workers need an explicit value (§3). |
+| `Notification` hooks (`idle_prompt`, `permission_prompt`) | Don't fire in SDK sessions under `dontAsk`. Harmless; the manager does this job. |
+| UI keys (`tui`, `theme`, `voice`, …) | Interactive only. Harmless. |
+
+There is no way to load only some keys from a source. So workers use:
+
+- `settingSources: ["project"]`, so the worker repo's `CLAUDE.md` and project settings still load, and
+- everything else they need passed explicitly:
+
+```ts
+const workerSettings = {
+  apiKeyHelper: "type C:\\Users\\<user>\\.config\\<gateway>\\token",  // same helper as the human's
+  modelSettings: {
+    "claude-opus-5-5": { effortLevel: "high", autoCompactWindow: 500_000 },  // compacts at 467K = T2 + 74K headroom
+  },
+};
+
+const options = {
+  cwd: worker.workdir,
+  resume: worker.sessionId ?? undefined,
+  model: "claude-opus-5-5",
+  settingSources: ["project"],
+  settings: workerSettings,
+  env: {
+    ...process.env,
+    ANTHROPIC_BASE_URL: "<gateway url>",           // same gateway as the human's settings
+    ANTHROPIC_API_KEY: "", ANTHROPIC_AUTH_TOKEN: "", CLAUDE_CODE_OAUTH_TOKEN: "",
+    // CLAUDE_CONFIG_DIR: "<workers config dir>",  // optional, see 16.3
+  },
+  permissionMode: "dontAsk",
+  allowedTools: [...worker.allowedTools, `mcp__awm__send_message`],
+  disallowedTools: [...worker.disallowedTools],
+  mcpServers: { awm: makeAwmServer(worker.name) },
+  systemPrompt: { type: "preset", preset: "claude_code", append: worker.rolePrompt },
+  hooks: managerHooks,   // manager's own hooks, registered in code
+};
+```
+
+Precedence: the `settings` option overrides user, project and local settings for single values. Only managed policy settings rank higher.
+
+### 16.2 Effort
+
+- Top-level `effortLevel` is ignored for Opus 5.5, Sonnet 5.5, Haiku 5.5, Fable 5.2 and newer.
+- Set effort per model under `modelSettings.<model>.effortLevel`.
+- Opus 5.5 defaults to `medium` if nothing is set.
+
+### 16.3 Transcript retention
+
+- `cleanupPeriodDays` deletes session transcripts older than the configured age. The default is 30 days.
+  - Measured (§16.4): age is counted from the **last write** (mtime), not from creation.
+  - SDK sessions run the cleanup sweep at startup too.
+  - So a worker whose transcript has not been written for longer than the setting loses that transcript.
+- Worker sessions live in the same `projects/` folder as the human's interactive sessions. Any Claude Code process sweeps that folder with its **own** settings, so worker transcripts can be deleted by the human's interactive CLI even if the workers are configured otherwise.
+- A deleted transcript cannot be resumed. Options:
+  1. Raise `cleanupPeriodDays` in the human's user settings (for example 365). Simplest.
+  2. Give workers their own `CLAUDE_CONFIG_DIR` through `env`. This isolates them, but the human must set the same variable to `claude --resume` a worker, so `awm attach` prints the command.
+- Either way, §13 covers a missing transcript: start a fresh session from the notes file.
+
+### 16.4 Test results
+
+Tested on 2026-12-05 with `probe/sdk-probe.ts` (Agent SDK 0.3.337, Claude Code 2.1.337, Windows 10, `claude-opus-5-5`). Every test ran in an isolated `CLAUDE_CONFIG_DIR` with `settingSources: []`. Raw results are in `.probe/result-*.json`.
+
+| # | Question | Result |
+|---|---|---|
+| 1 | Do `apiKeyHelper` and `modelSettings.<model>.autoCompactWindow` passed via the `settings` option take effect? | **Yes.** `init.apiKeySource = "apiKeyHelper"`, the turn succeeded through the gateway, and `getContextUsage()` reports `autocompactSource: "settings"`. Auth works with the human's user settings not loaded at all. |
+| 2 | Where does auto-compaction trigger? | **At `window − 33K`.** `500000` → `autoCompactThreshold = 467000`. `"auto"` → 967000 on Opus 5.5. The idle session's context is about 16.6K tokens (system prompt and tools). |
+| 3 | Cleanup age basis, and does the SDK run the sweep? | **Last write (mtime).** With `cleanupPeriodDays: 1`, transcripts with an old mtime were deleted whatever their creation time, and those with a recent mtime were kept. The sweep ran during an SDK session. |
+| 4 | Does an idle session wake up when a background shell finishes? | **Yes.** About 14 s after the turn ended, `task_notification(completed)` arrived, then a new `init` and an unprompted assistant turn with a `result`. |
+| 5 | Background shells on `close()` | **They survive** (Windows). The heartbeat file kept growing after `close()`. The process is orphaned and its result is lost. |
+| 6 | Python `resume` with `ClaudeSDKClient` | N/A: we chose TypeScript. |
+| 7 | SDK session → `claude -p --resume <id>` → SDK `resume` again | **Works, and the session id stays the same.** The final SDK turn recalled facts from both the SDK turn and the CLI turn, and all of them are in one transcript file. Only `-p` (print mode) was tested. Interactive `claude --resume` uses the same mechanism, but should get a quick manual check. |
+
+Two claims from the docs research were corrected by these tests:
+- `"auto"` compacts at 967K on Opus 5.5, not about 400K.
+- `backgroundTasks()` does not list running shells (§15.3).
+
+## 17. Future work
+
+- Role queues: several workers per role, with any idle worker of that role taking the next message.
+- Message priorities.
+- Turn-count time slices for fairness (§6).
+- Per-thread and per-worker cost budgets.

@@ -1,0 +1,39 @@
+{
+  "dataDir": "../../.probe/smoke/data",
+  "claudeConfigDir": "../../.probe/smoke/claude",
+  "model": "claude-opus-5-5",
+  "effort": "low",
+  "maxOpen": 1,
+  "cacheTtlSec": 60,
+  "cacheMarginSec": 10,
+  "t1": 200000,
+  "t2": 300000,
+  "autoCompactWindow": 400000,
+  "turnHeadroom": 50000,
+  "bgHoldMaxSec": 120,
+  "busyTimeoutSec": 600,
+  "workers": [
+    {
+      "name": "alice",
+      "role": "Smoke-test worker A. Coordinates small tasks. Keep every reply and message very short.",
+      "workdir": "../../.probe/smoke/work/alice",
+      "allowedTools": [
+        "Read",
+        "Write",
+        "Edit",
+        "Bash"
+      ]
+    },
+    {
+      "name": "bob",
+      "role": "Smoke-test worker B. Answers questions and runs small jobs. Keep every reply and message very short.",
+      "workdir": "../../.probe/smoke/work/bob",
+      "allowedTools": [
+        "Read",
+        "Write",
+        "Edit",
+        "Bash"
+      ]
+    }
+  ]
+}

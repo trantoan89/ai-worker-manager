@@ -1,0 +1,32 @@
+{
+  "dataDir": ".awm",
+  "model": "claude-opus-5-5",
+  "effort": "high",
+  "maxOpen": 3,
+  "cacheTtlSec": 300,
+  "cacheMarginSec": 30,
+  "t1": 253000,
+  "t2": 393000,
+  "autoCompactWindow": 500000,
+  "turnHeadroom": 50000,
+  "bgHoldMaxSec": 1800,
+  "maxHops": 20,
+  "busyTimeoutSec": 3600,
+  "maxRetries": 3,
+  "inheritAuthFromUserSettings": true,
+  "env": {},
+  "settings": {},
+  "workers": [
+    {
+      "name": "planner",
+      "role": "Breaks requests from the human into tasks, assigns them to other workers, and reports results back to the human.",
+      "workdir": "../my-project"
+    },
+    {
+      "name": "coder",
+      "role": "Implements tasks assigned by the planner in the project repository and reports back with a summary of the changes.",
+      "workdir": "../my-project",
+      "disallowedTools": ["Bash(git push:*)", "Bash(rm -rf:*)"]
+    }
+  ]
+}

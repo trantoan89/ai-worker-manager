@@ -1,0 +1,83 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this is
+
+AI Worker Manager (`awm`) runs a team of long-lived Claude Agent SDK sessions ("workers") on one machine:
+- At most `M` sessions are open at once.
+- Workers talk only through SQLite-backed inboxes.
+- Idle sessions are closed and resumed when they get mail.
+- Context is compacted at thresholds tied to the prompt-cache lifetime (`T1` when the cache is cold, `T2` when it is warm).
+
+`DESIGN.md` is the spec. Code comments cite it as `DESIGN.md §N`, so keep the two in sync when behaviour changes. §16.4 records SDK behaviour we measured, not just read in the docs.
+
+## Commands
+
+No build step: Node 24 runs the `.ts` sources directly (type stripping) and provides `node:sqlite`.
+
+```sh
+npm run typecheck                         # tsc -p . (noEmit) — the only static check; there is no test suite or linter
+npm run awm -- <command>                  # same as bin/awm (bash) or bin\awm.cmd
+npm run probe -- t1|t3|t4|t5|t7|all       # SDK behaviour probes (probe/sdk-probe.ts), one test at a time or all
+AWM_CONFIG=examples/smoke/awm.config.json bin/awm start   # two-worker smoke setup: M=1, 60 s cache TTL, isolated CLAUDE_CONFIG_DIR
+```
+
+- The probes and the smoke setup make **real API calls**, through the auth copied from the user's `~/.claude/settings.json`. Run them only when needed.
+- Both use isolated config dirs under `.probe/`, so they never touch `~/.claude`.
+- `AWM_CONFIG` selects the config file. The default is `awm.config.json` in the repo root (gitignored; copy it from `awm.config.example.json`).
+
+## Code constraints
+
+- Relative imports must include the `.ts` extension (`./store.ts`), because Node runs the files unbundled.
+- `erasableSyntaxOnly` is on, so these are not allowed: enums, namespaces, and constructor parameter properties. Assign fields in the constructor body instead.
+- Check SDK APIs against `node_modules/@anthropic-ai/claude-agent-sdk/sdk.d.ts`. Don't trust memory or the docs; several documented assumptions turned out wrong (see below).
+
+## Architecture
+
+**Process model.** `awm start` runs the daemon (`src/manager.ts`). It is the only process holding SDK sessions. Every other `awm` command is a short-lived process that talks to the daemon **only through the SQLite DB** (`<dataDir>/awm.db`, WAL mode):
+
+| CLI command | How it reaches the daemon |
+|---|---|
+| `send` | inserts a message row |
+| `attach` / `detach` | sets `workers.request` |
+| `stop` | sets `meta.stop` |
+
+The daemon writes `meta.heartbeat` every tick. The CLI treats a heartbeat older than 5 s as "no daemon", and then makes the attach/detach state change itself.
+
+**State lives in two places.** The `workers` row holds the durable state: `state`, `session_id`, `last_api_time`, `context_tokens`. The daemon's in-memory `Live` map holds per-open-session state: the `WorkerSession`, in-flight message ids, and the `compacting`/`closing` flags. On startup, `Store.resetOnStartup()` marks every worker except `ATTACHED` ones `CLOSED`, and puts `in_flight` messages back in the queue.
+
+**Scheduler loop** (`Manager.step`, serialized via `tick()`/`kick()`). Each tick does, in order:
+1. Handle attach/detach requests.
+2. Handle stuck turns.
+3. Deliver to open `IDLE` workers that have mail.
+4. Open `CLOSED` workers that have mail, oldest waiting message first, closing the least-recently-used idle worker when `M` is reached.
+5. Close idle workers whose last API call is older than the cache TTL. A worker with live background tasks is held open for up to `bgHoldMaxSec`.
+
+`deliver()` claims the batch (`inFlight` plus DB `in_flight`) **synchronously, before its first `await`**. That is what stops a concurrent tick from delivering the same batch twice.
+
+**Turn tracking** (`src/session.ts`):
+- Each turn starts with a `system/init` stream message and ends with a `result`.
+- An `init` arriving while the worker is `IDLE` with nothing in flight is a **self-started turn**: a background shell finished and woke the session. Mark the worker `BUSY`.
+- Compaction is sent as a `/compact` prompt. While `live.compacting` is true, `onResult` ignores the result, because `deliver()` awaits it via `nextResult()`.
+
+**Workers are isolated from the human's Claude Code settings** (`Manager.options`, `workerEnv` in `src/config.ts`):
+- `settingSources: ["project"]`: the user's hooks, permission mode and so on are never loaded.
+- Only `apiKeyHelper` and `ANTHROPIC_BASE_URL` are copied from `~/.claude/settings.json`.
+- `permissionMode: "dontAsk"`.
+- Per-model `autoCompactWindow` / `effortLevel` go in through the inline `settings` option.
+- `workerEnv` strips the parent's `CLAUDECODE` / `CLAUDE_CODE_*` variables. This matters when the daemon is started from inside a Claude Code session.
+- `workerEnv` sets `AWM_WORKER`, which `awm send` uses as the sender. That is how detached jobs report back as their worker.
+
+**Messaging.** The `send_message` tool (`src/tools.ts`) creates **one in-process MCP server per worker**, with the worker's name built into the handler. The SDK does not tell a tool handler which session called it. `src/messages.ts` holds the shared send rules (threads, hop budget with escalation to `human`, batch formatting), used by both the tool and the CLI.
+
+## Verified SDK behaviour
+
+Measured with Agent SDK 0.3.337 and Claude Code 2.1.337 on Windows. Details are in DESIGN.md §16.4.
+
+- Auto-compaction fires at `autoCompactWindow − 33K` (`AUTO_COMPACT_BUFFER`). `"auto"` means about 967K on Opus 5.5. `loadConfig` rejects configs where this point is below `t2 + turnHeadroom`.
+- `query.backgroundTasks()` does **not** list running shells; it moves foreground tasks to the background. To see what is running, use the latest `background_tasks_changed` payload.
+- `close()` does **not** kill background shells; they keep running as orphans. Call `stopTask` before closing (`WorkerSession.stopBackgroundTasks`).
+- `session_state_changed` is in the types but was never emitted, so don't depend on it.
+- Transcript cleanup (`cleanupPeriodDays`) ages files by **mtime** and also runs in SDK sessions. A missing transcript on resume makes the manager start a fresh session seeded from the worker's notes file.
+- `claude --resume <id>` on an SDK-created session keeps the same session id. That is what makes `awm attach`/`detach` work.

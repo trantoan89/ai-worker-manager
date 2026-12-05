@@ -1,0 +1,222 @@
+#!/usr/bin/env node
+/**
+ * awm — AI Worker Manager CLI (DESIGN.md §15.2).
+ *
+ *   awm start                         run the scheduler daemon (foreground)
+ *   awm stop                          ask the daemon to stop
+ *   awm send --to <name> [--reply-to <id>] <text...>   (text "-" = read stdin)
+ *   awm status
+ *   awm inbox [--peek]                messages for the human (marks them read)
+ *   awm log [<worker>] [--thread <id>] [-n <count>]
+ *   awm events [<worker>] [-n <count>]
+ *   awm attach <worker> [--interrupt] take over a worker's session in the CLI
+ *   awm detach <worker>               give it back to the manager
+ */
+import fs from "node:fs";
+import { setTimeout as sleep } from "node:timers/promises";
+import { parseArgs } from "node:util";
+import { loadConfig, type Config } from "./config.ts";
+import { Manager } from "./manager.ts";
+import { sendMessage } from "./messages.ts";
+import { Store, type MessageRow, type WorkerRow } from "./store.ts";
+
+const HEARTBEAT_STALE_MS = 5_000;
+
+function usage(): never {
+  const src = fs.readFileSync(new URL(import.meta.url), "utf8");
+  console.log(src.split("*/")[0].replace(/^#!.*\n\/\*\*\n?/, "").replace(/^ \* ?/gm, ""));
+  process.exit(1);
+}
+
+function fail(msg: string): never {
+  console.error(`awm: ${msg}`);
+  process.exit(1);
+}
+
+function daemonAlive(store: Store): boolean {
+  const hb = Number(store.getMeta("heartbeat") ?? 0);
+  return Date.now() - hb < HEARTBEAT_STALE_MS;
+}
+
+const ago = (t: number | null) => {
+  if (!t) return "-";
+  const s = Math.round((Date.now() - t) / 1000);
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m${String(s % 60).padStart(2, "0")}s`;
+  return `${Math.floor(s / 3600)}h${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}m`;
+};
+const ktok = (n: number | null) => (n == null ? "-" : `${Math.round(n / 1000)}K`);
+const time = (t: number) => new Date(t).toLocaleString();
+
+function table(rows: string[][]) {
+  const widths = rows[0].map((_, i) => Math.max(...rows.map((r) => r[i].length)));
+  for (const r of rows) console.log(r.map((c, i) => c.padEnd(widths[i])).join("  ").trimEnd());
+}
+
+function printMessage(m: MessageRow) {
+  const extra = [`id=${m.id}`, `thread=${m.thread_id}`, ...(m.reply_to ? [`reply_to=${m.reply_to}`] : []), m.status];
+  console.log(`[${time(m.time)}] ${m.from_name} -> ${m.to_name}  (${extra.join(" ")})`);
+  console.log(m.body.replace(/^/gm, "    "));
+}
+
+async function readStdin(): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const c of process.stdin) chunks.push(c as Buffer);
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+async function waitFor(store: Store, name: string, pred: (w: WorkerRow) => boolean, timeoutMs: number): Promise<WorkerRow | null> {
+  const until = Date.now() + timeoutMs;
+  while (Date.now() < until) {
+    const w = store.worker(name);
+    if (w && pred(w)) return w;
+    await sleep(500);
+  }
+  return null;
+}
+
+function attachInstructions(cfg: Config, w: WorkerRow) {
+  const wc = cfg.workers.find((x) => x.name === w.name)!;
+  console.log(`Worker ${w.name} is attached; the manager will not use its session until you detach.\n`);
+  console.log(`  cd "${wc.workdir}"`);
+  if (cfg.claudeConfigDir) {
+    console.log(`  $env:CLAUDE_CONFIG_DIR = "${cfg.claudeConfigDir}"     # PowerShell`);
+    console.log(`  export CLAUDE_CONFIG_DIR="${cfg.claudeConfigDir}"    # bash`);
+  }
+  console.log(`  claude --resume ${w.session_id}\n`);
+  console.log(`When you are done, exit Claude Code and run: awm detach ${w.name}`);
+}
+
+async function main() {
+  const [cmd, ...args] = process.argv.slice(2);
+  if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") usage();
+  const cfg = loadConfig();
+  const store = new Store(cfg.dbPath);
+  for (const w of cfg.workers) store.upsertWorker(w.name, w.role);
+  const workerNames = new Set(cfg.workers.map((w) => w.name));
+  const needWorker = (name: string | undefined) => {
+    if (!name || !workerNames.has(name)) fail(`unknown worker "${name ?? ""}". Workers: ${[...workerNames].join(", ")}`);
+    return store.worker(name)!;
+  };
+
+  switch (cmd) {
+    case "start": {
+      if (daemonAlive(store)) fail(`a daemon is already running (pid ${store.getMeta("daemon_pid")})`);
+      await new Manager(cfg, store).run();
+      return;
+    }
+
+    case "stop": {
+      if (!daemonAlive(store)) fail("no daemon is running");
+      store.setMeta("stop", "1");
+      console.log("stop requested");
+      return;
+    }
+
+    case "send": {
+      const { values, positionals } = parseArgs({
+        args,
+        allowPositionals: true,
+        options: { to: { type: "string" }, "reply-to": { type: "string" }, from: { type: "string" } },
+      });
+      if (!values.to) fail("send: --to is required");
+      let body = positionals.join(" ");
+      if (body === "-" || (!body && !process.stdin.isTTY)) body = await readStdin();
+      const from = values.from ?? process.env.AWM_WORKER ?? "human";
+      if (from !== "human" && !workerNames.has(from)) fail(`send: unknown sender "${from}"`);
+      const r = sendMessage(store, cfg, { from, to: values.to, body, replyTo: values["reply-to"] });
+      if (!r.ok) fail(`send: ${r.error}`);
+      console.log(`sent ${r.id}`);
+      return;
+    }
+
+    case "status": {
+      const alive = daemonAlive(store);
+      console.log(alive ? `daemon: running (pid ${store.getMeta("daemon_pid")})` : "daemon: not running");
+      const counts = store.queuedCounts();
+      const warmMs = (cfg.cacheTtlSec - cfg.cacheMarginSec) * 1000;
+      const rows = [["WORKER", "STATE", "INBOX", "CONTEXT", "LAST API", "CACHE", "BG", "SESSION"]];
+      for (const w of store.workers().filter((x) => workerNames.has(x.name))) {
+        const warm = w.last_api_time && Date.now() - w.last_api_time < warmMs;
+        rows.push([
+          w.name,
+          w.state + (w.request ? ` (${w.request})` : ""),
+          String(counts.get(w.name) ?? 0),
+          ktok(w.context_tokens),
+          ago(w.last_api_time),
+          w.last_api_time ? (warm ? "warm" : "cold") : "-",
+          String(w.bg_tasks),
+          w.session_id?.slice(0, 8) ?? "-",
+        ]);
+      }
+      table(rows);
+      const human = counts.get("human") ?? 0;
+      if (human) console.log(`\n${human} unread message(s) for you: awm inbox`);
+      return;
+    }
+
+    case "inbox": {
+      const { values } = parseArgs({ args, options: { peek: { type: "boolean" } } });
+      const msgs = store.queued("human");
+      if (!msgs.length) console.log("no new messages");
+      for (const m of msgs) printMessage(m);
+      if (!values.peek && msgs.length) store.setStatus(msgs.map((m) => m.id), "done");
+      return;
+    }
+
+    case "log": {
+      const { values, positionals } = parseArgs({
+        args,
+        allowPositionals: true,
+        options: { thread: { type: "string" }, n: { type: "string", short: "n" } },
+      });
+      const worker = positionals[0];
+      if (worker && worker !== "human") needWorker(worker);
+      for (const m of store.log({ worker, thread: values.thread, limit: Number(values.n ?? 30) })) printMessage(m);
+      return;
+    }
+
+    case "events": {
+      const { values, positionals } = parseArgs({ args, allowPositionals: true, options: { n: { type: "string", short: "n" } } });
+      for (const e of store.events(Number(values.n ?? 40), positionals[0])) {
+        console.log(`[${time(e.time)}] ${e.worker ? `${e.worker}: ` : ""}${e.kind}${e.detail ? ` - ${e.detail}` : ""}`);
+      }
+      return;
+    }
+
+    case "attach": {
+      const { values, positionals } = parseArgs({ args, allowPositionals: true, options: { interrupt: { type: "boolean" } } });
+      const w = needWorker(positionals[0]);
+      if (!w.session_id) fail(`${w.name} has no session yet (it has never run)`);
+      if (w.state === "ATTACHED") return attachInstructions(cfg, w);
+      if (!daemonAlive(store)) {
+        if (w.state !== "CLOSED") fail(`${w.name} is ${w.state} but no daemon is running; start the daemon or wait`);
+        store.updateWorker(w.name, { state: "ATTACHED", request: null });
+        return attachInstructions(cfg, store.worker(w.name)!);
+      }
+      store.updateWorker(w.name, { request: values.interrupt ? "attach-interrupt" : "attach" });
+      console.log(`waiting for ${w.name} to finish its turn and close...`);
+      const done = await waitFor(store, w.name, (x) => x.state === "ATTACHED" || !x.request, 30 * 60_000);
+      if (!done || done.state !== "ATTACHED") fail(`could not attach ${w.name} (see: awm events ${w.name})`);
+      return attachInstructions(cfg, done);
+    }
+
+    case "detach": {
+      const w = needWorker(args[0]);
+      if (w.state !== "ATTACHED") fail(`${w.name} is not attached (state ${w.state})`);
+      if (!daemonAlive(store)) {
+        store.updateWorker(w.name, { state: "CLOSED", request: null, last_api_time: Date.now(), context_tokens: null });
+      } else {
+        store.updateWorker(w.name, { request: "detach" });
+        if (!(await waitFor(store, w.name, (x) => x.state !== "ATTACHED", 30_000))) fail("daemon did not respond");
+      }
+      console.log(`${w.name} detached; queued messages will be delivered by the manager`);
+      return;
+    }
+
+    default:
+      usage();
+  }
+}
+
+await main();
