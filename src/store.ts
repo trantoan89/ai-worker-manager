@@ -155,7 +155,7 @@ export class Store {
 
   queued(to: string): MessageRow[] {
     return this.db
-      .prepare("SELECT * FROM messages WHERE to_name = ? AND status = 'queued' ORDER BY time, id")
+      .prepare("SELECT * FROM messages WHERE to_name = ? AND status = 'queued' ORDER BY time, rowid")
       .all(to) as unknown as MessageRow[];
   }
 
@@ -196,7 +196,7 @@ export class Store {
   /** Messages to `to` newer than `after` (ms), oldest first. */
   messagesTo(to: string, after: number): MessageRow[] {
     return this.db
-      .prepare("SELECT * FROM messages WHERE to_name = ? AND time > ? ORDER BY time, id")
+      .prepare("SELECT * FROM messages WHERE to_name = ? AND time > ? ORDER BY time, rowid")
       .all(to, after) as unknown as MessageRow[];
   }
 
@@ -210,7 +210,7 @@ export class Store {
       sql += " WHERE thread_id = ?";
       args.push(filter.thread);
     }
-    sql += " ORDER BY time DESC, id DESC LIMIT ?";
+    sql += " ORDER BY time DESC, rowid DESC LIMIT ?";
     args.push(filter.limit);
     return (this.db.prepare(sql).all(...args) as unknown as MessageRow[]).reverse();
   }

@@ -37,8 +37,25 @@ export interface SessionHooks {
   onEnded(closing: boolean, error: unknown): void;
 }
 
+/** What the manager needs from a session. Tests substitute a scripted fake. */
+export interface SessionLike {
+  readonly sessionId: string | undefined;
+  readonly lastApiTime: number | undefined;
+  readonly bgTasks: { task_id: string; description: string }[];
+  readonly ended: boolean;
+  readonly stderr: string[];
+  send(text: string): void;
+  nextResult(timeoutMs: number): Promise<SDKResultMessage | null>;
+  contextTokens(): Promise<number | undefined>;
+  interrupt(): Promise<void>;
+  stopBackgroundTasks(timeoutMs?: number): Promise<void>;
+  close(): void;
+}
+
+export type SessionFactory = (options: Options, hooks: SessionHooks) => SessionLike;
+
 /** One live Agent SDK session in streaming-input mode (DESIGN.md §15.1). */
-export class WorkerSession {
+export class WorkerSession implements SessionLike {
   private readonly q: Query;
   private readonly inbox = new Inbox();
   private readonly hooks: SessionHooks;

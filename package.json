@@ -6,7 +6,8 @@
   "scripts": {
     "awm": "node --no-warnings src/cli.ts",
     "typecheck": "tsc -p .",
-    "probe": "node --no-warnings probe/sdk-probe.ts"
+    "probe": "node --no-warnings probe/sdk-probe.ts",
+    "test": "node --no-warnings --test --test-concurrency=1 \"test/**/*.test.ts\""
   },
   "keywords": [],
   "author": "",

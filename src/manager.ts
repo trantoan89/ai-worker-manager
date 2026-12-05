@@ -12,18 +12,37 @@ import {
 } from "./config.ts";
 import { formatBatch } from "./messages.ts";
 import { systemPromptAppend } from "./prompt.ts";
-import { WorkerSession } from "./session.ts";
+import { WorkerSession, type SessionFactory, type SessionHooks, type SessionLike } from "./session.ts";
 import { newId, type Store, type WorkerRow } from "./store.ts";
 import { AWM_SERVER, SEND_MESSAGE_TOOL, awmServer } from "./tools.ts";
 
-const TICK_MS = 1000;
-const COMPACT_TIMEOUT_MS = 15 * 60_000;
-const INTERRUPT_GRACE_MS = 60_000;
-const SHUTDOWN_WAIT_MS = 60_000;
+/** Injectable dependencies and timings (tests shrink the timings and fake the sessions). */
+export interface ManagerDeps {
+  createSession: SessionFactory;
+  log: (line: string) => void;
+  tickMs: number;
+  compactTimeoutMs: number;
+  interruptGraceMs: number;
+  shutdownWaitMs: number;
+  /** First retry delay after a failed turn or failed open; doubles per failure, capped. */
+  retryBaseMs: number;
+  handleSignals: boolean;
+}
+
+const DEFAULT_DEPS: ManagerDeps = {
+  createSession: (options, hooks) => new WorkerSession(options, hooks),
+  log: (line) => console.log(line),
+  tickMs: 1000,
+  compactTimeoutMs: 15 * 60_000,
+  interruptGraceMs: 60_000,
+  shutdownWaitMs: 60_000,
+  retryBaseMs: 15_000,
+  handleSignals: true,
+};
 
 /** In-memory state of an open worker. The DB row holds the durable part. */
 interface Live {
-  session: WorkerSession;
+  session: SessionLike;
   inFlight: string[] | null;
   compacting: boolean;
   closing: boolean;
@@ -39,6 +58,7 @@ interface Live {
 export class Manager {
   private readonly cfg: Config;
   private readonly store: Store;
+  private readonly deps: ManagerDeps;
   private readonly live = new Map<string, Live>();
   /** Closed workers that failed to open: no new attempt before this time. */
   private readonly openBackoff = new Map<string, { until: number; failures: number }>();
@@ -51,9 +71,10 @@ export class Manager {
   private humanPrinted = new Set<string>();
   private humanSince = Date.now() - 1;
 
-  constructor(cfg: Config, store: Store) {
+  constructor(cfg: Config, store: Store, deps: Partial<ManagerDeps> = {}) {
     this.cfg = cfg;
     this.store = store;
+    this.deps = { ...DEFAULT_DEPS, ...deps };
   }
 
   // ------------------------------------------------------------ lifecycle
@@ -72,10 +93,12 @@ export class Manager {
     this.info(null, "start", `pid=${process.pid} workers=${cfg.workers.map((w) => w.name).join(",")} M=${cfg.maxOpen}`);
 
     const stopped = new Promise<void>((r) => (this.resolveStopped = r));
-    this.timer = setInterval(() => this.kick(), TICK_MS);
+    this.timer = setInterval(() => this.kick(), this.deps.tickMs);
     const onSignal = () => this.requestStop();
-    process.on("SIGINT", onSignal);
-    process.on("SIGTERM", onSignal);
+    if (this.deps.handleSignals) {
+      process.on("SIGINT", onSignal);
+      process.on("SIGTERM", onSignal);
+    }
     this.kick();
     await stopped;
     process.off("SIGINT", onSignal);
@@ -202,9 +225,9 @@ export class Manager {
       this.store.updateWorker(name, { session_id: null, context_tokens: null });
     }
 
-    let session: WorkerSession;
+    let session: SessionLike;
     try {
-      session = new WorkerSession(this.options(w, resume), this.hooks(name));
+      session = this.deps.createSession(this.options(w, resume), this.hooks(name));
     } catch (e) {
       this.openFailed(name, String(e));
       return false;
@@ -241,7 +264,7 @@ export class Manager {
         this.store.updateWorker(name, { state: "COMPACTING" });
         this.info(name, "compact-start", `${tokens} tokens >= ${warm ? "T2" : "T1"} (${limit}), cache ${warm ? "warm" : "cold"}`);
         s.send("/compact");
-        const cr = await s.nextResult(COMPACT_TIMEOUT_MS);
+        const cr = await s.nextResult(this.deps.compactTimeoutMs);
         live.compacting = false;
         if (!cr || s.ended || live.closing) throw new Error("compaction did not finish");
         const after = await s.contextTokens();
@@ -274,7 +297,7 @@ export class Manager {
       return;
     }
     live.failuresInRow++;
-    live.retryAt = Date.now() + Math.min(15_000 * 2 ** (live.failuresInRow - 1), 5 * 60_000);
+    live.retryAt = Date.now() + Math.min(this.deps.retryBaseMs * 2 ** (live.failuresInRow - 1), 5 * 60_000);
     const failed: string[] = [];
     for (const m of this.store.messages(ids)) {
       if (m.attempts >= this.cfg.maxRetries) failed.push(m.id);
@@ -312,18 +335,21 @@ export class Manager {
   private openFailed(name: string, error: string) {
     const prev = this.openBackoff.get(name)?.failures ?? 0;
     const failures = prev + 1;
-    this.openBackoff.set(name, { failures, until: Date.now() + Math.min(15_000 * 2 ** prev, 10 * 60_000) });
+    this.openBackoff.set(name, { failures, until: Date.now() + Math.min(this.deps.retryBaseMs * 2 ** prev, 10 * 60_000) });
     this.info(name, "open-failed", `${error} (attempt ${failures})`);
     if (failures === this.cfg.maxRetries) this.notifyHuman(`Worker ${name} failed to start ${failures} times. Last error: ${error}`);
   }
 
   // ------------------------------------------------------------ session hooks
 
-  private hooks(name: string) {
+  private hooks(name: string): SessionHooks {
     return {
       onTurnStart: () => {
         const live = this.live.get(name);
         const r = this.store.worker(name);
+        // Persist the id as soon as it is known (not only at the end of the turn), so attach works mid-turn.
+        const sid = live?.session.sessionId;
+        if (sid && r && r.session_id !== sid) this.store.updateWorker(name, { session_id: sid });
         if (live && r?.state === "IDLE" && !live.inFlight) {
           // A turn we did not prompt: a background task finished (DESIGN.md §5).
           this.store.updateWorker(name, { state: "BUSY", turn_started_at: Date.now() });
@@ -388,7 +414,7 @@ export class Manager {
         this.info(name, "interrupt", `turn running for ${Math.round((now - r.turn_started_at) / 60_000)} min`);
         this.notifyHuman(`Worker ${name} exceeded BUSY_TIMEOUT (${this.cfg.busyTimeoutSec}s); its turn was interrupted.`);
         void live.session.interrupt();
-      } else if (now - live.interruptedAt > INTERRUPT_GRACE_MS) {
+      } else if (now - live.interruptedAt > this.deps.interruptGraceMs) {
         await this.closeWorker(name, "stuck after interrupt");
       }
     }
@@ -406,12 +432,12 @@ export class Manager {
         continue;
       }
       // attach / attach-interrupt
-      if (!r.session_id) {
+      const live = this.live.get(r.name);
+      if (!r.session_id && !live?.session.sessionId) {
         this.store.updateWorker(r.name, { request: null });
         this.info(r.name, "attach-refused", "worker has no session yet");
         continue;
       }
-      const live = this.live.get(r.name);
       if (r.state === "CLOSED") {
         this.attached(r);
       } else if (live && r.state === "IDLE" && !live.inFlight && !live.compacting) {
@@ -437,7 +463,7 @@ export class Manager {
     this.shutDown = true;
     clearInterval(this.timer);
     this.info(null, "stopping", "waiting for running turns");
-    const until = Date.now() + SHUTDOWN_WAIT_MS;
+    const until = Date.now() + this.deps.shutdownWaitMs;
     while ([...this.live.values()].some((l) => l.inFlight || l.compacting) && Date.now() < until) await sleep(500);
     for (const name of [...this.live.keys()]) await this.closeWorker(name, "shutdown");
     this.store.setMeta("stop", null);
@@ -505,13 +531,13 @@ export class Manager {
       this.humanPrinted.add(m.id);
       this.humanSince = Math.max(this.humanSince, m.time);
       const t = new Date(m.time).toLocaleTimeString();
-      console.log(`\n\x1b[1m[${t}] message for human from ${m.from_name}\x1b[0m (id=${m.id}${m.reply_to ? ` reply_to=${m.reply_to}` : ""})\n${m.body}\n`);
+      this.deps.log(`\n\x1b[1m[${t}] message for human from ${m.from_name}\x1b[0m (id=${m.id}${m.reply_to ? ` reply_to=${m.reply_to}` : ""})\n${m.body}\n`);
     }
   }
 
   private info(worker: string | null, kind: string, detail: string) {
     this.store.event(worker, kind, detail);
     const t = new Date().toLocaleTimeString();
-    console.log(`[${t}] ${worker ? `${worker}: ` : ""}${kind}${detail ? ` - ${detail}` : ""}`);
+    this.deps.log(`[${t}] ${worker ? `${worker}: ` : ""}${kind}${detail ? ` - ${detail}` : ""}`);
   }
 }

@@ -17,7 +17,9 @@ AI Worker Manager (`awm`) runs a team of long-lived Claude Agent SDK sessions ("
 No build step: Node 24 runs the `.ts` sources directly (type stripping) and provides `node:sqlite`.
 
 ```sh
-npm run typecheck                         # tsc -p . (noEmit) — the only static check; there is no test suite or linter
+npm run typecheck                         # tsc -p . (noEmit); there is no linter
+npm test                                  # node:test, scheduler tests with fake sessions, no API calls (~7 s)
+node --no-warnings --test --test-name-pattern="preempt" "test/**/*.test.ts"   # run matching tests only
 npm run awm -- <command>                  # same as bin/awm (bash) or bin\awm.cmd
 npm run probe -- t1|t3|t4|t5|t7|all       # SDK behaviour probes (probe/sdk-probe.ts), one test at a time or all
 AWM_CONFIG=examples/smoke/awm.config.json bin/awm start   # two-worker smoke setup: M=1, 60 s cache TTL, isolated CLAUDE_CONFIG_DIR
@@ -25,6 +27,10 @@ AWM_CONFIG=examples/smoke/awm.config.json bin/awm start   # two-worker smoke set
 
 - The probes and the smoke setup make **real API calls**, through the auth copied from the user's `~/.claude/settings.json`. Run them only when needed.
 - Both use isolated config dirs under `.probe/`, so they never touch `~/.claude`.
+- Tests (`test/harness.ts`) run a real `Manager` and `Store` in a temp dir with `FakeSession`, which is put in place of the real SDK session through `ManagerDeps.createSession`.
+  - Timings are shrunk to milliseconds through `ManagerDeps` and small `cacheTtlSec`/`busyTimeoutSec` values.
+  - A per-worker `Behavior` scripts how the fake answers each prompt: `turn()`, `compact()`, `crash()`, `sendMessage()`, `setBackground()`.
+  - When you add a scheduler path, add a test here. Re-run the suite several times: the tests are timing-based, and they have already caught ordering races.
 - `AWM_CONFIG` selects the config file. The default is `awm.config.json` in the repo root (gitignored; copy it from `awm.config.example.json`).
 
 ## Code constraints

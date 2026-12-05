@@ -1,0 +1,355 @@
+import assert from "node:assert/strict";
+import { setTimeout as sleep } from "node:timers/promises";
+import { afterEach, describe, test } from "node:test";
+import { answer, Harness } from "./harness.ts";
+
+let h: Harness;
+afterEach(async () => {
+  await h?.dispose();
+});
+
+describe("delivery", () => {
+  test("delivers a message to a new worker and marks it done", async () => {
+    h = new Harness().start();
+    const id = h.send("alice", "hello");
+    await h.until(() => h.msg(id).status === "done", "message done");
+    const s = h.session("alice");
+    assert.equal(s.sent.length, 1);
+    assert.match(s.sent[0], new RegExp(`--- message id=${id} from=human`));
+    assert.equal(s.options.resume, undefined);
+    assert.equal(h.worker("alice").state, "IDLE");
+    assert.equal(h.worker("alice").session_id, s.sessionId);
+  });
+
+  test("batches all queued messages into one prompt", async () => {
+    h = new Harness();
+    const a = h.send("alice", "first");
+    const b = h.send("alice", "second");
+    h.start();
+    await h.until(() => h.msg(b).status === "done", "both done");
+    const s = h.session("alice");
+    assert.equal(s.sent.length, 1);
+    assert.match(s.sent[0], /You have 2 new messages/);
+    assert.ok(s.sent[0].indexOf(a) < s.sent[0].indexOf(b), "oldest first");
+  });
+
+  test("mail arriving during a turn waits for the next turn", async () => {
+    h = new Harness();
+    h.behaviors.set("alice", (s) => s.turn({ delayMs: 150 }));
+    h.start();
+    const a = h.send("alice", "first");
+    await h.until(() => h.worker("alice").state === "BUSY", "alice busy");
+    const b = h.send("alice", "second");
+    await sleep(50);
+    assert.equal(h.msg(b).status, "queued", "not delivered mid-turn");
+    await h.until(() => h.msg(b).status === "done", "second done");
+    const s = h.session("alice");
+    assert.equal(s.sent.length, 2);
+    assert.ok(s.sent[0].includes(a) && !s.sent[0].includes(b));
+    assert.ok(s.sent[1].includes(b));
+  });
+
+  test("a worker's send_message reaches the other worker, and replies keep the thread", async () => {
+    h = new Harness();
+    h.behaviors.set("alice", (s, text) => {
+      if (text.includes("from=human")) s.turn({ during: () => s.sendMessage("bob", "what is 2+3?") });
+      else s.turn({ during: () => s.sendMessage("human", "bob says 5") });
+    });
+    h.behaviors.set("bob", (s, text) => {
+      const id = /--- message id=(\S+)/.exec(text)![1];
+      s.turn({ during: () => s.sendMessage("alice", "5", id) });
+    });
+    h.start();
+    h.send("alice", "ask bob");
+    await h.until(() => h.humanInbox().length === 1, "answer reaches human");
+    const [toBob] = h.store.log({ worker: "bob", limit: 10 }).filter((m) => m.to_name === "bob");
+    const [fromBob] = h.store.log({ worker: "bob", limit: 10 }).filter((m) => m.from_name === "bob");
+    assert.equal(fromBob.reply_to, toBob.id);
+    assert.equal(fromBob.thread_id, toBob.thread_id);
+    assert.equal(fromBob.hops, 2);
+  });
+});
+
+describe("slots and preemption", () => {
+  test("M=1: the idle worker is closed to make room, and resumed later", async () => {
+    h = new Harness({ maxOpen: 1 }).start();
+    const a1 = h.send("alice", "one");
+    await h.until(() => h.msg(a1).status === "done", "alice done");
+    const first = h.session("alice");
+    const b = h.send("bob", "two");
+    await h.until(() => h.msg(b).status === "done", "bob done");
+    assert.ok(first.closed, "alice closed");
+    assert.match(h.events("close", "alice")[0].detail!, /preempted for bob/);
+    const a2 = h.send("alice", "three");
+    await h.until(() => h.msg(a2).status === "done", "alice done again");
+    assert.equal(h.session("alice").options.resume, first.sessionId, "resumed the same session");
+  });
+
+  test("closed workers are opened oldest-waiting-message first", async () => {
+    h = new Harness({ maxOpen: 1 }, ["alice", "bob", "carol"]);
+    h.behaviors.set("alice", (s) => s.turn({ delayMs: 100 }));
+    h.start();
+    h.send("alice", "busy work");
+    await h.until(() => h.worker("alice").state === "BUSY", "alice busy");
+    const b = h.send("bob", "first in line");
+    await sleep(5);
+    const c = h.send("carol", "second in line");
+    await h.until(() => h.msg(c).status === "done", "carol done");
+    const opens = h.events("open").map((e) => e.worker);
+    assert.deepEqual(opens, ["alice", "bob", "carol"]);
+    assert.equal(h.msg(b).status, "done");
+  });
+
+  test("a worker with running background tasks is not preempted", async () => {
+    h = new Harness({ maxOpen: 1 }).start();
+    const a = h.send("alice", "start a job");
+    await h.until(() => h.msg(a).status === "done", "alice done");
+    h.session("alice").setBackground([{ task_id: "t1", description: "build" }]);
+    const b = h.send("bob", "hi");
+    await sleep(100);
+    assert.equal(h.worker("bob").state, "CLOSED");
+    assert.equal(h.msg(b).status, "queued");
+    h.session("alice").setBackground([]);
+    h.manager.kick();
+    await h.until(() => h.msg(b).status === "done", "bob done after job ends");
+  });
+
+  test("an attached worker holds a slot", async () => {
+    h = new Harness({ maxOpen: 1 }).start();
+    const a = h.send("alice", "hi");
+    await h.until(() => h.msg(a).status === "done", "alice done");
+    h.store.updateWorker("alice", { request: "attach" });
+    await h.until(() => h.worker("alice").state === "ATTACHED", "attached");
+    assert.ok(h.session("alice").closed);
+    const b = h.send("bob", "hi");
+    await sleep(100);
+    assert.equal(h.msg(b).status, "queued", "no slot while alice is attached");
+    h.store.updateWorker("alice", { request: "detach" });
+    await h.until(() => h.msg(b).status === "done", "bob runs after detach");
+  });
+});
+
+describe("idle close", () => {
+  test("closes an idle worker after the cache lifetime", async () => {
+    h = new Harness({ cacheTtlSec: 0.15 }).start();
+    const a = h.send("alice", "hi");
+    await h.until(() => h.msg(a).status === "done", "done");
+    await sleep(50);
+    assert.equal(h.worker("alice").state, "IDLE", "still open within the TTL");
+    await h.until(() => h.worker("alice").state === "CLOSED", "closed after TTL");
+    assert.match(h.events("close", "alice")[0].detail!, /cache lifetime/);
+  });
+
+  test("holds a worker with background tasks until BG_HOLD_MAX, then stops the tasks and closes", async () => {
+    h = new Harness({ cacheTtlSec: 0.05, bgHoldMaxSec: 0.4 }).start();
+    const a = h.send("alice", "start job");
+    await h.until(() => h.msg(a).status === "done", "done");
+    const s = h.session("alice");
+    s.setBackground([{ task_id: "t1", description: "long build" }]);
+    await sleep(200);
+    assert.equal(h.worker("alice").state, "IDLE", "held open while the task runs");
+    await h.until(() => h.worker("alice").state === "CLOSED", "closed after BG_HOLD_MAX", 3_000);
+    assert.deepEqual(s.stoppedTasks, ["t1"]);
+    assert.match(h.events("close", "alice")[0].detail!, /background/);
+  });
+});
+
+describe("compaction", () => {
+  test("cold cache: compacts above T1 before delivering", async () => {
+    h = new Harness({ t1: 30_000, t2: 80_000 });
+    h.initialTokens = 40_000;
+    h.start();
+    const a = h.send("alice", "hi");
+    await h.until(() => h.msg(a).status === "done", "done");
+    const s = h.session("alice");
+    assert.equal(s.sent[0], "/compact");
+    assert.match(s.sent[1], /--- message/);
+    assert.match(h.events("compact-start")[0].detail!, /T1 \(30000\), cache cold/);
+    assert.equal(h.events("compact-done").length, 1);
+  });
+
+  test("warm cache: does not compact between T1 and T2, compacts above T2", async () => {
+    h = new Harness({ t1: 30_000, t2: 80_000 }).start();
+    const a = h.send("alice", "one");
+    await h.until(() => h.msg(a).status === "done", "one done");
+    const s = h.session("alice");
+    s.tokens = 50_000; // between T1 and T2, cache warm
+    const b = h.send("alice", "two");
+    await h.until(() => h.msg(b).status === "done", "two done");
+    assert.ok(!s.sent.includes("/compact"));
+    s.tokens = 90_000; // above T2
+    const c = h.send("alice", "three");
+    await h.until(() => h.msg(c).status === "done", "three done");
+    assert.equal(s.sent.at(-2), "/compact");
+    assert.match(h.events("compact-start")[0].detail!, /T2 \(80000\), cache warm/);
+  });
+
+  test("an auto-compaction is logged as a warning event", async () => {
+    h = new Harness();
+    h.behaviors.set("alice", (s) => {
+      s.hooks.onCompact("auto", 470_000);
+      s.turn();
+    });
+    h.start();
+    const a = h.send("alice", "hi");
+    await h.until(() => h.msg(a).status === "done", "done");
+    assert.equal(h.events("auto-compact").length, 1);
+  });
+});
+
+describe("failures", () => {
+  test("a failed turn is retried with backoff and then succeeds", async () => {
+    h = new Harness();
+    h.behaviors.set("alice", (s) => s.turn({ subtype: s.sent.length === 1 ? "error_during_execution" : "success" }));
+    h.start();
+    const a = h.send("alice", "hi");
+    await h.until(() => h.msg(a).status === "done", "done");
+    assert.equal(h.msg(a).attempts, 2);
+    assert.equal(h.events("turn-failed").length, 1);
+  });
+
+  test("after maxRetries the message is marked failed and the human is told", async () => {
+    h = new Harness({ maxRetries: 3 });
+    h.behaviors.set("alice", (s) => s.turn({ subtype: "error_during_execution" }));
+    h.start();
+    const a = h.send("alice", "hi");
+    await h.until(() => h.msg(a).status === "failed", "failed");
+    assert.equal(h.session("alice").sent.length, 3);
+    assert.equal(h.msg(a).attempts, 3);
+    const note = h.humanInbox().find((m) => m.from_name === "system");
+    assert.match(note!.body, new RegExp(`${a}.*marked failed`));
+  });
+
+  test("a session that dies mid-turn is reopened and the message redelivered", async () => {
+    h = new Harness();
+    h.behaviors.set("alice", (s, text) => (s.index === 0 ? s.crash("exit code 1") : answer(s, text)));
+    h.start();
+    const a = h.send("alice", "hi");
+    await h.until(() => h.msg(a).status === "done", "done");
+    const [first, second] = h.sessionsOf("alice");
+    assert.equal(second.options.resume, first.sessionId, "resumed the crashed session");
+    assert.match(h.events("open-failed", "alice")[0].detail!, /ended unexpectedly/);
+    assert.equal(h.msg(a).attempts, 2);
+  });
+
+  test("a stuck turn is interrupted after BUSY_TIMEOUT and the message redelivered", async () => {
+    h = new Harness({ busyTimeoutSec: 0.1 });
+    h.behaviors.set("alice", (s) => (s.sent.length === 1 ? s.hooks.onTurnStart() : s.turn()));
+    h.start();
+    const a = h.send("alice", "hi");
+    await h.until(() => h.msg(a).status === "done", "done");
+    const s = h.session("alice");
+    assert.equal(s.interrupts, 1);
+    assert.equal(h.sessionsOf("alice").length, 1, "same session: the interrupt worked");
+    assert.ok(h.humanInbox().some((m) => /BUSY_TIMEOUT/.test(m.body)));
+  });
+
+  test("a turn that ignores the interrupt is closed after the grace period", async () => {
+    h = new Harness({ busyTimeoutSec: 0.1 });
+    h.behaviors.set("alice", (s, text) => {
+      if (s.index === 0) {
+        s.ignoreInterrupt = true;
+        s.hooks.onTurnStart(); // never finishes
+      } else answer(s, text);
+    });
+    h.start();
+    const a = h.send("alice", "hi");
+    await h.until(() => h.msg(a).status === "done", "done");
+    const [first] = h.sessionsOf("alice");
+    assert.ok(first.closed);
+    assert.equal(first.interrupts, 1);
+    assert.match(h.events("close", "alice")[0].detail!, /stuck after interrupt/);
+  });
+});
+
+describe("self-started turns", () => {
+  test("a turn the worker starts by itself blocks delivery until it ends", async () => {
+    h = new Harness().start();
+    const a = h.send("alice", "hi");
+    await h.until(() => h.msg(a).status === "done", "done");
+    const s = h.session("alice");
+    s.turn({ delayMs: 150 }); // e.g. a background shell finished
+    await h.until(() => h.worker("alice").state === "BUSY", "busy from self-turn");
+    const b = h.send("alice", "more");
+    await sleep(60);
+    assert.equal(h.msg(b).status, "queued");
+    await h.until(() => h.msg(b).status === "done", "delivered after self-turn");
+    const selfDone = h.events("self-turn-done")[0].id;
+    const deliver = h.events("deliver").find((e) => e.detail!.includes(b))!.id;
+    assert.ok(selfDone < deliver);
+  });
+});
+
+describe("transcripts", () => {
+  test("resumes when the transcript exists", async () => {
+    h = new Harness();
+    h.writeTranscript("keep-me");
+    h.store.updateWorker("alice", { session_id: "keep-me" });
+    h.start();
+    const a = h.send("alice", "hi");
+    await h.until(() => h.msg(a).status === "done", "done");
+    assert.equal(h.session("alice").options.resume, "keep-me");
+  });
+
+  test("starts fresh from the notes file when the transcript is gone", async () => {
+    h = new Harness();
+    h.store.updateWorker("alice", { session_id: "deleted-by-cleanup" });
+    h.start();
+    const a = h.send("alice", "hi");
+    await h.until(() => h.msg(a).status === "done", "done");
+    const s = h.session("alice");
+    assert.equal(s.options.resume, undefined);
+    assert.match(s.sent[0], /could not be restored.*notes file/s);
+    assert.equal(h.events("transcript-missing").length, 1);
+  });
+});
+
+describe("attach / detach", () => {
+  test("attach --interrupt stops a busy turn, requeues it, and attaches", async () => {
+    h = new Harness();
+    h.behaviors.set("alice", (s) => s.turn({ delayMs: 10_000 }));
+    h.start();
+    const a = h.send("alice", "long task");
+    await h.until(() => h.worker("alice").state === "BUSY", "busy");
+    h.store.updateWorker("alice", { request: "attach-interrupt" });
+    await h.until(() => h.worker("alice").state === "ATTACHED", "attached");
+    assert.equal(h.session("alice").interrupts, 1);
+    assert.equal(h.msg(a).status, "queued", "requeued for after detach");
+    h.behaviors.set("alice", answer);
+    h.store.updateWorker("alice", { request: "detach" });
+    await h.until(() => h.msg(a).status === "done", "delivered after detach");
+  });
+
+  test("attach is refused for a worker that never ran", async () => {
+    h = new Harness().start();
+    h.store.updateWorker("alice", { request: "attach" });
+    await h.until(() => h.worker("alice").request === null, "request cleared");
+    assert.equal(h.worker("alice").state, "CLOSED");
+    assert.equal(h.events("attach-refused").length, 1);
+  });
+});
+
+describe("lifecycle", () => {
+  test("restart: in-flight messages are requeued and delivered", async () => {
+    h = new Harness();
+    const a = h.send("alice", "hi");
+    h.store.markInFlight([a]);
+    h.store.updateWorker("alice", { state: "BUSY" });
+    h.start();
+    await h.until(() => h.msg(a).status === "done", "done");
+    assert.equal(h.msg(a).attempts, 2);
+  });
+
+  test("shutdown waits for running turns and closes every session", async () => {
+    h = new Harness();
+    h.behaviors.set("alice", (s) => s.turn({ delayMs: 150 }));
+    h.start();
+    const a = h.send("alice", "hi");
+    await h.until(() => h.worker("alice").state === "BUSY", "busy");
+    await h.stop();
+    assert.equal(h.msg(a).status, "done");
+    assert.ok(h.session("alice").closed);
+    assert.equal(h.worker("alice").state, "CLOSED");
+    assert.equal(h.store.getMeta("heartbeat"), undefined);
+  });
+});
