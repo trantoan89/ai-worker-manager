@@ -198,7 +198,7 @@ export class Harness {
   readonly costBySession = new Map<string, number>();
   readonly logs: string[] = [];
   /** Calls of the (recording) desktop notifier; tests never show a real toast. */
-  readonly notifications: { from: string; body: string }[] = [];
+  readonly notifications: { from: string; body: string; id?: string }[] = [];
   initialTokens = 20_000;
   /** What each fake result adds to its session's total_cost_usd (a power of two keeps sums exact). */
   turnCost = 0.25;
@@ -267,7 +267,7 @@ export class Harness {
       handleSignals: false,
       ...deps,
       // after the spread: an explicit `notify: undefined` must never fall back to the real notifier
-      notify: deps.notify ?? ((from, body) => void this.notifications.push({ from, body })),
+      notify: deps.notify ?? ((from, body, id) => void this.notifications.push({ from, body, id })),
     });
   }
 

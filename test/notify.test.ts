@@ -1,9 +1,24 @@
 import assert from "node:assert/strict";
 import type { ChildProcess, SpawnOptions } from "node:child_process";
 import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, test } from "node:test";
-import { BODY_ENV, BODY_MAX_CHARS, TITLE_ENV, createNotifier, toastText, type SpawnFn } from "../src/notify.ts";
+import { pathToFileURL } from "node:url";
+import {
+  ACTION_ENV,
+  BODY_ENV,
+  BODY_MAX_CHARS,
+  KEEP_FILES,
+  LAUNCH_ENV,
+  TITLE_ENV,
+  createNotifier,
+  toastText,
+  writeFullText,
+  type SpawnFn,
+} from "../src/notify.ts";
 
 interface Call {
   command: string;
@@ -232,5 +247,86 @@ describe("notifier", () => {
     await sleep(60);
     assert.equal(kills.count, 0);
     assert.deepEqual(logs, []);
+  });
+
+  describe("full message file (click to open)", () => {
+    const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "awm-notify-"));
+
+    test("the full body goes to <dir>/<id>.txt and the toast opens it", () => {
+      const dir = tmp();
+      const calls: Call[] = [];
+      const body = "Trần Quốc Bảo ".repeat(40) + "\nend";
+      createNotifier(() => {}, { platform: "win32", spawn: fakeSpawn(calls), dir })("qa", body, "m123");
+      const file = path.join(dir, "m123.txt");
+      const text = fs.readFileSync(file, "utf8");
+      assert.ok(text.startsWith("﻿From: qa\r\n"), text.slice(0, 40));
+      assert.ok(text.includes("Id: m123\r\n\r\n"));
+      assert.ok(text.endsWith(body.replace("\n", "\r\n") + "\r\n"), "full body, CRLF");
+      const env = calls[0].options.env!;
+      assert.equal(env[LAUNCH_ENV], pathToFileURL(file).href);
+      assert.equal(env[ACTION_ENV], "Open full message");
+      assert.ok(Array.from(String(env[BODY_ENV])).length <= BODY_MAX_CHARS, "toast body still cut");
+    });
+
+    test("without a dir or an id the toast is not clickable", () => {
+      const dir = tmp();
+      const calls: Call[] = [];
+      createNotifier(() => {}, { platform: "win32", spawn: fakeSpawn(calls) })("qa", "hi", "m1");
+      createNotifier(() => {}, { platform: "win32", spawn: fakeSpawn(calls), dir })("qa", "hi");
+      for (const c of calls) {
+        assert.equal(c.options.env?.[LAUNCH_ENV], "");
+        assert.equal(c.options.env?.[ACTION_ENV], "");
+      }
+      assert.deepEqual(fs.readdirSync(dir), []);
+    });
+
+    test("ids cannot escape the dir", () => {
+      const dir = tmp();
+      writeFullText(dir, "../../x/y", "qa", "hi");
+      assert.deepEqual(fs.readdirSync(dir), ["______x_y.txt"]);
+    });
+
+    test("a failed write is logged and the toast is still shown, not clickable", () => {
+      const dir = tmp();
+      const blocker = path.join(dir, "file");
+      fs.writeFileSync(blocker, "");
+      const logs: string[] = [];
+      const calls: Call[] = [];
+      createNotifier((l) => logs.push(l), { platform: "win32", spawn: fakeSpawn(calls), dir: blocker })("qa", "hi", "m1");
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].options.env?.[LAUNCH_ENV], "");
+      assert.equal(logs.length, 1);
+      assert.match(logs[0], /notify failed - writing the full message failed: /);
+    });
+
+    test("pending: a single one keeps its file, a summary opens the folder", () => {
+      const dir = tmp();
+      const calls: Call[] = [];
+      const notify = createNotifier(() => {}, { platform: "win32", spawn: fakeSpawn(calls), dir });
+      notify("alice", "1", "m1");
+      notify("bob", "2", "m2");
+      notify("coder", "3", "m3");
+      calls[0].child.emit("close", 0, null);
+      assert.equal(calls[2].options.env?.[LAUNCH_ENV], pathToFileURL(path.join(dir, "m3.txt")).href);
+      notify("x", "4", "m4");
+      notify("y", "5", "m5");
+      calls[1].child.emit("close", 0, null);
+      assert.match(String(calls[3].options.env?.[TITLE_ENV]), /2 more messages$/);
+      assert.equal(calls[3].options.env?.[LAUNCH_ENV], pathToFileURL(dir).href);
+      assert.equal(calls[3].options.env?.[ACTION_ENV], "Open messages folder");
+      assert.equal(fs.readdirSync(dir).length, 5, "every message has its file");
+    });
+
+    test(`only the newest ${KEEP_FILES} files are kept`, () => {
+      const dir = tmp();
+      for (let i = 0; i < KEEP_FILES + 5; i++) {
+        const uri = writeFullText(dir, `m${String(i).padStart(4, "0")}`, "qa", "x");
+        const t = new Date(Date.now() - (KEEP_FILES + 5 - i) * 1000);
+        fs.utimesSync(new URL(uri), t, t);
+      }
+      const left = fs.readdirSync(dir).sort();
+      assert.equal(left.length, KEEP_FILES);
+      assert.equal(left[0], "m0005.txt");
+    });
   });
 });

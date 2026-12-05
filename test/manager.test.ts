@@ -366,7 +366,10 @@ describe("human notifications", () => {
     h.send("alice", "go");
     await h.until(() => h.notifications.length === 1, "notified");
     await sleep(150); // many more ticks
-    assert.deepEqual(h.notifications, [{ from: "alice", body: `done: "x" <b> & $(whoami)` }]);
+    assert.equal(h.notifications.length, 1);
+    const [n] = h.notifications;
+    assert.deepEqual({ from: n.from, body: n.body }, { from: "alice", body: `done: "x" <b> & $(whoami)` });
+    assert.match(String(n.id), /^m/, "the message id names the full-text file");
   });
 
   test("notify=false: the message is printed but the notifier is never called", async () => {

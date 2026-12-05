@@ -124,7 +124,7 @@ export class Manager {
     this.cfg = cfg;
     this.store = store;
     const merged = { ...DEFAULT_DEPS, ...deps };
-    this.deps = { ...merged, notify: deps.notify ?? createNotifier(merged.log) };
+    this.deps = { ...merged, notify: deps.notify ?? createNotifier(merged.log, { dir: path.join(cfg.dataDir, "notify") }) };
   }
 
   // ------------------------------------------------------------ lifecycle
@@ -821,7 +821,7 @@ export class Manager {
       this.deps.log(`\n\x1b[1m[${t}] message for human from ${m.from_name}\x1b[0m (id=${m.id}${m.reply_to ? ` reply_to=${m.reply_to}` : ""})\n${m.body}\n`);
       if (this.cfg.notify) {
         try {
-          this.deps.notify(m.from_name, m.body);
+          this.deps.notify(m.from_name, m.body, m.id);
         } catch (e) {
           this.deps.log(`[${t}] notify failed - ${String((e as Error)?.message ?? e)}`);
         }
