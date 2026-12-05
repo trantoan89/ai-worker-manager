@@ -23,6 +23,7 @@ node --no-warnings --test --test-name-pattern="preempt" "test/**/*.test.ts"   # 
 npm run awm -- <command>                  # same as bin/awm (bash) or bin\awm.cmd
 npm run probe -- t1|t3|t4|t5|t7|t8|t9|all # SDK behaviour probes (probe/sdk-probe.ts); t9 uses a local fake API (free)
 AWM_CONFIG=examples/smoke/awm.config.json bin/awm start   # two-worker smoke setup: M=1, 60 s cache TTL, isolated CLAUDE_CONFIG_DIR
+bin/awm supervise                         # daemon with crash restarts + rotating log; scripts/autostart.ps1 runs it at logon (DESIGN.md §15.4)
 ```
 
 - The probes (except t9) and the smoke setup make **real API calls**, through the auth copied from the user's `~/.claude/settings.json`. Run them only when needed.

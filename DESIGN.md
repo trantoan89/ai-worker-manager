@@ -407,7 +407,7 @@ Notes:
 
 ### 15.2 Manager CLI
 
-`awm start`, `awm stop`, `awm send`, `awm status`, `awm cost`, `awm inbox`, `awm log`, `awm events`, `awm attach`, `awm detach`.
+`awm start`, `awm supervise`, `awm stop`, `awm send`, `awm status`, `awm cost`, `awm inbox`, `awm log`, `awm events`, `awm attach`, `awm detach`.
 
 ### 15.3 Why TypeScript
 
@@ -416,6 +416,20 @@ Notes:
 - New SDK options tend to appear in TypeScript first (for example `persistSession`, custom system prompt objects).
 - `node:sqlite` is built into recent Node versions, so storage needs no extra dependency.
 - Python would also work. It has a cleaner long-lived client (`ClaudeSDKClient`), but resuming with that client is not shown in the docs.
+
+### 15.4 Running unattended
+
+- `awm supervise` (`src/supervise.ts`) runs `awm start` as a child process and appends its output, without ANSI codes, to `<dataDir>/logs/awm.log`. The log rotates at 10 MB, and 5 old files are kept.
+- When the daemon exits with a non-zero code (a crash, or the process was killed), the supervisor restarts it after 10 s. The delay doubles for each crash in a row, up to 5 min; a run of 10 min or more resets it.
+- Before a restart it waits for the dead daemon's heartbeat to go stale (`awm start` refuses while it is fresh). If the heartbeat stays fresh for 15 s, another daemon is running, and the supervisor exits.
+- Exit code 0 (after `awm stop`, or Ctrl+C) ends supervision. If a daemon is already running when the supervisor starts, it exits without starting one.
+- `scripts/autostart.ps1 install|uninstall|status` registers a Task Scheduler task that runs `awm supervise` in a hidden PowerShell window at the human's logon:
+  - interactive and not elevated, because toasts need the human's session;
+  - no execution time limit (the default is 72 h);
+  - runs on battery;
+  - one instance at a time.
+  `install -DryRun` prints the task without registering it. `uninstall` runs `awm stop` first.
+- Stop the daemon with `awm stop`, not by ending the task. Ending the task kills only the PowerShell window, and the node processes keep running. Logging off kills the daemon and its sessions; on the next logon, startup recovery (§13) resets the workers and requeues in-flight messages.
 
 ## 16. Worker configuration
 

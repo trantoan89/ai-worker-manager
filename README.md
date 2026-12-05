@@ -35,6 +35,20 @@ Add `bin/` to your PATH, or call `bin/awm` (bash) or `bin\awm.cmd` (cmd/PowerShe
 | `awm events [<worker>] [-n 40]` | Manager event log: open, close, deliver, compact, failures. |
 | `awm attach <worker> [--interrupt]` | Take over a worker's session. Prints the `claude --resume` command to run. |
 | `awm detach <worker>` | Give the worker back to the manager. |
+| `awm supervise` | Run the daemon and restart it after a crash; output goes to `<dataDir>/logs/awm.log`. |
+
+### Running unattended (Windows)
+
+`scripts/autostart.ps1` registers a Task Scheduler task that runs `awm supervise` hidden at your logon. It runs as you, not elevated, only while you are logged on, with no time limit.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\autostart.ps1 install -DryRun     # show what would be registered
+powershell -ExecutionPolicy Bypass -File scripts\autostart.ps1 install -StartNow   # register and start now
+powershell -ExecutionPolicy Bypass -File scripts\autostart.ps1 status
+powershell -ExecutionPolicy Bypass -File scripts\autostart.ps1 uninstall           # awm stop, then remove the task
+```
+
+Options: `-Config <file>` (default: `AWM_CONFIG`, else `awm.config.json`) and `-TaskName <name>` (one task per config). Stop the daemon with `awm stop`; it starts again at the next logon or with `Start-ScheduledTask -TaskName "AI Worker Manager"`. Don't end it from Task Scheduler: that leaves the node processes running.
 
 Workers send messages with their `send_message` tool. Detached jobs started by a worker report back with `awm send --to <worker> "..."`. The sender is taken from the worker's environment.
 

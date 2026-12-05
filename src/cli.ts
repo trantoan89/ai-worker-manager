@@ -4,6 +4,7 @@
  *
  *   awm start                         run the scheduler daemon (foreground)
  *   awm stop                          ask the daemon to stop
+ *   awm supervise                     run the daemon, restart it after a crash, log to <dataDir>/logs/awm.log
  *   awm send --to <name> [--reply-to <id>] <text...>   (text "-" = read stdin)
  *   awm status
  *   awm cost [-d <days>]              spend per day and worker (default 7 days)
@@ -13,12 +14,15 @@
  *   awm attach <worker> [--interrupt] take over a worker's session in the CLI
  *   awm detach <worker>               give it back to the manager
  */
+import { spawn } from "node:child_process";
 import fs from "node:fs";
+import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
-import { loadConfig, type Config } from "./config.ts";
+import { CLI_PATH, loadConfig, type Config } from "./config.ts";
 import { Manager } from "./manager.ts";
 import { sendMessage } from "./messages.ts";
+import { supervise } from "./supervise.ts";
 import { startOfToday, Store, type MessageRow, type WorkerRow } from "./store.ts";
 
 const HEARTBEAT_STALE_MS = 5_000;
@@ -108,6 +112,28 @@ async function main() {
       return;
     }
 
+    case "supervise": {
+      const stop = new AbortController();
+      // Ctrl+C reaches the daemon too, which shuts down by itself; just do not restart it.
+      process.on("SIGINT", () => stop.abort());
+      process.on("SIGTERM", () => stop.abort());
+      const logFile = path.join(cfg.dataDir, "logs", "awm.log");
+      console.log(`supervising the daemon; log: ${logFile}`);
+      process.exitCode = await supervise({
+        spawnDaemon: () =>
+          spawn(process.execPath, ["--no-warnings", CLI_PATH, "start"], {
+            env: process.env,
+            stdio: ["ignore", "pipe", "pipe"],
+            windowsHide: true,
+          }),
+        daemonAlive: () => daemonAlive(store),
+        logFile,
+        echo: (t) => process.stdout.write(t),
+        stopSignal: stop.signal,
+      });
+      return;
+    }
+
     case "stop": {
       if (!daemonAlive(store)) fail("no daemon is running");
       store.setMeta("stop", "1");
@@ -169,6 +195,8 @@ spent today: ${usd(spent)} of ${usd(cfg.dailyBudgetUsd)}${paused ? "  PAUSED: no
         console.log(`
 spent today: ${usd(spent)} (no dailyBudgetUsd)`);
       }
+      const logFile = path.join(cfg.dataDir, "logs", "awm.log");
+      if (fs.existsSync(logFile)) console.log(`log (awm supervise): ${logFile}`);
       const human = counts.get("human") ?? 0;
       if (human) console.log(`\n${human} unread message(s) for you: awm inbox`);
       return;
