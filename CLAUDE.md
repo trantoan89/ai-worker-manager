@@ -56,7 +56,7 @@ The daemon writes `meta.heartbeat` every tick. The CLI treats a heartbeat older 
 
 **Scheduler loop** (`Manager.step`, serialized via `tick()`/`kick()`). Each tick does, in order:
 1. Handle attach/detach requests.
-2. Handle stuck turns, then work out how many deliveries may start: none when today's spend has reached `dailyBudgetUsd` or during an API outage pause, one at a time while probing after the pause, otherwise any number.
+2. Handle stuck turns, then work out how many deliveries may start: none when today's spend has reached `dailyBudgetUsd` or during an API outage pause, one at a time while probing after the pause, otherwise any number. If any may start, give each message sent to a pool to one member (`assignPoolMail`: thread affinity, then a free member, else it waits in the pool; DESIGN.md §6).
 3. Deliver to open `IDLE` workers that have mail.
 4. Open `CLOSED` workers that have mail, oldest waiting message first, closing the least-recently-used idle worker when `M` is reached.
 5. Close idle workers whose last API call is older than the cache TTL. A worker with live background tasks is held open for up to `bgHoldMaxSec`.
@@ -78,7 +78,7 @@ The daemon writes `meta.heartbeat` every tick. The CLI treats a heartbeat older 
 - `workerEnv` strips the parent's `CLAUDECODE` / `CLAUDE_CODE_*` variables. This matters when the daemon is started from inside a Claude Code session.
 - `workerEnv` sets `AWM_WORKER`, which `awm send` uses as the sender. That is how detached jobs report back as their worker.
 
-**Messaging.** The `send_message` tool (`src/tools.ts`) creates **one in-process MCP server per worker**, with the worker's name built into the handler. The SDK does not tell a tool handler which session called it. `src/messages.ts` holds the shared send rules (threads, hop budget with escalation to `human`, batch formatting), used by both the tool and the CLI.
+**Messaging.** The `send_message` tool (`src/tools.ts`) creates **one in-process MCP server per worker**, with the worker's name built into the handler. The SDK does not tell a tool handler which session called it. `src/messages.ts` holds the shared send rules (threads, hop budget with escalation to `human`, batch formatting), used by both the tool and the CLI. A worker entry with `count` is expanded by `expandPools` (src/config.ts) into members `<name>-1..N` with `pool` set; the pool name is an address, and `pools(cfg)` maps it to its members.
 
 ## Verified SDK behaviour
 

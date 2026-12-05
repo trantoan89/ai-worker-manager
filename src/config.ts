@@ -24,6 +24,16 @@ export interface WorkerConfig {
   disallowedTools?: string[];
   /** Notes/handoff file. Default: <dataDir>/notes/<name>.md */
   notes?: string;
+  /**
+   * Config only: make this entry a pool of `count` workers named <name>-1 ...
+   * <name>-<count> (DESIGN.md §6 "Worker pools"). "{name}" in workdir and
+   * notes is replaced by each member's name.
+   */
+  count?: number;
+  /** Config only: let the members of a pool share one workdir (e.g. read-only reviewers). */
+  sharedWorkdir?: boolean;
+  /** Set by loadConfig on pool members: the pool's name, which is also its address. */
+  pool?: string;
 }
 
 export interface Config {
@@ -98,6 +108,7 @@ export function loadConfig(file = configPath()): Config {
   c.dbPath = path.join(c.dataDir, "awm.db");
   if (c.claudeConfigDir) c.claudeConfigDir = path.resolve(base, c.claudeConfigDir);
 
+  c.workers = expandPools(c.workers);
   const names = new Set<string>();
   for (const w of c.workers) {
     if (!/^[a-z][a-z0-9_-]*$/i.test(w.name)) throw new Error(`invalid worker name: ${w.name}`);
@@ -106,6 +117,10 @@ export function loadConfig(file = configPath()): Config {
     names.add(w.name);
     w.workdir = path.resolve(base, w.workdir);
     w.notes = path.resolve(base, w.notes ?? path.join(c.dataDir, "notes", `${w.name}.md`));
+  }
+  for (const pool of pools(c).keys()) {
+    if (RESERVED_NAMES.has(pool)) throw new Error(`pool name is reserved: ${pool}`);
+    if (names.has(pool)) throw new Error(`pool name "${pool}" is also a worker name`);
   }
 
   if (typeof c.notify !== "boolean") throw new Error(`notify must be true or false, got ${JSON.stringify(c.notify)}`);
@@ -121,6 +136,44 @@ export function loadConfig(file = configPath()): Config {
     );
   }
   return c;
+}
+
+/**
+ * Expands each worker entry with `count` into a pool of members <name>-1 ...
+ * <name>-<count> (DESIGN.md §6). Members get their own workdir and notes file
+ * through "{name}"; sharing a workdir needs `sharedWorkdir: true`, sharing a
+ * notes file is never allowed.
+ */
+export function expandPools(workers: WorkerConfig[]): WorkerConfig[] {
+  const out: WorkerConfig[] = [];
+  for (const w of workers) {
+    if (w.count === undefined) {
+      const { count: _c, sharedWorkdir: _s, pool: _p, ...plain } = w;
+      out.push({ ...plain, workdir: plain.workdir.replaceAll("{name}", w.name), notes: plain.notes?.replaceAll("{name}", w.name) });
+      continue;
+    }
+    if (!Number.isInteger(w.count) || w.count < 1) throw new Error(`${w.name}: count must be a positive integer, got ${JSON.stringify(w.count)}`);
+    if (w.count > 1 && !w.workdir.includes("{name}") && !w.sharedWorkdir) {
+      throw new Error(
+        `${w.name}: count is ${w.count}, so each member needs its own workdir: put {name} in workdir (e.g. "../wt/{name}"), ` +
+          `or set "sharedWorkdir": true if the members only read it`,
+      );
+    }
+    if (w.count > 1 && w.notes && !w.notes.includes("{name}")) throw new Error(`${w.name}: notes must contain {name} when count > 1`);
+    const { count: _c, sharedWorkdir: _s, ...base } = w;
+    for (let i = 1; i <= w.count; i++) {
+      const name = `${w.name}-${i}`;
+      out.push({ ...base, name, pool: w.name, workdir: base.workdir.replaceAll("{name}", name), notes: base.notes?.replaceAll("{name}", name) });
+    }
+  }
+  return out;
+}
+
+/** pool name -> its members, in config order. */
+export function pools(cfg: Pick<Config, "workers">): Map<string, WorkerConfig[]> {
+  const m = new Map<string, WorkerConfig[]>();
+  for (const w of cfg.workers) if (w.pool) m.set(w.pool, [...(m.get(w.pool) ?? []), w]);
+  return m;
 }
 
 export function readUserAuth(): { apiKeyHelper?: string; baseUrl?: string } {

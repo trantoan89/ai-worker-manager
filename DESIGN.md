@@ -55,7 +55,7 @@ Validation at startup:
 | Field | Notes |
 |---|---|
 | `name` | Unique. It is the worker's address. |
-| `role` | Short description of what this worker is responsible for. In v1, one worker per role. |
+| `role` | Short description of what this worker is responsible for. Several workers can share a role as a pool (§6). |
 | `system_prompt` | Role instructions, list of the other workers, messaging rules (§9). |
 | `workdir` | The worker's own git worktree or directory (§12). |
 | `notes_path` | Persistent notes/handoff file the worker maintains (§7). |
@@ -72,7 +72,7 @@ Validation at startup:
 |---|---|
 | `id` | Unique. |
 | `from` | Worker name, `human`, or `system`. **Set by the manager**, never by the worker. |
-| `to` | Worker name or `human`. |
+| `to` | Worker name, pool name (§6) or `human`. A pool message gets its member's name when it is assigned. |
 | `time` | Set by the manager when the message is queued. |
 | `body` | Text. |
 | `reply_to` | Optional id of the message being answered. |
@@ -80,6 +80,7 @@ Validation at startup:
 | `hops` | Number of messages so far in the thread (§10). |
 | `status` | `queued`, `in_flight`, `done` or `failed`. |
 | `attempts` | Number of delivery attempts. |
+| `pool` | For a message sent to a pool: the pool's name, kept after assignment. |
 
 An **inbox** is all messages with `to = worker` and `status = queued`, ordered by `time`.
 
@@ -166,6 +167,20 @@ on wake:
 - Closed workers are served in order of their **oldest waiting message**.
 - When slots are full, the idle worker unused the longest is closed to make room (step 2).
 - Optional for later: a worker that has taken N turns in a row gives up its slot when others are waiting.
+
+### Worker pools
+
+- A worker entry with `"count": N` is a **pool**: N workers `<name>-1` ... `<name>-N` with the same role and settings. Each member is an ordinary worker with its own session, notes file, state and slot.
+  - `{name}` in `workdir` and `notes` becomes the member's name, so each member gets its own directory. Members may share a workdir only with `"sharedWorkdir": true` (for example read-only reviewers), and never share a notes file.
+  - The manager does not create git worktrees. Create them first (`git worktree add ../wt/coder-1`); otherwise a member starts in an empty directory.
+- The pool's name is an address. A message to it is queued with `to = <pool>`. At the start of a wake (before step 1) it is given to one member: `to` becomes the member and `messages.pool` keeps the pool's name. Which member:
+  1. A **reply** (`reply_to` set) goes to the member that last sent or received a message in that thread, other than the sender, even while that member is busy: it has the context. So a reviewer can answer `coder` and the answer reaches the coder that asked.
+  2. Otherwise a **free** member: no mail of its own, not attached, not backing off after failed opens. Open idle members first, warmest cache first. Then closed members, smallest context first, but only while a slot is free or can be made (counting closed workers already waiting for one).
+  3. Otherwise the message **stays in the pool** and goes to the first member that becomes free. A member gets one new task at a time, so queued work spreads over the members instead of piling onto one.
+- Nothing is assigned while no delivery may start (daily budget reached, outage pause), so the work goes to whichever member is free later.
+- A member that fails to open gives its pool messages back to the pool. Messages addressed to it by name stay with it.
+- Other workers see the pool as one line in their team list. Each member is told that it is one of N and to set `reply_to` when it asks about its task, so the answer comes back to it.
+- Members can still be addressed by name (`coder-2`) and attached, and appear separately in `awm status` and `awm cost`. `awm status` also shows pool messages waiting for a free member; `awm log <pool>` lists the pool's messages.
 
 ## 7. Delivery and compaction
 
@@ -361,8 +376,8 @@ Because of this, a message may be delivered **at least once**. Workers should tr
 ## 14. Observability
 
 - An append-only event log: state changes, deliveries, compactions, closes, failures.
-- `awm status`: each worker's state, inbox size, context tokens, idle time, whether its cache is warm, and today's spend.
-- `awm log <worker|thread>`: message history.
+- `awm status`: each worker's state, inbox size, context tokens, idle time, whether its cache is warm, and today's spend; pool messages waiting for a free member.
+- `awm log <worker|pool|thread>`: message history.
 - `awm cost [-d days]`: spend, turns and output tokens per day and worker.
 
 ### Cost
@@ -521,7 +536,6 @@ Two claims from the docs research were corrected by these tests:
 
 ## 17. Future work
 
-- Role queues: several workers per role, with any idle worker of that role taking the next message.
 - Message priorities.
 - Turn-count time slices for fairness (§6).
 - A reviewer worktree: the coder's diff applied to a separate worktree where a reviewer may run any code without touching the coder's files (§12).

@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import type { Config } from "../src/config.ts";
+import { expandPools, type Config } from "../src/config.ts";
 import { Manager, type ManagerDeps } from "../src/manager.ts";
 import { sendMessage } from "../src/messages.ts";
 import type { SessionHooks, SessionLike } from "../src/session.ts";
@@ -202,8 +202,11 @@ export class Harness {
   initialTokens = 20_000;
   /** What each fake result adds to its session's total_cost_usd (a power of two keeps sums exact). */
   turnCost = 0.25;
+  /** Workers whose session fails to open (createSession throws). */
+  readonly failOpen = new Set<string>();
   private running?: Promise<void>;
 
+  /** `workers`: names; "coder*2" is a pool "coder" of two members (coder-1, coder-2). */
   constructor(over: Partial<Config> = {}, workers = ["alice", "bob"], deps: Partial<ManagerDeps> = {}) {
     this.dir = fs.mkdtempSync(path.join(os.tmpdir(), "awm-test-"));
     const d = this.dir;
@@ -229,12 +232,18 @@ export class Harness {
       inheritAuthFromUserSettings: false,
       env: {},
       settings: {},
-      workers: workers.map((name) => ({
-        name,
-        role: `test worker ${name}`,
-        workdir: path.join(d, "work", name),
-        notes: path.join(d, "notes", `${name}.md`),
-      })),
+      workers: expandPools(
+        workers.map((spec) => {
+          const [name, count] = spec.split("*");
+          return {
+            name,
+            role: `test worker ${name}`,
+            workdir: path.join(d, "work", "{name}"),
+            notes: path.join(d, "notes", "{name}.md"),
+            ...(count ? { count: Number(count) } : {}),
+          };
+        }),
+      ),
       ...over,
     };
     this.store = new Store(this.cfg.dbPath);
@@ -242,6 +251,7 @@ export class Harness {
     this.manager = new Manager(this.cfg, this.store, {
       createSession: (options, hooks) => {
         const worker = this.cfg.workers.find((w) => w.workdir === options.cwd)!.name;
+        if (this.failOpen.has(worker)) throw new Error(`cannot open ${worker}`);
         const s = new FakeSession(this, worker, this.sessionsOf(worker).length, options, hooks);
         this.sessions.push(s);
         return s;

@@ -4,6 +4,7 @@ import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   DEFAULT_ALLOWED_TOOLS,
+  pools,
   readUserAuth,
   transcriptExists,
   workerEnv,
@@ -15,7 +16,7 @@ import { createNotifier, type Notifier } from "./notify.ts";
 import { systemPromptAppend } from "./prompt.ts";
 import { WorkerSession, type SessionFactory, type SessionHooks, type SessionLike } from "./session.ts";
 import { notesFileHook } from "./hooks.ts";
-import { newId, startOfToday, type Store, type WorkerRow } from "./store.ts";
+import { newId, startOfToday, type MessageRow, type Store, type WorkerRow } from "./store.ts";
 import { AWM_SERVER, SEND_MESSAGE_TOOL, awmServer } from "./tools.ts";
 
 /** Injectable dependencies and timings (tests shrink the timings and fake the sessions). */
@@ -197,6 +198,8 @@ export class Manager {
     const paused = this.budgetPaused(now);
     // How many deliveries may start this tick: none while paused, one at a time while probing an outage.
     let slots = paused ? 0 : this.deliverySlots(now);
+    // While nothing may start, pool mail stays in its pool, for whichever member is free later.
+    if (slots > 0) this.assignPoolMail(now);
 
     const configured = new Set(cfg.workers.map((w) => w.name));
     const rows = new Map(
@@ -325,17 +328,100 @@ export class Manager {
     return this.live.size + attached;
   }
 
+  /** An open worker that may be closed to make room: idle, no mail, no background tasks. */
+  private isVictim(name: string, oldest: Map<string, number>): boolean {
+    const live = this.live.get(name);
+    const r = this.store.worker(name);
+    if (!live || r?.state !== "IDLE" || oldest.has(name) || live.inFlight || live.compacting || live.closing) return false;
+    return !live.session.bgTasks.length;
+  }
+
   /** The idle worker unused the longest, with no mail and no background tasks. */
   private pickVictim(oldest: Map<string, number>): string | undefined {
     let best: { name: string; t: number } | undefined;
     for (const [name, live] of this.live) {
-      const r = this.store.worker(name);
-      if (r?.state !== "IDLE" || oldest.has(name) || live.inFlight || live.compacting || live.closing) continue;
-      if (live.session.bgTasks.length) continue;
-      const t = live.session.lastApiTime ?? r.last_api_time ?? 0;
+      if (!this.isVictim(name, oldest)) continue;
+      const t = live.session.lastApiTime ?? this.store.worker(name)?.last_api_time ?? 0;
       if (!best || t < best.t) best = { name, t };
     }
     return best?.name;
+  }
+
+  // ------------------------------------------------------------ worker pools (DESIGN.md §6)
+
+  /**
+   * Gives each queued pool message to one member. A reply in a thread that a
+   * member already worked on goes to that member (it has the context), even
+   * while it is busy. Anything else goes to a free member (no mail of its
+   * own): an open idle one first, warmest cache first; else a closed one, if a
+   * slot is free or can be made, smallest context first. With no free member
+   * the message stays in the pool and goes to whichever member frees up first.
+   */
+  private assignPoolMail(now: number) {
+    const { store } = this;
+    let spare: number | undefined; // slots for closed members, computed when first needed
+    for (const [pool, members] of pools(this.cfg)) {
+      const msgs = store.queued(pool);
+      if (!msgs.length) continue;
+      const names = members.map((m) => m.name);
+      const counts = store.queuedCounts();
+      const hasMail = new Set(names.filter((n) => counts.has(n)));
+      for (const m of msgs) {
+        let target = this.threadMember(m, names, now);
+        if (!target) {
+          const free = names
+            .filter((n) => n !== m.from_name && !hasMail.has(n))
+            .map((n) => this.usableMember(n, now))
+            .filter((r): r is WorkerRow => !!r);
+          const lastApi = (r: WorkerRow) => this.live.get(r.name)?.session.lastApiTime ?? r.last_api_time ?? 0;
+          const idle = free.filter((r) => r.state === "IDLE" && this.live.has(r.name) && this.ready(this.live.get(r.name)!, now));
+          if (idle.length) {
+            target = idle.sort((a, b) => lastApi(b) - lastApi(a))[0].name;
+            if (spare !== undefined && this.isVictim(target, store.oldestQueued())) spare--;
+          } else {
+            const closed = free.filter((r) => r.state === "CLOSED");
+            spare ??= this.spareSlots();
+            if (closed.length && spare > 0) {
+              target = closed.sort((a, b) => (a.context_tokens ?? 0) - (b.context_tokens ?? 0))[0].name;
+              spare--;
+            }
+          }
+        }
+        if (target && store.assign(m.id, pool, target)) {
+          hasMail.add(target);
+          this.info(target, "assigned", `${m.id} from ${m.from_name} (pool ${pool})`);
+        }
+      }
+    }
+  }
+
+  /** A member that can take pool mail now: not attached or being attached, not backing off after failed opens. */
+  private usableMember(name: string, now: number): WorkerRow | undefined {
+    const r = this.store.worker(name);
+    if (!r || r.state === "ATTACHED" || r.request) return undefined;
+    if ((this.openBackoff.get(name)?.until ?? 0) > now) return undefined;
+    return r;
+  }
+
+  /** For a reply: the member that last sent or received a message in its thread (not its sender). */
+  private threadMember(m: MessageRow, names: string[], now: number): string | undefined {
+    if (!m.reply_to) return undefined;
+    const thread = this.store.log({ thread: m.thread_id, limit: 1000 });
+    for (let i = thread.length - 1; i >= 0; i--) {
+      for (const n of [thread[i].to_name, thread[i].from_name]) {
+        if (n !== m.from_name && names.includes(n)) return this.usableMember(n, now) ? n : undefined;
+      }
+    }
+    return undefined;
+  }
+
+  /** Sessions that could still be opened: free slots plus closable idle workers, minus closed workers already waiting. */
+  private spareSlots(): number {
+    const oldest = this.store.oldestQueued();
+    const victims = [...this.live.keys()].filter((n) => this.isVictim(n, oldest)).length;
+    const configured = new Set(this.cfg.workers.map((w) => w.name));
+    const waiting = this.store.workers().filter((r) => configured.has(r.name) && r.state === "CLOSED" && oldest.has(r.name)).length;
+    return this.cfg.maxOpen - this.openCount() + victims - waiting;
   }
 
   // ------------------------------------------------------------ open / deliver / close
@@ -487,6 +573,9 @@ export class Manager {
     const failures = prev + 1;
     this.openBackoff.set(name, { failures, until: Date.now() + Math.min(this.deps.retryBaseMs * 2 ** prev, 10 * 60_000) });
     this.info(name, "open-failed", `${error} (attempt ${failures})`);
+    // Pool mail need not wait for this member: another one can take it.
+    const back = this.store.returnToPool(name);
+    if (back) this.info(name, "returned-to-pool", `${back} message(s)`);
     if (failures === this.cfg.maxRetries) this.notifyHuman(`Worker ${name} failed to start ${failures} times. Last error: ${error}`);
   }
 

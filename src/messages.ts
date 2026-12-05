@@ -1,4 +1,4 @@
-import type { Config } from "./config.ts";
+import { pools, type Config } from "./config.ts";
 import { newId, type MessageRow, type Store } from "./store.ts";
 
 export type SendResult = { ok: true; id: string } | { ok: false; error: string };
@@ -26,7 +26,7 @@ export function sendMessage(
   cfg: Config,
   m: { from: string; to: string; body: string; replyTo?: string | null },
 ): SendResult {
-  const valid = [...cfg.workers.map((w) => w.name), "human"];
+  const valid = [...cfg.workers.map((w) => w.name), ...pools(cfg).keys(), "human"];
   if (!valid.includes(m.to)) return { ok: false, error: `unknown recipient "${m.to}". Valid: ${valid.join(", ")}` };
   if (!m.body.trim()) return { ok: false, error: "empty message body" };
 
@@ -43,7 +43,7 @@ export function sendMessage(
       hops = 1;
     }
 
-    const msg: Omit<MessageRow, "attempts"> = {
+    const msg: Omit<MessageRow, "attempts" | "pool"> = {
       id: newId("m"),
       from_name: m.from,
       to_name: m.to,

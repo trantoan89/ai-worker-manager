@@ -9,7 +9,7 @@
  *   awm status
  *   awm cost [-d <days>]              spend per day and worker (default 7 days)
  *   awm inbox [--peek]                messages for the human (marks them read)
- *   awm log [<worker>] [--thread <id>] [-n <count>]
+ *   awm log [<worker or pool>] [--thread <id>] [-n <count>]
  *   awm events [<worker>] [-n <count>]
  *   awm attach <worker> [--interrupt] take over a worker's session in the CLI
  *   awm detach <worker>               give it back to the manager
@@ -19,7 +19,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
-import { CLI_PATH, loadConfig, type Config } from "./config.ts";
+import { CLI_PATH, loadConfig, pools, type Config } from "./config.ts";
 import { Manager } from "./manager.ts";
 import { sendMessage } from "./messages.ts";
 import { supervise } from "./supervise.ts";
@@ -61,7 +61,8 @@ function table(rows: string[][]) {
 
 function printMessage(m: MessageRow) {
   const extra = [`id=${m.id}`, `thread=${m.thread_id}`, ...(m.reply_to ? [`reply_to=${m.reply_to}`] : []), m.status];
-  console.log(`[${time(m.time)}] ${m.from_name} -> ${m.to_name}  (${extra.join(" ")})`);
+  const to = m.pool ? `${m.to_name} (via pool ${m.pool})` : m.to_name;
+  console.log(`[${time(m.time)}] ${m.from_name} -> ${to}  (${extra.join(" ")})`);
   console.log(m.body.replace(/^/gm, "    "));
 }
 
@@ -186,6 +187,10 @@ async function main() {
         ]);
       }
       table(rows);
+      for (const [pool, members] of pools(cfg)) {
+        const n = counts.get(pool) ?? 0;
+        if (n) console.log(`pool ${pool}: ${n} message(s) waiting for a free member (${members.map((m) => m.name).join(", ")})`);
+      }
       const spent = [...today.values()].reduce((a, b) => a + b, 0);
       if (cfg.dailyBudgetUsd) {
         const paused = spent >= cfg.dailyBudgetUsd;
@@ -239,7 +244,7 @@ total: ${usd(total)}`);
         options: { thread: { type: "string" }, n: { type: "string", short: "n" } },
       });
       const worker = positionals[0];
-      if (worker && worker !== "human") needWorker(worker);
+      if (worker && worker !== "human" && !pools(cfg).has(worker)) needWorker(worker);
       for (const m of store.log({ worker, thread: values.thread, limit: Number(values.n ?? 30) })) printMessage(m);
       return;
     }

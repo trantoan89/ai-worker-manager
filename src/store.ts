@@ -45,6 +45,8 @@ export interface MessageRow {
   hops: number;
   status: MessageStatus;
   attempts: number;
+  /** For a message sent to a pool: the pool's name, kept after to_name is set to the member it was assigned to. */
+  pool?: string | null;
 }
 
 export interface EventRow {
@@ -139,6 +141,8 @@ export class Store {
     // Migrations for databases created by older versions.
     const cols = this.db.prepare("PRAGMA table_info(workers)").all() as unknown as { name: string }[];
     if (!cols.some((c) => c.name === "session_cost")) this.db.exec("ALTER TABLE workers ADD COLUMN session_cost REAL");
+    const mcols = this.db.prepare("PRAGMA table_info(messages)").all() as unknown as { name: string }[];
+    if (!mcols.some((c) => c.name === "pool")) this.db.exec("ALTER TABLE messages ADD COLUMN pool TEXT");
   }
 
   tx<T>(fn: () => T): T {
@@ -178,7 +182,7 @@ export class Store {
 
   // ------------------------------------------------------------ messages
 
-  insertMessage(m: Omit<MessageRow, "attempts">) {
+  insertMessage(m: Omit<MessageRow, "attempts" | "pool">) {
     this.db
       .prepare(
         "INSERT INTO messages (id, from_name, to_name, time, body, reply_to, thread_id, hops, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -209,6 +213,22 @@ export class Store {
       .prepare("SELECT to_name, COUNT(*) AS n FROM messages WHERE status = 'queued' GROUP BY to_name")
       .all() as unknown as { to_name: string; n: number }[];
     return new Map(rows.map((r) => [r.to_name, r.n]));
+  }
+
+  /** Give a queued pool message to one member (DESIGN.md §6). False if it was no longer queued in the pool. */
+  assign(id: string, pool: string, member: string): boolean {
+    const r = this.db
+      .prepare("UPDATE messages SET pool = to_name, to_name = ? WHERE id = ? AND to_name = ? AND status = 'queued'")
+      .run(member, id, pool);
+    return r.changes === 1;
+  }
+
+  /** Put a member's queued pool messages back in their pool (it cannot open). Returns how many. */
+  returnToPool(member: string): number {
+    const r = this.db
+      .prepare("UPDATE messages SET to_name = pool WHERE to_name = ? AND status = 'queued' AND pool IS NOT NULL")
+      .run(member);
+    return Number(r.changes);
   }
 
   markInFlight(ids: string[]) {
@@ -247,8 +267,8 @@ export class Store {
     let sql = "SELECT * FROM messages";
     const args: SQLInputValue[] = [];
     if (filter.worker) {
-      sql += " WHERE from_name = ? OR to_name = ?";
-      args.push(filter.worker, filter.worker);
+      sql += " WHERE from_name = ? OR to_name = ? OR pool = ?";
+      args.push(filter.worker, filter.worker, filter.worker);
     } else if (filter.thread) {
       sql += " WHERE thread_id = ?";
       args.push(filter.thread);

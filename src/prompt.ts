@@ -1,13 +1,27 @@
-import { CLI_PATH, type Config, type WorkerConfig } from "./config.ts";
+import { CLI_PATH, pools, type Config, type WorkerConfig } from "./config.ts";
 
 const fwd = (p: string) => p.replaceAll("\\", "/");
 
 /** Appended to the Claude Code preset system prompt (DESIGN.md §9). Kept stable so it caches. */
 export function systemPromptAppend(cfg: Config, w: WorkerConfig): string {
-  const team = cfg.workers
-    .filter((o) => o.name !== w.name)
-    .map((o) => `- ${o.name}: ${o.role}`)
-    .join("\n");
+  const poolLines = [...pools(cfg)].map(([pool, members]) => {
+    const names = members.map((m) => m.name).join(", ");
+    return (
+      `- ${pool}: ${members[0].role} (a pool of ${members.length} workers: ${names}). ` +
+      `Send new work to "${pool}": a free member takes it. A reply in a thread goes to the member already working on it. ` +
+      `Address a member by name only to reach that one.`
+    );
+  });
+  const team = [
+    ...cfg.workers.filter((o) => o.name !== w.name && !o.pool).map((o) => `- ${o.name}: ${o.role}`),
+    ...poolLines,
+  ].join("\n");
+  const others = w.pool ? cfg.workers.filter((o) => o.pool === w.pool && o.name !== w.name).map((o) => o.name) : [];
+  const poolNote = w.pool
+    ? `\nYou are one of the ${others.length + 1} members of the pool "${w.pool}"${others.length ? ` (the others: ${others.join(", ")})` : ""}. ` +
+      `Work sent to "${w.pool}" is shared out among the members; you see only what is given to you. ` +
+      `When you ask someone about your task, set reply_to so that the answer comes back to you.\n`
+    : "";
   const awm = `node --no-warnings "${fwd(CLI_PATH)}"`;
 
   return `
@@ -15,7 +29,7 @@ export function systemPromptAppend(cfg: Config, w: WorkerConfig): string {
 
 You are the worker "${w.name}" in a team of AI workers run by AI Worker Manager.
 Your role: ${w.role}
-${w.instructions ? `\n${w.instructions}\n` : ""}
+${poolNote}${w.instructions ? `\n${w.instructions}\n` : ""}
 ## Team
 
 ${team || "(no other workers)"}
