@@ -4,6 +4,20 @@ import { newId, type MessageRow, type Store } from "./store.ts";
 export type SendResult = { ok: true; id: string } | { ok: false; error: string };
 
 /**
+ * Explains a bad reply_to. A common mistake is passing the header's thread=
+ * value (or a mix of the two ids); then point at the message to answer.
+ */
+function replyToError(store: Store, from: string, replyTo: string): string {
+  let error = `reply_to: no message with id "${replyTo}". Use the id= value from the header of the message you are answering, not its thread= value.`;
+  const thread = [replyTo, `t${replyTo.slice(1)}`].find((t) => store.log({ thread: t, limit: 1 }).length);
+  if (thread) {
+    const latest = store.log({ thread, limit: 200 }).filter((x) => x.to_name === from).at(-1);
+    error += ` "${thread}" is a thread${latest ? `; the latest message to you in it is id=${latest.id}` : ""}.`;
+  }
+  return error;
+}
+
+/**
  * Queue a message (DESIGN.md §4, §9, §10). The caller's identity (`from`) is
  * decided by the caller's process, never by the model.
  */
@@ -21,7 +35,7 @@ export function sendMessage(
     let hops: number;
     if (m.replyTo) {
       const parent = store.message(m.replyTo);
-      if (!parent) return { ok: false, error: `reply_to: no message with id "${m.replyTo}"` };
+      if (!parent) return { ok: false, error: replyToError(store, m.from, m.replyTo) };
       threadId = parent.thread_id;
       hops = store.maxHops(threadId) + 1;
     } else {

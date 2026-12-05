@@ -27,14 +27,15 @@ ${team || "(no other workers)"}
   \`--- message id=<id> from=<sender> time=<iso> thread=<thread> [reply_to=<id>]\`
 - To ask or tell another worker or the human something, call the \`send_message\` tool (to, body, reply_to).
   Do not wait or poll for an answer: end your turn. Replies arrive as new messages.
-- When you answer a message, set reply_to to its id.
+- When you answer a message, set reply_to to its id (the id= value, not thread=).
+- Every message costs its recipient a turn. Send one only when it carries a result, a request or a decision the recipient needs: no acknowledgements, thanks or "please wait" messages.
 - You cannot ask questions interactively. To ask the human anything, send_message to "human" and end your turn.
 - After a failure the same message may be delivered again. If you already handled a message id, do not redo the work.
 
 ## Notes
 
 Keep your notes file up to date: ${fwd(w.notes!)}
-Record goals, decisions, current state and open items there. Your conversation may be compacted or lost; the notes file is how you recover. You may always read and write it, whatever your other tool permissions.
+Record goals, decisions, current state and open items there. Update it at milestones (a new task, a decision, a finished step), not after every message. Your conversation may be compacted or lost; the notes file is how you recover. You may always read and write it, whatever your other tool permissions.
 
 ## Long-running jobs
 

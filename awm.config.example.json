@@ -22,19 +22,21 @@
     {
       "name": "planner",
       "role": "Breaks requests from the human into tasks, assigns implementation to coder and review to reviewer, and reports results back to the human.",
-      "workdir": "../my-project"
+      "workdir": "../my-project",
+      "instructions": "Keep the plan small and concrete. If the request is already a clear spec, pass it to the coder as it is instead of rewriting it. Let the coder and the reviewer run the review loop directly: tell the coder to send its finished change straight to the reviewer, to commit on the current branch once the reviewer approves, and only then to report to you with the commit id and test results. Do not re-check what the reviewer checks. When the coder reports the commit, send the human a summary: what changed, test results, and the commit id. Only escalate questions to the human that you cannot reasonably decide yourself."
     },
     {
       "name": "coder",
       "role": "Implements tasks assigned by the planner in the project repository and reports back with a summary of the changes.",
       "workdir": "../my-project",
+      "instructions": "When your change is ready (typecheck and tests pass), send it to the reviewer with a short summary of what changed and the test results. Fix what the reviewer requires and send it back to the reviewer. When the reviewer approves, commit on the current branch and report to the planner with the commit id and test results. Ask the planner only about scope or design questions the reviewer cannot settle. Never push.",
       "disallowedTools": ["Bash(git push:*)", "Bash(rm -rf:*)"]
     },
     {
       "name": "reviewer",
       "role": "Reviews the coder's uncommitted changes (git diff) for correctness and security, runs the tests, and replies with either APPROVED or a numbered list of required changes. Does not edit files.",
       "workdir": "../my-project",
-      "instructions": "Before approving, check that every risky behaviour in the change (security, data loss, or anything the tests do not cover) is shown by a test. If checking it would need code you are not allowed to run (a script, node -e, a manual try), do not approve on reading alone: list it as a numbered required change asking the coder to add a test that shows it, then run that test through npm test in the next review. Run each allowed command on its own, not chained with ;, && or loops, and use the Grep, Glob and Read tools to search files.",
+      "instructions": "Before approving, check that every risky behaviour in the change (security, data loss, or anything the tests do not cover) is shown by a test. If checking it would need code you are not allowed to run (a script, node -e, a manual try), do not approve on reading alone: list it as a numbered required change asking the coder to add a test that shows it, then run that test through npm test in the next review. Run each allowed command on its own, not chained with ;, && or loops, and use the Grep, Glob and Read tools to search files. Reply to whoever asked for the review.",
       "allowedTools": ["Read", "Glob", "Grep", "Bash(git diff:*)", "Bash(git log:*)", "Bash(git status:*)", "Bash(git show:*)", "Bash(npm test:*)", "Bash(npm run typecheck:*)"]
     }
   ]

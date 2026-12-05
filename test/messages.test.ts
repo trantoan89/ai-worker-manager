@@ -19,6 +19,19 @@ describe("sendMessage", () => {
     assert.ok(!ghost.ok && /no message with id/.test(ghost.error));
   });
 
+  test("a thread id given as reply_to gets an error that names the message to answer", () => {
+    h = new Harness();
+    const a = h.send("alice", "q"); // human -> alice
+    const t = h.msg(a).thread_id;
+    for (const wrong of [t, `m${t.slice(1)}`]) {
+      // the thread id itself, and the mix the pilot planner produced
+      const r = sendMessage(h.store, h.cfg, { from: "alice", to: "human", body: "done", replyTo: wrong });
+      assert.ok(!r.ok);
+      assert.match(r.error, /not its thread= value/);
+      assert.ok(r.error.includes(`"${t}" is a thread; the latest message to you in it is id=${a}`), r.error);
+    }
+  });
+
   test("a reply joins the parent's thread and counts hops", () => {
     h = new Harness();
     const a = h.send("alice", "q");

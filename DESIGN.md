@@ -274,7 +274,10 @@ Rules:
 - You cannot ask questions interactively (AskUserQuestion is unavailable).
   To ask the human anything, send_message(to="human", ...) and end your turn.
 - Answer a message by sending a reply with reply_to set to its id.
-- Keep <notes_path> up to date with goals, decisions, current state and open items.
+- Every message costs its recipient a turn: no acknowledgements, thanks or
+  "please wait" messages.
+- Keep <notes_path> up to date with goals, decisions, current state and open
+  items, at milestones rather than after every message.
 - Run long jobs detached, with output to a log file, and make them run
   `awm send --to <name> "..."` when done. Do not leave background shells running.
 - Work only inside <workdir>.
