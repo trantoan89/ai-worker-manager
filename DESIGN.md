@@ -34,6 +34,7 @@ AI Worker Manager runs a team of AI workers (Claude sessions) under these limits
 | `MAX_HOPS` | 20 | Message budget per thread before the thread is escalated to the human. |
 | `BUSY_TIMEOUT` | 60 min | A turn running longer than this is treated as stuck. |
 | `MAX_RETRIES` | 3 | Delivery attempts before a message is marked failed. |
+| `NOTIFY` | on | Desktop notification for each message to the human (§11). |
 
 Validation at startup:
 
@@ -286,6 +287,10 @@ Rules:
 ## 11. The human
 
 - `human` is a reserved address. Messages to `human` appear in the manager's UI or log and can trigger a notification.
+- Notification (`notify`, default on; `src/notify.ts`): the daemon notifies once per message to `human` when it prints it, including `system` messages about failures.
+  - On Windows it starts a hidden Windows PowerShell 5.1 process that shows a toast through WinRT (title `AI Worker Manager - from <sender>`, the first 200 characters of the body) and beeps. Other platforms: nothing yet.
+  - The PowerShell script is a fixed constant (`-EncodedCommand`). The title and body reach it only through the `AWM_NOTIFY_TITLE` / `AWM_NOTIFY_BODY` environment variables and are XML-escaped inside the script, so message text is never part of a command line or of code.
+  - Fire-and-forget: the scheduler never waits for it, and a failure (spawn error, non-zero exit, 30 s timeout) is logged as one line and otherwise ignored.
 - The human starts work by sending a message to a worker, for example `awm send --to planner "..."`.
 - Messages from the human are delivered like any others, with `from = human`.
 

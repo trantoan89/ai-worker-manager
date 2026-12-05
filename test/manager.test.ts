@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
 import { afterEach, describe, test } from "node:test";
-import { answer, Harness } from "./harness.ts";
+import { answer, Harness, type FakeSession } from "./harness.ts";
 
 let h: Harness;
 afterEach(async () => {
@@ -351,5 +351,44 @@ describe("lifecycle", () => {
     assert.ok(h.session("alice").closed);
     assert.equal(h.worker("alice").state, "CLOSED");
     assert.equal(h.store.getMeta("heartbeat"), undefined);
+  });
+});
+
+describe("human notifications", () => {
+  const reportToHuman = (body: string) => (s: FakeSession) =>
+    s.turn({ during: () => s.sendMessage("human", body) });
+
+  test("a message to the human triggers the notifier exactly once", async () => {
+    h = new Harness();
+    h.behaviors.set("alice", reportToHuman(`done: "x" <b> & $(whoami)`));
+    h.start();
+    h.send("alice", "go");
+    await h.until(() => h.notifications.length === 1, "notified");
+    await sleep(150); // many more ticks
+    assert.deepEqual(h.notifications, [{ from: "alice", body: `done: "x" <b> & $(whoami)` }]);
+  });
+
+  test("notify=false: the message is printed but the notifier is never called", async () => {
+    h = new Harness({ notify: false });
+    h.behaviors.set("alice", reportToHuman("done"));
+    h.start();
+    h.send("alice", "go");
+    await h.until(() => h.logs.some((l) => l.includes("message for human from alice")), "printed");
+    await sleep(150);
+    assert.equal(h.notifications.length, 0);
+  });
+
+  test("a throwing notifier does not break the scheduler", async () => {
+    h = new Harness({}, ["alice", "bob"], {
+      notify: () => {
+        throw new Error("no toast for you");
+      },
+    });
+    h.behaviors.set("alice", reportToHuman("first"));
+    h.start();
+    h.send("alice", "go");
+    await h.until(() => h.logs.some((l) => l.includes("notify failed - no toast for you")), "failure logged");
+    const b = h.send("bob", "still alive?");
+    await h.until(() => h.msg(b).status === "done", "later delivery works");
   });
 });

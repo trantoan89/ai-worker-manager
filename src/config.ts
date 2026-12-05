@@ -46,6 +46,8 @@ export interface Config {
   maxHops: number;
   busyTimeoutSec: number;
   maxRetries: number;
+  /** Desktop notification (Windows toast + beep) for each message to the human. */
+  notify: boolean;
   /** CLAUDE_CONFIG_DIR for workers; unset = the default (~/.claude). */
   claudeConfigDir?: string;
   /** Copy apiKeyHelper and env.ANTHROPIC_BASE_URL from ~/.claude/settings.json. */
@@ -71,6 +73,7 @@ const DEFAULTS = {
   maxHops: 20,
   busyTimeoutSec: 3600,
   maxRetries: 3,
+  notify: true,
   inheritAuthFromUserSettings: true,
   env: {},
   settings: {},
@@ -103,6 +106,7 @@ export function loadConfig(file = configPath()): Config {
     w.notes = path.resolve(base, w.notes ?? path.join(c.dataDir, "notes", `${w.name}.md`));
   }
 
+  if (typeof c.notify !== "boolean") throw new Error(`notify must be true or false, got ${JSON.stringify(c.notify)}`);
   if (!(c.t1 < c.t2)) throw new Error(`t1 (${c.t1}) must be < t2 (${c.t2})`);
   const autoAt = c.autoCompactWindow - AUTO_COMPACT_BUFFER;
   if (autoAt < c.t2 + c.turnHeadroom) {

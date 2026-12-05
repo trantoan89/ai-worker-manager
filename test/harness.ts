@@ -167,6 +167,8 @@ export class Harness {
   readonly behaviors = new Map<string, Behavior>();
   readonly tokensBySession = new Map<string, number>();
   readonly logs: string[] = [];
+  /** Calls of the (recording) desktop notifier; tests never show a real toast. */
+  readonly notifications: { from: string; body: string }[] = [];
   initialTokens = 20_000;
   private running?: Promise<void>;
 
@@ -190,6 +192,7 @@ export class Harness {
       maxHops: 20,
       busyTimeoutSec: 60,
       maxRetries: 3,
+      notify: true,
       claudeConfigDir: path.join(d, "claude"),
       inheritAuthFromUserSettings: false,
       env: {},
@@ -219,6 +222,8 @@ export class Harness {
       retryBaseMs: 30,
       handleSignals: false,
       ...deps,
+      // after the spread: an explicit `notify: undefined` must never fall back to the real notifier
+      notify: deps.notify ?? ((from, body) => void this.notifications.push({ from, body })),
     });
   }
 

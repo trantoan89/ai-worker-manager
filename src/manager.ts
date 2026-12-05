@@ -11,6 +11,7 @@ import {
   type WorkerConfig,
 } from "./config.ts";
 import { formatBatch } from "./messages.ts";
+import { createNotifier, type Notifier } from "./notify.ts";
 import { systemPromptAppend } from "./prompt.ts";
 import { WorkerSession, type SessionFactory, type SessionHooks, type SessionLike } from "./session.ts";
 import { newId, type Store, type WorkerRow } from "./store.ts";
@@ -20,6 +21,8 @@ import { AWM_SERVER, SEND_MESSAGE_TOOL, awmServer } from "./tools.ts";
 export interface ManagerDeps {
   createSession: SessionFactory;
   log: (line: string) => void;
+  /** Desktop notification for each message to the human (when `cfg.notify`). Default: the real one (src/notify.ts). */
+  notify: Notifier;
   tickMs: number;
   compactTimeoutMs: number;
   interruptGraceMs: number;
@@ -29,7 +32,7 @@ export interface ManagerDeps {
   handleSignals: boolean;
 }
 
-const DEFAULT_DEPS: ManagerDeps = {
+const DEFAULT_DEPS: Omit<ManagerDeps, "notify"> = {
   createSession: (options, hooks) => new WorkerSession(options, hooks),
   log: (line) => console.log(line),
   tickMs: 1000,
@@ -74,7 +77,8 @@ export class Manager {
   constructor(cfg: Config, store: Store, deps: Partial<ManagerDeps> = {}) {
     this.cfg = cfg;
     this.store = store;
-    this.deps = { ...DEFAULT_DEPS, ...deps };
+    const merged = { ...DEFAULT_DEPS, ...deps };
+    this.deps = { ...merged, notify: deps.notify ?? createNotifier(merged.log) };
   }
 
   // ------------------------------------------------------------ lifecycle
@@ -532,6 +536,13 @@ export class Manager {
       this.humanSince = Math.max(this.humanSince, m.time);
       const t = new Date(m.time).toLocaleTimeString();
       this.deps.log(`\n\x1b[1m[${t}] message for human from ${m.from_name}\x1b[0m (id=${m.id}${m.reply_to ? ` reply_to=${m.reply_to}` : ""})\n${m.body}\n`);
+      if (this.cfg.notify) {
+        try {
+          this.deps.notify(m.from_name, m.body);
+        } catch (e) {
+          this.deps.log(`[${t}] notify failed - ${String((e as Error)?.message ?? e)}`);
+        }
+      }
     }
   }
 

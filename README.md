@@ -16,6 +16,8 @@ cp awm.config.example.json awm.config.json   # then edit the workers
 
 Each worker has a `name` (its address), a `role`, a `workdir`, and optionally `model`, `effort`, `instructions`, `allowedTools`, `disallowedTools` and `notes`. Workers run with `permissionMode: "dontAsk"`, so anything not in `allowedTools` is denied, never asked.
 
+Messages to `human` are printed by `awm start`. With `"notify": true` (the default) each one also pops up a Windows toast with the sender and the start of the message, plus a short beep; set `"notify": false` to turn that off. On other platforms there is no notification yet.
+
 Add `bin/` to your PATH, or call `bin/awm` (bash) or `bin\awm.cmd` (cmd/PowerShell) directly. `AWM_CONFIG` selects another config file.
 
 ## Commands
