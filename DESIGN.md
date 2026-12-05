@@ -122,7 +122,7 @@ One loop, driven by events. It wakes on:
 - a turn ending,
 - a session finishing opening, closing or compacting,
 - a background shell ending,
-- a timer tick every 15 s, which catches idle timeouts and stuck turns.
+- a timer tick every second, which catches idle timeouts, stuck turns, the end of a retry or outage pause, and `awm` CLI requests (attach, detach, stop) written to the database.
 
 ```
 cacheWarm(w)   = now - w.last_api_time < C - CACHE_MARGIN
@@ -337,7 +337,7 @@ awm detach planner             # manager: state = CLOSED; queued messages are de
 
 | Failure | Handling |
 |---|---|
-| Session fails to open or resume | Retry with backoff. After `MAX_RETRIES`, mark the messages `failed` and notify human. Optionally start a fresh session seeded from the notes file. |
+| Session fails to open or resume | Retry with backoff (15 s, doubling, at most 10 min). After `MAX_RETRIES` failures in a row, notify human once. The messages stay queued and the retries go on, so no mail is lost; the human fixes the cause (or removes the worker from the config). A missing transcript is handled separately (below). |
 | Turn fails for a reason tied to the message (bad request, tool error, interrupted) | Put the messages back in the queue and retry that worker with exponential backoff. After `MAX_RETRIES`, mark them `failed` and notify human. |
 | Turn fails account-wide: rate or usage limit, bad credentials, API overloaded, gateway unreachable | See "Account-wide API failures" below. The messages go back in the queue **without** using up an attempt. |
 | Turn exceeds `BUSY_TIMEOUT` | Abort the turn, put the messages back in the queue, notify human. |
