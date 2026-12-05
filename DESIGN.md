@@ -356,6 +356,7 @@ awm detach planner             # manager: state = CLOSED; queued messages are de
   - Never use `bypassPermissions`: `allowed_tools` does not limit it.
   - `BUSY_TIMEOUT` catches anything that still hangs.
 - **A read-only role cannot run ad-hoc code.** A reviewer allowed only `npm test` cannot run `node -e` or a script, and allowing any interpreter (`Bash(node:*)`) would let it run anything, including file writes and `git commit`, in the coder's tree. So a reviewer that needs to run code to check something asks the coder for a test that shows it, then runs that test through `npm test` (pilot finding; see the reviewer in `awm.config.example.json`). A reviewer with full `Bash` in its own worktree is future work (§17).
+- **Extra MCP servers per worker** (`mcpServers` on a worker entry, JSON: stdio `command`/`args`/`env`, or `type` `http`/`sse` with `url`). They are passed to the SDK next to the in-process `awm` server, whose name is reserved. Giving a worker a server is the opt-in to its tools, so `mcp__<server>` is added to that worker's allowlist; `disallowedTools` can still deny single tools (`mcp__<server>__<tool>`). Other workers get no such server. Example: a QA worker with a browser (`@playwright/mcp`, headless, isolated profile) for manual testing of a web app.
 - **The notes file is always writable.** A `PreToolUse` hook (`src/hooks.ts`) returns `permissionDecision: "allow"` for `Read`/`Write`/`Edit` of the worker's own notes file, whatever the role's `allowed_tools`. Without it, a read-only role (a reviewer with only `Read`/`Grep`) is denied in `dontAsk` mode and loses its only recovery path (§13). Every other path falls through to the normal rules. Verified by probe t8 (§16.4).
 
 ## 13. Failure handling
@@ -497,9 +498,9 @@ const options = {
     // CLAUDE_CONFIG_DIR: "<workers config dir>",  // optional, see 16.3
   },
   permissionMode: "dontAsk",
-  allowedTools: [...worker.allowedTools, `mcp__awm__send_message`],
+  allowedTools: [...worker.allowedTools, `mcp__awm__send_message`, ...serverNames.map((s) => `mcp__${s}`)],
   disallowedTools: [...worker.disallowedTools],
-  mcpServers: { awm: makeAwmServer(worker.name) },
+  mcpServers: { ...worker.mcpServers, awm: makeAwmServer(worker.name) },   // §12
   systemPrompt: { type: "preset", preset: "claude_code", append: worker.rolePrompt },
   hooks: managerHooks,   // manager's own hooks, registered in code
 };

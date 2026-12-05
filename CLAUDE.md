@@ -74,6 +74,7 @@ The daemon writes `meta.heartbeat` every tick. The CLI treats a heartbeat older 
 **Workers are isolated from the human's Claude Code settings** (`Manager.options`, `workerEnv` in `src/config.ts`):
 - `settingSources: ["project"]`: the user's hooks, permission mode and so on are never loaded.
 - Only `apiKeyHelper` and `ANTHROPIC_BASE_URL` are copied from `~/.claude/settings.json`.
+- A worker's own `mcpServers` (config) go in next to the in-process `awm` server, and `mcp__<server>` is added to its `allowedTools` (DESIGN.md §12).
 - `permissionMode: "dontAsk"`. A `PreToolUse` hook (`src/hooks.ts`) allows `Read`/`Write`/`Edit` of the worker's own notes file whatever its `allowedTools`.
 - Per-model `autoCompactWindow` / `effortLevel` go in through the inline `settings` option.
 - `workerEnv` strips the parent's `CLAUDECODE` / `CLAUDE_CODE_*` variables. This matters when the daemon is started from inside a Claude Code session.

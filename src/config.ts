@@ -1,3 +1,4 @@
+import type { McpHttpServerConfig, McpSSEServerConfig, McpStdioServerConfig } from "@anthropic-ai/claude-agent-sdk";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -9,6 +10,11 @@ export const CLI_PATH = path.join(ROOT, "src", "cli.ts");
 export const AUTO_COMPACT_BUFFER = 33_000;
 export const RESERVED_NAMES = new Set(["human", "system"]);
 export const DEFAULT_ALLOWED_TOOLS = ["Read", "Edit", "Write", "Glob", "Grep", "Bash"];
+/** Name of the in-process MCP server that gives every worker its send_message tool. */
+export const AWM_SERVER = "awm";
+
+/** An MCP server a worker runs or connects to, as JSON in the config (DESIGN.md §12). */
+export type WorkerMcpServer = McpStdioServerConfig | McpSSEServerConfig | McpHttpServerConfig;
 
 export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
 
@@ -22,6 +28,11 @@ export interface WorkerConfig {
   instructions?: string;
   allowedTools?: string[];
   disallowedTools?: string[];
+  /**
+   * Extra MCP servers for this worker, by name. Each server's tools are allowed as `mcp__<name>`;
+   * deny single tools through disallowedTools (DESIGN.md §12).
+   */
+  mcpServers?: Record<string, WorkerMcpServer>;
   /** Notes/handoff file. Default: <dataDir>/notes/<name>.md */
   notes?: string;
   /**
@@ -115,6 +126,12 @@ export function loadConfig(file = configPath()): Config {
     if (RESERVED_NAMES.has(w.name)) throw new Error(`worker name is reserved: ${w.name}`);
     if (names.has(w.name)) throw new Error(`duplicate worker name: ${w.name}`);
     names.add(w.name);
+    for (const [server, spec] of Object.entries(w.mcpServers ?? {})) {
+      if (server === AWM_SERVER) throw new Error(`${w.name}: MCP server name "${AWM_SERVER}" is reserved`);
+      if (!/^[a-z0-9_-]+$/i.test(server)) throw new Error(`${w.name}: invalid MCP server name "${server}"`);
+      const ok = spec && typeof spec === "object" && ("command" in spec ? typeof spec.command === "string" : typeof (spec as { url?: unknown }).url === "string");
+      if (!ok) throw new Error(`${w.name}: MCP server "${server}" needs a "command" (stdio) or a "url" (http, sse)`);
+    }
     w.workdir = path.resolve(base, w.workdir);
     w.notes = path.resolve(base, w.notes ?? path.join(c.dataDir, "notes", `${w.name}.md`));
   }

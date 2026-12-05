@@ -14,7 +14,15 @@ npm install
 cp awm.config.example.json awm.config.json   # then edit the workers
 ```
 
-Each worker has a `name` (its address), a `role`, a `workdir`, and optionally `model`, `effort`, `instructions`, `allowedTools`, `disallowedTools` and `notes`. Workers run with `permissionMode: "dontAsk"`, so anything not in `allowedTools` is denied, never asked.
+Each worker has a `name` (its address), a `role`, a `workdir`, and optionally `model`, `effort`, `instructions`, `allowedTools`, `disallowedTools`, `mcpServers` and `notes`. Workers run with `permissionMode: "dontAsk"`, so anything not in `allowedTools` is denied, never asked.
+
+`mcpServers` gives one worker extra MCP servers, in the same JSON form as Claude Code's `.mcp.json` (`command`/`args`/`env`, or `type` `http`/`sse` with `url`); their tools are allowed for that worker. For example, a browser for a QA worker (on Windows `npx` needs `cmd /c`):
+
+```json
+"mcpServers": {
+  "playwright": { "command": "cmd", "args": ["/c", "npx", "-y", "@playwright/mcp@0.0.86", "--browser", "chrome", "--headless", "--isolated"] }
+}
+```
 
 To run several workers in one role, add `"count"` to the entry: `{"name": "coder", "count": 3, "workdir": "../wt/{name}", ...}` makes the workers `coder-1`, `coder-2` and `coder-3`, each in its own directory (create the git worktrees yourself). A message to `coder` goes to a free member; a reply in a thread goes to the member already working on it. See DESIGN.md §6, "Worker pools".
 

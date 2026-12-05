@@ -1,10 +1,9 @@
 import { createSdkMcpServer, tool } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
-import type { Config } from "./config.ts";
+import { AWM_SERVER, type Config } from "./config.ts";
 import { sendMessage } from "./messages.ts";
 import type { Store } from "./store.ts";
 
-export const AWM_SERVER = "awm";
 export const SEND_MESSAGE_TOOL = `mcp__${AWM_SERVER}__send_message`;
 
 /**

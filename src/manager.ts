@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
+  AWM_SERVER,
   DEFAULT_ALLOWED_TOOLS,
   pools,
   readUserAuth,
@@ -17,7 +18,7 @@ import { systemPromptAppend } from "./prompt.ts";
 import { WorkerSession, type SessionFactory, type SessionHooks, type SessionLike } from "./session.ts";
 import { notesFileHook } from "./hooks.ts";
 import { newId, startOfToday, type MessageRow, type Store, type WorkerRow } from "./store.ts";
-import { AWM_SERVER, SEND_MESSAGE_TOOL, awmServer } from "./tools.ts";
+import { SEND_MESSAGE_TOOL, awmServer } from "./tools.ts";
 
 /** Injectable dependencies and timings (tests shrink the timings and fake the sessions). */
 export interface ManagerDeps {
@@ -753,11 +754,15 @@ export class Manager {
       settings,
       env: workerEnv(cfg, w.name),
       permissionMode: "dontAsk",
-      allowedTools: [...(w.allowedTools ?? DEFAULT_ALLOWED_TOOLS), SEND_MESSAGE_TOOL],
+      allowedTools: [
+        ...(w.allowedTools ?? DEFAULT_ALLOWED_TOOLS),
+        SEND_MESSAGE_TOOL,
+        ...Object.keys(w.mcpServers ?? {}).map((s) => `mcp__${s}`),
+      ],
       disallowedTools: w.disallowedTools ?? [],
       additionalDirectories: [path.dirname(w.notes!)],
       hooks: { PreToolUse: [notesFileHook(w.notes!)] },
-      mcpServers: { [AWM_SERVER]: awmServer(this.store, cfg, w.name, () => this.kick()) },
+      mcpServers: { ...w.mcpServers, [AWM_SERVER]: awmServer(this.store, cfg, w.name, () => this.kick()) },
       systemPrompt: { type: "preset", preset: "claude_code", append: systemPromptAppend(cfg, w) },
     };
   }
