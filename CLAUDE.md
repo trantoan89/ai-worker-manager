@@ -49,6 +49,7 @@ bin/awm supervise                         # daemon with crash restarts + rotatin
 | `send` | inserts a message row |
 | `attach` / `detach` | sets `workers.request` |
 | `stop` | sets `meta.stop` |
+| `adopt` | refuses while the daemon runs; sets the worker's `session_id` and `session_cost` |
 
 The daemon writes `meta.heartbeat` every tick. The CLI treats a heartbeat older than 5 s as "no daemon", and then makes the attach/detach state change itself.
 
@@ -91,4 +92,5 @@ Measured with Agent SDK 0.3.337 and Claude Code 2.1.337 on Windows. Details are 
 - `close()` does **not** kill background shells; they keep running as orphans. Call `stopTask` before closing (`WorkerSession.stopBackgroundTasks`).
 - `session_state_changed` is in the types but was never emitted, so don't depend on it.
 - Transcript cleanup (`cleanupPeriodDays`) ages files by **mtime** and also runs in SDK sessions. A missing transcript on resume makes the manager start a fresh session seeded from the worker's notes file.
+- A transcript's last `cost-state` record holds the session's `totalCostUSD`; resume continues from it. `awm adopt` (`src/adopt.ts`) reads it to set `workers.session_cost`, so a CLI session taken over by a worker does not count its history as spend.
 - `claude --resume <id>` on an SDK-created session keeps the same session id, both with `-p` and interactively (checked by hand). That is what makes `awm attach`/`detach` work. Spend during an attach shows up in the worker's next manager turn, because `total_cost_usd` continues from the transcript.

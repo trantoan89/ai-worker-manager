@@ -336,6 +336,16 @@ awm detach planner             # manager: state = CLOSED; queued messages are de
 - If workers use their own `CLAUDE_CONFIG_DIR` (§16), the human must set the same `CLAUDE_CONFIG_DIR` before `claude --resume`. `awm attach` prints the full command for this.
 - Optional: `awm detach` asks the human for a one-line summary of what was done and delivers it to the worker as a `system` message, so the worker's notes stay current.
 
+### Adopting an existing session
+
+`awm adopt <worker> <session-id> [--force]` makes a session the human started in the CLI the worker's session, so the worker keeps that conversation (`src/adopt.ts`). It is attach in reverse: the next delivery resumes the session under the manager.
+
+- **The daemon must be stopped** and the worker `CLOSED`, so no process is using the worker's session. The human must also close any Claude Code window that still has the adopted session open (§11: one process per session).
+- **The transcript must be in the worker's workdir's project folder** (`projects/<workdir with every non-alphanumeric character replaced by "->`). A session can only be resumed from the directory it was started in, so `adopt` refuses a session from another directory instead of failing at open. For workdir paths longer than 200 characters Claude Code shortens the folder name with a hash; `adopt` then skips this check.
+- **Cost base.** The session's earlier spend must not count as awm spend. Claude Code appends a `cost-state` record (`totalCostUSD`) to the transcript and continues the total from it on resume (§14). `adopt` reads the last such record, reading backwards from the end in 1 MB chunks (transcripts can be hundreds of MB), and stores it in `workers.session_cost`. Without one, the base is unknown and the first turn counts the whole earlier spend.
+- `last_api_time` is set to the transcript's mtime, so cache warmth is judged as for any closed worker; `context_tokens` is cleared and measured at the first delivery, which compacts first if the session is over T1/T2 (§7).
+- Refused: a session id that is not a UUID, a missing transcript, a session another worker already has, and replacing the worker's own different session without `--force`.
+
 ## 12. Workspace and permissions
 
 - Each worker gets its own git worktree, or a clearly owned set of directories, so two workers don't edit the same files at once.
@@ -384,6 +394,7 @@ Because of this, a message may be delivered **at least once**. Workers should tr
 
 - Every `result` (including `/compact` turns and failed turns) adds one row to the `usage` table: time, worker, session id, cost in USD and the turn's token usage.
 - `total_cost_usd` in a result is a **running total for the session**, and a resumed session continues from the total saved in its transcript. So the cost of a turn is the increase since the previous result. The manager keeps the last total per worker (`workers.session_cost`) and uses it as the base when it resumes that session. A total lower than the base (a fresh session) counts in full.
+- An adopted session (§11) starts from the total in its transcript's last `cost-state` record, so its earlier spend is not counted.
 - Spend in an attached session (§11) is part of the transcript's total, so it is counted with the worker's next turn under the manager. The daily total is right; that one turn looks expensive. Measured: two interactive turns ($0.36, mostly re-caching a cold 66K context) appeared in the next manager turn's $0.41.
 - The SDK computes the cost from its own price table, so it is an estimate, not a bill.
 - **Daily budget** (`dailyBudgetUsd`, optional): when today's spend (local day, all workers) reaches it, the scheduler starts no new deliveries and opens no sessions until midnight. Turns already running finish, and a background shell can still wake an open session. The human gets one `system` message per day. To continue the same day, raise the limit and restart the daemon.
@@ -422,7 +433,7 @@ Notes:
 
 ### 15.2 Manager CLI
 
-`awm start`, `awm supervise`, `awm stop`, `awm send`, `awm status`, `awm cost`, `awm inbox`, `awm log`, `awm events`, `awm attach`, `awm detach`.
+`awm start`, `awm supervise`, `awm stop`, `awm send`, `awm status`, `awm cost`, `awm inbox`, `awm log`, `awm events`, `awm attach`, `awm detach`, `awm adopt` (§11).
 
 ### 15.3 Why TypeScript
 

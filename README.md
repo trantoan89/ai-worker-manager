@@ -37,6 +37,7 @@ Add `bin/` to your PATH, or call `bin/awm` (bash) or `bin\awm.cmd` (cmd/PowerShe
 | `awm events [<worker>] [-n 40]` | Manager event log: open, close, deliver, compact, failures. |
 | `awm attach <worker> [--interrupt]` | Take over a worker's session. Prints the `claude --resume` command to run. |
 | `awm detach <worker>` | Give the worker back to the manager. |
+| `awm adopt <worker> <session-id> [--force]` | Make a session you started in Claude Code the worker's session (daemon stopped). The worker's `workdir` must be the directory the session was started in. Its earlier spend is not counted. |
 | `awm supervise` | Run the daemon and restart it after a crash; output goes to `<dataDir>/logs/awm.log`. |
 
 ### Running unattended (Windows)

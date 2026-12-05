@@ -13,12 +13,14 @@
  *   awm events [<worker>] [-n <count>]
  *   awm attach <worker> [--interrupt] take over a worker's session in the CLI
  *   awm detach <worker>               give it back to the manager
+ *   awm adopt <worker> <session-id> [--force]   make an existing Claude Code session the worker's session
  */
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
+import { adoptSession } from "./adopt.ts";
 import { CLI_PATH, loadConfig, pools, type Config } from "./config.ts";
 import { Manager } from "./manager.ts";
 import { sendMessage } from "./messages.ts";
@@ -284,6 +286,28 @@ total: ${usd(total)}`);
         if (!(await waitFor(store, w.name, (x) => x.state !== "ATTACHED", 30_000))) fail("daemon did not respond");
       }
       console.log(`${w.name} detached; queued messages will be delivered by the manager`);
+      return;
+    }
+
+    case "adopt": {
+      const { values, positionals } = parseArgs({ args, allowPositionals: true, options: { force: { type: "boolean" } } });
+      const w = needWorker(positionals[0]);
+      if (!positionals[1]) fail("usage: awm adopt <worker> <session-id> [--force]");
+      if (daemonAlive(store)) fail("stop the daemon first (awm stop): it must not be using the worker's session");
+      let r;
+      try {
+        r = adoptSession(cfg, store, w.name, positionals[1], { force: values.force });
+      } catch (e) {
+        fail((e as Error).message);
+      }
+      console.log(`${w.name} now uses session ${positionals[1]}${r.replaced ? ` (was ${r.replaced})` : ""}`);
+      console.log(`  transcript: ${r.transcript}`);
+      if (r.cost == null) {
+        console.log("  no saved cost found: the session's earlier spend will count toward the first turn's cost");
+      } else {
+        console.log(`  cost so far: ${usd(r.cost)} (not counted again as awm spend)`);
+      }
+      console.log("Close any Claude Code window that still has this session open before starting the daemon.");
       return;
     }
 
