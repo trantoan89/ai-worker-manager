@@ -35,6 +35,7 @@ AI Worker Manager runs a team of AI workers (Claude sessions) under these limits
 | `BUSY_TIMEOUT` | 60 min | A turn running longer than this is treated as stuck. |
 | `MAX_RETRIES` | 3 | Delivery attempts before a message is marked failed. |
 | `NOTIFY` | on | Desktop notification for each message to the human (§11). |
+| `OUTAGE_BASE` / `OUTAGE_MAX` | 5 min / 30 min | First and longest pause after an account-wide API failure (§13). |
 | `DAILY_BUDGET` | none | Spend limit in USD per local day, all workers together (`dailyBudgetUsd`, §14). |
 
 Validation at startup:
@@ -331,11 +332,23 @@ awm detach planner             # manager: state = CLOSED; queued messages are de
 | Failure | Handling |
 |---|---|
 | Session fails to open or resume | Retry with backoff. After `MAX_RETRIES`, mark the messages `failed` and notify human. Optionally start a fresh session seeded from the notes file. |
-| API error or rate limit (429) during a turn | Put the messages back in the queue and retry with exponential backoff. |
-| Usage limit reached | Pause all deliveries until it resets, and notify human. |
+| Turn fails for a reason tied to the message (bad request, tool error, interrupted) | Put the messages back in the queue and retry that worker with exponential backoff. After `MAX_RETRIES`, mark them `failed` and notify human. |
+| Turn fails account-wide: rate or usage limit, bad credentials, API overloaded, gateway unreachable | See "Account-wide API failures" below. The messages go back in the queue **without** using up an attempt. |
 | Turn exceeds `BUSY_TIMEOUT` | Abort the turn, put the messages back in the queue, notify human. |
 | Manager restarts | On startup, treat all sessions as `CLOSED` (keep `ATTACHED` as is) and set `in_flight` messages back to `queued`. |
 | Session transcript missing (deleted by cleanup, §16) | Start a fresh session seeded from the worker's notes file, store the new `session_id`, and log it. |
+
+### Account-wide API failures
+
+The SDK retries a failed API request by itself first (`CLAUDE_CODE_MAX_RETRIES`, emitting `api_retry` messages). When it gives up, the turn ends with a `result` that has `is_error: true`, `terminal_reason: "api_error"` and the HTTP status in `api_error_status`, preceded by a synthetic assistant message whose `error` names the cause. The session stays open (probe t9, §16.4).
+
+- **Account-wide** means the `error` is `rate_limit`, `overloaded`, `server_error`, `authentication_failed`, `billing_error`, `oauth_org_not_allowed`, `account_on_hold` or `cloud_credential_error`, or else the status is 401, 402, 403, 429 or 5xx. A 529 and a refused connection both arrive as `server_error`; a refused connection has no status. Anything else (for example `invalid_request`, 400) is a per-message failure.
+- On an account-wide failure the manager pauses **all** deliveries, for every worker, for `OUTAGE_BASE` (5 min). The human gets one `system` message with the reason.
+- When the pause ends, the manager delivers **one** batch at a time as a test. If it fails again, the pause doubles, up to `OUTAGE_MAX` (30 min). The test rotates between workers that have mail, so one message that keeps failing cannot hold up everyone.
+- The first turn that succeeds ends the pause, and the human is told.
+- Turns that were already running when the pause began do not extend it. Messages never use up attempts during an outage, so nothing is marked `failed` however long it lasts.
+- A `rate_limit_event` with status `rejected` and `resetsAt` (sent only for claude.ai sign-ins, not with an API key) sets the end of the pause to that time instead. Not measured: our setup uses an API key.
+- `awm status` shows the outage and the next try.
 
 Because of this, a message may be delivered **at least once**. Workers should treat a repeated message id as already handled.
 
@@ -479,6 +492,7 @@ Tested on 2026-12-05 with `probe/sdk-probe.ts` (Agent SDK 0.3.337, Claude Code 2
 | 6 | Python `resume` with `ClaudeSDKClient` | N/A: we chose TypeScript. |
 | 7 | SDK session → `claude -p --resume <id>` → SDK `resume` again | **Works, and the session id stays the same.** The final SDK turn recalled facts from both the SDK turn and the CLI turn, and all of them are in one transcript file. Only `-p` (print mode) was tested. Interactive `claude --resume` uses the same mechanism, but should get a quick manual check. |
 | 8 | Can a `PreToolUse` hook let a `dontAsk` worker with no `Read`/`Write`/`Edit` allowed write and edit one specific file? | **Yes.** `permissionDecision: "allow"` for the notes path let `Write` and `Edit` succeed; a `Write` to another path in the same turn was still denied. |
+| 9 | What does a turn look like when the API refuses every request? (A local fake API answered 429, 529, 401, or nothing was listening; no real API calls.) | After the SDK's own retries (`api_retry` messages, `CLAUDE_CODE_MAX_RETRIES=2` in the test): a synthetic assistant message with `error` = `rate_limit` (429), `authentication_failed` (401), `server_error` (529, and also connection refused), then a `result` with subtype `success`, `is_error: true`, `terminal_reason: "api_error"`, `api_error_status` = the HTTP status (`null` when the connection was refused), `total_cost_usd: 0`. The session stays open. No `rate_limit_event` was sent (API key). |
 
 Two claims from the docs research were corrected by these tests:
 - `"auto"` compacts at 967K on Opus 5.5, not about 400K.

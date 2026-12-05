@@ -216,6 +216,12 @@ export class Store {
     this.tx(() => ids.forEach((id) => st.run(id)));
   }
 
+  /** Back to the queue without using up a delivery attempt (the API was down, not the message's fault). */
+  requeueKeepAttempts(ids: string[]) {
+    const st = this.db.prepare("UPDATE messages SET status = 'queued', attempts = MAX(attempts - 1, 0) WHERE id = ?");
+    this.tx(() => ids.forEach((id) => st.run(id)));
+  }
+
   setStatus(ids: string[], status: MessageStatus) {
     const st = this.db.prepare("UPDATE messages SET status = ? WHERE id = ?");
     this.tx(() => ids.forEach((id) => st.run(status, id)));

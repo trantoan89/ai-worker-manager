@@ -1,4 +1,11 @@
-import { query, type Options, type Query, type SDKResultMessage, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import {
+  query,
+  type Options,
+  type Query,
+  type SDKAssistantMessageError,
+  type SDKResultMessage,
+  type SDKUserMessage,
+} from "@anthropic-ai/claude-agent-sdk";
 import { setTimeout as sleep } from "node:timers/promises";
 
 /** Async input stream for streaming-input mode. */
@@ -30,7 +37,14 @@ class Inbox implements AsyncIterable<SDKUserMessage> {
 export interface SessionHooks {
   /** A turn started (each turn begins with a system/init message), prompted or not. */
   onTurnStart(): void;
-  onResult(r: SDKResultMessage): void;
+  /**
+   * The turn ended. `apiError` is the error label of the turn's synthetic
+   * assistant message when the API refused it after the SDK's own retries
+   * (e.g. "rate_limit", "authentication_failed", "server_error"; DESIGN.md §13).
+   */
+  onResult(r: SDKResultMessage, apiError?: SDKAssistantMessageError): void;
+  /** A rate_limit_event (plan limits; only sent for claude.ai sign-ins). */
+  onRateLimit?(status: string, resetsAt: number | undefined): void;
   onCompact(trigger: "manual" | "auto", preTokens: number): void;
   onBackgroundTasks(count: number): void;
   /** The stream ended. `closing` is true when close() was called. */
@@ -61,6 +75,8 @@ export class WorkerSession implements SessionLike {
   private readonly hooks: SessionHooks;
   private resultWaiters = new Set<(r: SDKResultMessage | null) => void>();
   private closing = false;
+  /** Error label of the current turn's synthetic assistant message, if any. */
+  private turnApiError: SDKAssistantMessageError | undefined;
 
   sessionId: string | undefined;
   lastApiTime: number | undefined;
@@ -91,6 +107,7 @@ export class WorkerSession implements SessionLike {
         if (m.type === "system") {
           if (m.subtype === "init") {
             this.sessionId = m.session_id;
+            this.turnApiError = undefined;
             this.hooks.onTurnStart();
           } else if (m.subtype === "background_tasks_changed") {
             this.bgTasks = m.tasks.filter((t) => !t.ambient).map((t) => ({ task_id: t.task_id, description: t.description }));
@@ -98,7 +115,10 @@ export class WorkerSession implements SessionLike {
           } else if (m.subtype === "compact_boundary") {
             this.hooks.onCompact(m.compact_metadata.trigger, m.compact_metadata.pre_tokens);
           }
+        } else if (m.type === "rate_limit_event") {
+          this.hooks.onRateLimit?.(m.rate_limit_info.status, m.rate_limit_info.resetsAt);
         } else if (m.type === "assistant") {
+          if (m.error) this.turnApiError = m.error;
           if (m.message.model !== "<synthetic>") {
             this.lastApiTime = Date.now();
             const u = m.message.usage;
@@ -112,7 +132,9 @@ export class WorkerSession implements SessionLike {
           const waiters = [...this.resultWaiters];
           this.resultWaiters.clear();
           waiters.forEach((w) => w(m));
-          this.hooks.onResult(m);
+          const apiError = this.turnApiError;
+          this.turnApiError = undefined;
+          this.hooks.onResult(m, apiError);
         }
       }
     } catch (e) {

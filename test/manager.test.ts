@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
 import { afterEach, describe, test } from "node:test";
-import { answer, Harness, type FakeSession } from "./harness.ts";
+import { answer, Harness, type ApiError, type FakeSession } from "./harness.ts";
+import { accountWideError } from "../src/manager.ts";
 
 let h: Harness;
 afterEach(async () => {
@@ -452,5 +453,87 @@ describe("cost tracking", () => {
     const told = h.notifications.filter((n) => n.from === "system");
     assert.equal(told.length, 1);
     assert.match(told[0].body, /Daily budget reached: \$0\.50/);
+  });
+});
+
+describe("API outages", () => {
+  const limited: ApiError = { error: "rate_limit", status: 429 };
+  let apiDown = true;
+  /** Fails every turn with `err` while apiDown is set (the SDK has already retried, probe t9). */
+  const flaky = (err: ApiError) => (s: FakeSession) => s.turn(apiDown ? { apiError: err } : {});
+  const prompts = () => h.sessions.reduce((n, s) => n + s.sent.length, 0);
+  const systemNotes = () => h.notifications.filter((n) => n.from === "system").map((n) => n.body);
+
+  test("accountWideError: limits, credentials and outages are account-wide; bad requests are not", () => {
+    const res = (x: object) => ({ type: "result", subtype: "success", is_error: true, ...x }) as never;
+    assert.equal(accountWideError(res({ api_error_status: 429 }), "rate_limit"), "rate_limit (HTTP 429)");
+    assert.equal(accountWideError(res({ api_error_status: null }), "server_error"), "server_error"); // connection refused
+    assert.equal(accountWideError(res({ api_error_status: 401 }), "authentication_failed"), "authentication_failed (HTTP 401)");
+    assert.equal(accountWideError(res({ api_error_status: 503 })), "HTTP 503");
+    assert.equal(accountWideError(res({ api_error_status: 400 }), "invalid_request"), null);
+    assert.equal(accountWideError(res({ subtype: "error_during_execution" })), null);
+    assert.equal(accountWideError(res({ is_error: false, api_error_status: 429 }), "rate_limit"), null);
+  });
+
+  test("pauses every worker, probes one message at a time, keeps the messages, and resumes", async () => {
+    apiDown = true;
+    h = new Harness();
+    h.behaviors.set("alice", flaky(limited));
+    h.behaviors.set("bob", flaky(limited));
+    const a = h.send("alice", "one");
+    const b = h.send("bob", "two");
+    h.start();
+    await h.until(() => h.events("api-unavailable").length >= 5, "five failures", 5_000); // more than maxRetries (3)
+    // Both started together before the pause; after that, one probe per failure.
+    const failures = h.events("api-unavailable").length;
+    assert.ok(prompts() <= failures + 2, `${prompts()} prompts for ${failures} failures`);
+    assert.ok(h.session("alice").sent.length >= 2 && h.session("bob").sent.length >= 2, "probes rotate between workers");
+    const times = h.events("api-unavailable").map((e) => e.time);
+    const gaps = times.slice(1).map((t, i) => t - times[i]);
+    assert.ok(gaps[0] >= 100 && gaps[1] >= 200 && gaps[2] >= 400 && gaps[3] >= 400, `pause doubles: ${gaps}`);
+    assert.ok(gaps[3] < 700, `pause is capped at outageMaxMs: ${gaps}`);
+    assert.equal(h.store.workers().length, 2);
+    assert.match(h.store.getMeta("outage") ?? "", /rate_limit \(HTTP 429\)/);
+
+    apiDown = false;
+    await h.until(() => h.msg(a).status === "done" && h.msg(b).status === "done", "both done", 5_000);
+    assert.equal(h.msg(a).attempts, 1, "failed attempts were not counted");
+    assert.equal(h.msg(b).attempts, 1);
+    assert.equal(h.events("api-available").length, 1);
+    assert.equal(h.store.getMeta("outage"), undefined);
+    const notes = systemNotes();
+    assert.equal(notes.length, 2, notes.join("\n"));
+    assert.match(notes[0], /refused (alice|bob)'s turn: rate_limit \(HTTP 429\)\. A rate or usage limit/);
+    assert.match(notes[1], /works again/);
+  });
+
+  test("a failed /compact during an outage does not deliver the batch", async () => {
+    apiDown = true;
+    h = new Harness({ t1: 30_000, t2: 80_000 });
+    h.initialTokens = 40_000;
+    h.behaviors.set("alice", (s, text) => {
+      if (text !== "/compact") return s.turn();
+      if (apiDown) return s.turn({ apiError: { error: "server_error", status: null } });
+      s.compact(10_000);
+    });
+    const a = h.send("alice", "hi");
+    h.start();
+    await h.until(() => h.events("api-unavailable").length >= 2, "two failures", 5_000);
+    assert.ok(h.session("alice").sent.every((t) => t === "/compact"), "only /compact was sent");
+    assert.match(systemNotes()[0], /server_error\. The API or the gateway is unavailable/);
+    apiDown = false;
+    await h.until(() => h.msg(a).status === "done", "done", 5_000);
+    assert.equal(h.msg(a).attempts, 1);
+    assert.equal(h.session("alice").sent.at(-1)?.includes("--- message"), true);
+  });
+
+  test("a per-message API error (bad request) still uses up the message's retries", async () => {
+    h = new Harness();
+    h.behaviors.set("alice", (s) => s.turn({ apiError: { error: "invalid_request", status: 400 } }));
+    h.start();
+    const a = h.send("alice", "too big");
+    await h.until(() => h.msg(a).status === "failed", "failed", 5_000);
+    assert.equal(h.events("api-unavailable").length, 0);
+    assert.match(h.events("turn-failed").at(-1)!.detail!, /API Error: invalid_request/);
   });
 });

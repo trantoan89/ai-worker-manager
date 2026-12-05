@@ -1,4 +1,4 @@
-import type { Options, SDKResultMessage, Settings } from "@anthropic-ai/claude-agent-sdk";
+import type { Options, SDKAssistantMessageError, SDKResultMessage, Settings } from "@anthropic-ai/claude-agent-sdk";
 import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -30,7 +30,37 @@ export interface ManagerDeps {
   shutdownWaitMs: number;
   /** First retry delay after a failed turn or failed open; doubles per failure, capped. */
   retryBaseMs: number;
+  /** First pause after an account-wide API failure (DESIGN.md §13); doubles per failed probe, capped at outageMaxMs. */
+  outageBaseMs: number;
+  outageMaxMs: number;
   handleSignals: boolean;
+}
+
+/**
+ * Error labels (the synthetic assistant message's `error`) that mean the API
+ * refused the request for reasons outside the message: limits, credentials,
+ * an overloaded or unreachable API or gateway. Measured by probe t9: 429 ->
+ * "rate_limit", 401 -> "authentication_failed", 529 and connection refused ->
+ * "server_error" (DESIGN.md §16.4).
+ */
+const ACCOUNT_WIDE_ERRORS = new Set<string>([
+  "rate_limit",
+  "overloaded",
+  "server_error",
+  "authentication_failed",
+  "billing_error",
+  "oauth_org_not_allowed",
+  "account_on_hold",
+  "cloud_credential_error",
+]);
+
+/** A short reason when a failed turn is an account-wide API failure, else null (a per-message failure). */
+export function accountWideError(res: SDKResultMessage, apiError?: SDKAssistantMessageError): string | null {
+  if (!res.is_error) return null;
+  const status = (res as { api_error_status?: number | null }).api_error_status ?? null;
+  if (apiError && ACCOUNT_WIDE_ERRORS.has(apiError)) return status ? `${apiError} (HTTP ${status})` : apiError;
+  if (status !== null && ([401, 402, 403, 429].includes(status) || status >= 500)) return `HTTP ${status}`;
+  return null;
 }
 
 const DEFAULT_DEPS: Omit<ManagerDeps, "notify"> = {
@@ -41,6 +71,8 @@ const DEFAULT_DEPS: Omit<ManagerDeps, "notify"> = {
   interruptGraceMs: 60_000,
   shutdownWaitMs: 60_000,
   retryBaseMs: 15_000,
+  outageBaseMs: 5 * 60_000,
+  outageMaxMs: 30 * 60_000,
   handleSignals: true,
 };
 
@@ -58,6 +90,8 @@ interface Live {
   failuresInRow: number;
   /** Last cumulative total_cost_usd of this session; per-turn cost = new total - costBase. */
   costBase: number;
+  /** Set by onResult when the last turn failed account-wide; deliver() reads it for a failed /compact. */
+  lastOutage: string | null;
 }
 
 /** The scheduler daemon (DESIGN.md §5–§8). */
@@ -76,6 +110,13 @@ export class Manager {
   private resolveStopped?: () => void;
   private humanPrinted = new Set<string>();
   private humanSince = Date.now() - 1;
+  /**
+   * Account-wide API failure (DESIGN.md §13): no deliveries before `until`;
+   * after it, one test delivery at a time until a turn succeeds.
+   */
+  private outage: { since: number; failures: number; until: number; reason: string; lastProbe: string } | null = null;
+  /** resetsAt of the last "rejected" rate_limit_event (claude.ai sign-ins only), in ms. */
+  private rateLimitResetsAt: number | undefined;
 
   constructor(cfg: Config, store: Store, deps: Partial<ManagerDeps> = {}) {
     this.cfg = cfg;
@@ -95,6 +136,7 @@ export class Manager {
       fs.mkdirSync(path.dirname(w.notes!), { recursive: true });
     }
     store.setMeta("stop", null);
+    store.setMeta("outage", null);
     store.setMeta("daemon_pid", String(process.pid));
     store.setMeta("heartbeat", String(Date.now()));
     this.info(null, "start", `pid=${process.pid} workers=${cfg.workers.map((w) => w.name).join(",")} M=${cfg.maxOpen}`);
@@ -153,6 +195,8 @@ export class Manager {
     await this.handleRequests();
     await this.checkStuck(now);
     const paused = this.budgetPaused(now);
+    // How many deliveries may start this tick: none while paused, one at a time while probing an outage.
+    let slots = paused ? 0 : this.deliverySlots(now);
 
     const configured = new Set(cfg.workers.map((w) => w.name));
     const rows = new Map(
@@ -163,18 +207,31 @@ export class Manager {
     );
     const oldest = store.oldestQueued();
 
-    // 1. Deliver to open idle workers (not while the daily budget is used up).
-    for (const [name, live] of paused ? [] : this.live) {
+    // While probing, try a different worker than last time when one has mail,
+    // so one message that keeps failing cannot hold the whole team.
+    const skipProbe = (name: string) =>
+      !!this.outage &&
+      name === this.outage.lastProbe &&
+      [...rows.values()].some((r) => r.name !== name && (r.state === "IDLE" || r.state === "CLOSED") && !r.request && oldest.has(r.name));
+
+    // 1. Deliver to open idle workers.
+    for (const [name, live] of this.live) {
+      if (slots <= 0) break;
       const r = rows.get(name);
-      if (r?.state === "IDLE" && !r.request && oldest.has(name) && this.ready(live, now)) void this.deliver(name);
+      if (r?.state === "IDLE" && !r.request && oldest.has(name) && this.ready(live, now) && !skipProbe(name)) {
+        slots--;
+        void this.deliver(name);
+      }
     }
 
     // 2. Open closed workers with mail, oldest waiting message first.
     const waiting = [...rows.values()]
-      .filter((r) => !paused && r.state === "CLOSED" && !r.request && oldest.has(r.name))
+      .filter((r) => r.state === "CLOSED" && !r.request && oldest.has(r.name) && !skipProbe(r.name))
       .filter((r) => (this.openBackoff.get(r.name)?.until ?? 0) <= now)
       .sort((a, b) => oldest.get(a.name)! - oldest.get(b.name)!);
     for (const w of waiting) {
+      if (slots <= 0) break;
+      slots--;
       if (this.openCount() >= cfg.maxOpen) {
         const victim = this.pickVictim(oldest);
         if (!victim) break;
@@ -211,6 +268,52 @@ export class Manager {
       );
     }
     return true;
+  }
+
+  private deliverySlots(now: number): number {
+    const o = this.outage;
+    if (!o) return Infinity;
+    if (now < o.until) return 0;
+    const busy = [...this.live.values()].some((l) => l.inFlight || l.compacting);
+    return busy ? 0 : 1;
+  }
+
+  /** A turn failed account-wide: pause every delivery (DESIGN.md §13). */
+  private enterOutage(worker: string, reason: string) {
+    const now = Date.now();
+    const o = this.outage;
+    // A turn that was already running when the pause began does not extend it.
+    if (o && now < o.until) return;
+    const failures = (o?.failures ?? 0) + 1;
+    const reset = this.rateLimitResetsAt && this.rateLimitResetsAt > now ? this.rateLimitResetsAt : undefined;
+    const until = reset ?? now + Math.min(this.deps.outageBaseMs * 2 ** (failures - 1), this.deps.outageMaxMs);
+    this.outage = { since: o?.since ?? now, failures, until, reason, lastProbe: worker };
+    this.store.setMeta("outage", JSON.stringify({ since: this.outage.since, until, reason }));
+    const at = new Date(until).toLocaleTimeString();
+    this.info(worker, "api-unavailable", `${reason}; deliveries paused until ${at} (failure ${failures})`);
+    if (failures === 1) {
+      const hint = /auth|credential|oauth|account|billing|HTTP 40[123]/.test(reason)
+        ? "Check the credentials (apiKeyHelper, gateway, account)."
+        : /rate_limit|HTTP 429/.test(reason)
+          ? "A rate or usage limit was reached."
+          : "The API or the gateway is unavailable.";
+      this.notifyHuman(
+        `The API refused ${worker}'s turn: ${reason}. ${hint} All deliveries are paused; queued messages are kept ` +
+          `and do not use up their retries. From ${at} the manager tries one message at a time (the wait grows up to ` +
+          `${Math.round(this.deps.outageMaxMs / 60_000)} min) and tells you when it works again.`,
+      );
+    }
+  }
+
+  private endOutage(worker: string) {
+    const o = this.outage;
+    if (!o) return;
+    this.outage = null;
+    this.rateLimitResetsAt = undefined;
+    this.store.setMeta("outage", null);
+    const min = Math.max(1, Math.round((Date.now() - o.since) / 60_000));
+    this.info(worker, "api-available", `turn succeeded after ${o.failures} failure(s) over ~${min} min`);
+    this.notifyHuman(`The API works again (${worker}'s turn succeeded after about ${min} min); deliveries resumed.`);
   }
 
   private ready(live: Live, now: number) {
@@ -269,6 +372,7 @@ export class Manager {
       failuresInRow: 0,
       // A resumed session's total continues from what its transcript saved (DESIGN.md §14).
       costBase: resume ? (r.session_cost ?? 0) : 0,
+      lastOutage: null,
     });
     this.store.updateWorker(name, { state: "IDLE", idle_since: Date.now(), bg_tasks: 0 });
     this.info(name, "open", resume ? `resume ${resume}` : "new session");
@@ -285,6 +389,8 @@ export class Manager {
 
     // Claim synchronously, before the first await.
     live.inFlight = ids;
+    live.lastOutage = null;
+    if (this.outage) this.outage.lastProbe = name;
     this.store.markInFlight(ids);
     this.store.updateWorker(name, { state: "BUSY", turn_started_at: Date.now() });
 
@@ -304,6 +410,7 @@ export class Manager {
         const cr = await s.nextResult(this.deps.compactTimeoutMs);
         live.compacting = false;
         if (!cr || s.ended || live.closing) throw new Error("compaction did not finish");
+        if (cr.is_error) throw new Error(`compaction failed: ${"result" in cr ? cr.result : cr.subtype}`);
         const after = await s.contextTokens();
         this.store.updateWorker(name, { state: "BUSY", context_tokens: after ?? null, last_api_time: s.lastApiTime ?? null });
         this.info(name, "compact-done", `${tokens} -> ${after ?? "?"} tokens`);
@@ -315,14 +422,14 @@ export class Manager {
       this.info(name, "deliver", `${ids.length} message(s): ${ids.join(",")}`);
     } catch (e) {
       live.compacting = false;
-      this.finishDelivery(name, false, String((e as Error)?.message ?? e));
+      this.finishDelivery(name, false, String((e as Error)?.message ?? e), live.lastOutage ?? undefined);
       if (!s.ended && !live.closing) this.store.updateWorker(name, { state: "IDLE", idle_since: Date.now(), turn_started_at: null });
       this.kick();
     }
   }
 
   /** Complete or requeue the in-flight batch of an open worker. */
-  private finishDelivery(name: string, ok: boolean, error?: string) {
+  private finishDelivery(name: string, ok: boolean, error?: string, outage?: string) {
     const live = this.live.get(name);
     const ids = live?.inFlight;
     if (!live || !ids) return;
@@ -331,6 +438,12 @@ export class Manager {
       this.store.setStatus(ids, "done");
       live.failuresInRow = 0;
       this.info(name, "turn-done", `${ids.length} message(s) done`);
+      return;
+    }
+    if (outage) {
+      // Not the messages' fault: requeue without using up an attempt; the global pause does the waiting.
+      this.store.requeueKeepAttempts(ids);
+      this.info(name, "turn-failed", `${outage}; account-wide, requeued ${ids.length} without using an attempt`);
       return;
     }
     live.failuresInRow++;
@@ -393,13 +506,18 @@ export class Manager {
           this.info(name, "self-turn", "worker started a turn by itself");
         }
       },
-      onResult: (res: SDKResultMessage) => {
+      onResult: (res: SDKResultMessage, apiError?: SDKAssistantMessageError) => {
         const live = this.live.get(name);
         if (!live) return;
         this.recordUsage(name, live, res); // every turn costs, /compact turns included
-        if (live.compacting) return; // deliver() awaits the compaction result itself
         const ok = res.subtype === "success" && !res.is_error;
-        if (live.inFlight) this.finishDelivery(name, ok, ok ? undefined : res.subtype);
+        const outage = accountWideError(res, apiError);
+        live.lastOutage = outage;
+        if (outage) this.enterOutage(name, outage);
+        else if (ok) this.endOutage(name);
+        if (live.compacting) return; // deliver() awaits the compaction result itself
+        const why = ok ? undefined : "result" in res && res.result ? `${res.subtype}: ${res.result.slice(0, 200)}` : res.subtype;
+        if (live.inFlight) this.finishDelivery(name, ok, why, outage ?? undefined);
         else this.info(name, "self-turn-done", res.subtype);
         live.interruptedAt = null;
         this.store.updateWorker(name, {
@@ -413,6 +531,11 @@ export class Manager {
           if (t !== undefined) this.store.updateWorker(name, { context_tokens: t });
         });
         this.kick();
+      },
+      onRateLimit: (status: string, resetsAt: number | undefined) => {
+        if (status !== "rejected" || !resetsAt) return;
+        this.rateLimitResetsAt = resetsAt < 1e12 ? resetsAt * 1000 : resetsAt; // seconds or ms
+        this.info(name, "rate-limit", `rejected until ${new Date(this.rateLimitResetsAt).toLocaleString()}`);
       },
       onCompact: (trigger: "manual" | "auto", preTokens: number) => {
         this.info(name, trigger === "auto" ? "auto-compact" : "compact-boundary", `trigger=${trigger} pre=${preTokens}`);

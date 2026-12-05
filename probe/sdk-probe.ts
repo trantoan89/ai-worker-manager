@@ -1,7 +1,7 @@
 /**
  * Probe for the open items in DESIGN.md §16.4.
  *
- *   npx tsx probe/sdk-probe.ts [t1|t3|t4|t5|t7|all]
+ *   npx tsx probe/sdk-probe.ts [t1|t3|t4|t5|t7|t8|t9|all] [t9 case: 429|529|401|down]
  *
  * Every test runs in an isolated CLAUDE_CONFIG_DIR under .probe/, so the
  * human's ~/.claude (hooks, transcripts, settings) is never read or touched.
@@ -22,6 +22,7 @@ import {
 import { execFileSync, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -454,9 +455,83 @@ async function t8() {
   }
 }
 
+/**
+ * t9: what a worker sees when the API refuses every request (rate limit,
+ * overload, bad credentials). A local fake API answers every request with the
+ * given error, so this makes no real API calls and costs nothing.
+ */
+async function t9() {
+  const cases = [
+    { name: "429", status: 429, type: "rate_limit_error", headers: { "retry-after": "1" } },
+    { name: "529", status: 529, type: "overloaded_error", headers: {} },
+    { name: "401", status: 401, type: "authentication_error", headers: {} },
+    { name: "down", status: 0, type: "", headers: {} }, // nothing listening: connection refused
+  ];
+  const only = process.argv[3];
+  for (const c of cases) {
+    if (only && only !== c.name) continue;
+    const hits: string[] = [];
+    const server = http.createServer((req, res) => {
+      hits.push(`${req.method} ${req.url}`);
+      req.resume();
+      res.writeHead(c.status, { "content-type": "application/json", "request-id": "req_fake", ...c.headers });
+      res.end(JSON.stringify({ type: "error", error: { type: c.type, message: `fake ${c.type}` } }));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const port = (server.address() as { port: number }).port;
+    if (c.status === 0) await new Promise<void>((r) => server.close(() => r()));
+    const configDir = path.join(PROBE, "t9-config");
+    fs.mkdirSync(configDir, { recursive: true });
+    const base = options({ configDir, settings: { modelSettings: { [MODEL]: { effortLevel: "low" } } } as Settings });
+    const p = new Probe({
+      ...base,
+      env: { ...base.env, ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}`, ANTHROPIC_API_KEY: "sk-ant-fake", CLAUDE_CODE_MAX_RETRIES: "2" },
+    });
+    const t0 = Date.now();
+    try {
+      const r = await p.turn("Say hi.", 180_000);
+      await sleep(500);
+      const pick = (m: SDKMessage) => {
+        if (m.type === "assistant") {
+          const text = m.message.content.map((b) => (b.type === "text" ? b.text : `[${b.type}]`)).join(" ");
+          return { type: "assistant", model: m.message.model, error: m.error ?? null, text: text.slice(0, 300) };
+        }
+        if (m.type === "system" && m.subtype === "api_retry") {
+          return { type: "api_retry", attempt: m.attempt, max_retries: m.max_retries, delay: m.retry_delay_ms, status: m.error_status, error: m.error };
+        }
+        if (m.type === "rate_limit_event") return { type: "rate_limit_event", info: m.rate_limit_info };
+        if (m.type === "result") {
+          const x = r as unknown as Record<string, unknown>;
+          return {
+            type: "result",
+            subtype: x.subtype,
+            is_error: x.is_error,
+            api_error_status: x.api_error_status,
+            terminal_reason: x.terminal_reason,
+            result: String(x.result ?? "").slice(0, 300),
+            errors: x.errors,
+            total_cost_usd: x.total_cost_usd,
+          };
+        }
+        return { type: "subtype" in m ? `${m.type}/${(m as { subtype: string }).subtype}` : m.type };
+      };
+      report(`t9-api-error-${c.name}`, {
+        seconds: (Date.now() - t0) / 1000,
+        requests: hits.length,
+        paths: [...new Set(hits)],
+        sessionEnded: p.ended,
+        messages: p.log.map((l) => pick(l.m)),
+      });
+    } finally {
+      p.close();
+      server.close();
+    }
+  }
+}
+
 // ---------------------------------------------------------------- main
 
-const tests: Record<string, () => Promise<void>> = { t1, t3, t4, t5, t7, t8 };
+const tests: Record<string, () => Promise<void>> = { t1, t3, t4, t5, t7, t8, t9 };
 const which = process.argv[2] ?? "all";
 fs.mkdirSync(WORK, { recursive: true });
 fs.mkdirSync(CONFIG, { recursive: true });

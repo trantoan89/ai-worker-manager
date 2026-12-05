@@ -2,7 +2,7 @@
  * Test harness: a real Manager + Store (temp dir) driven by scripted fake
  * sessions instead of the Agent SDK. No API calls, timings shrunk to ms.
  */
-import type { Options, SDKResultMessage } from "@anthropic-ai/claude-agent-sdk";
+import type { Options, SDKAssistantMessageError, SDKResultMessage } from "@anthropic-ai/claude-agent-sdk";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -21,6 +21,12 @@ export type Behavior = (s: FakeSession, text: string) => void;
 export const answer: Behavior = (s, text) => (text === "/compact" ? s.compact(10_000) : s.turn());
 
 type ResultSubtype = "success" | "error_during_execution";
+
+/** An API refusal as the SDK reports it (probe t9). */
+export interface ApiError {
+  error: SDKAssistantMessageError;
+  status: number | null;
+}
 
 export class FakeSession implements SessionLike {
   readonly worker: string;
@@ -103,15 +109,18 @@ export class FakeSession implements SessionLike {
   // ---- scripting helpers
 
   /** A whole turn: init now, result after `delayMs`. `during` runs mid-turn (e.g. tool calls). */
-  turn(opts: { subtype?: ResultSubtype; delayMs?: number; during?: () => void } = {}) {
+  turn(opts: { subtype?: ResultSubtype; delayMs?: number; during?: () => void; apiError?: ApiError } = {}) {
     if (this.ended) return;
     this.hooks.onTurnStart();
     opts.during?.();
     this.turnTimer = setTimeout(() => {
       if (this.ended) return;
-      this.lastApiTime = Date.now();
-      this.tokens += 1_000;
-      this.result(opts.subtype ?? "success");
+      if (!opts.apiError) {
+        // a refused request warms no cache and adds no context
+        this.lastApiTime = Date.now();
+        this.tokens += 1_000;
+      }
+      this.result(opts.subtype ?? "success", opts.apiError);
     }, opts.delayMs ?? 5);
   }
 
@@ -141,7 +150,12 @@ export class FakeSession implements SessionLike {
     this.end(false, new Error(error));
   }
 
-  private result(subtype: ResultSubtype) {
+  /**
+   * Like the SDK after its own retries (probe t9): a "success" result with
+   * is_error, terminal_reason "api_error" and the HTTP status, after a
+   * synthetic assistant message carrying the error label.
+   */
+  private result(subtype: ResultSubtype, apiError?: ApiError) {
     this.h.tokensBySession.set(this.sessionId!, this.tokens);
     this.cost += this.h.turnCost;
     this.h.costBySession.set(this.sessionId!, this.cost);
@@ -150,13 +164,16 @@ export class FakeSession implements SessionLike {
       subtype,
       is_error: subtype !== "success",
       session_id: this.sessionId,
+      ...(apiError
+        ? { is_error: true, terminal_reason: "api_error", api_error_status: apiError.status, result: `API Error: ${apiError.error}` }
+        : {}),
       total_cost_usd: this.cost,
       usage: { input_tokens: 10, output_tokens: 100, cache_read_input_tokens: 1_000, cache_creation_input_tokens: 200 },
     } as unknown as SDKResultMessage;
     const waiters = [...this.waiters];
     this.waiters.clear();
     waiters.forEach((w) => w(r));
-    this.hooks.onResult(r);
+    this.hooks.onResult(r, apiError?.error);
   }
 
   private end(closing: boolean, error?: unknown) {
@@ -235,6 +252,8 @@ export class Harness {
       interruptGraceMs: 150,
       shutdownWaitMs: 1_000,
       retryBaseMs: 30,
+      outageBaseMs: 100,
+      outageMaxMs: 400,
       handleSignals: false,
       ...deps,
       // after the spread: an explicit `notify: undefined` must never fall back to the real notifier
@@ -255,7 +274,11 @@ export class Harness {
     }
   }
 
+  private disposed = false;
+
   async dispose() {
+    if (this.disposed) return;
+    this.disposed = true;
     await this.stop();
     this.store.db.close();
     fs.rmSync(this.dir, { recursive: true, force: true });

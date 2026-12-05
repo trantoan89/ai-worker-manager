@@ -18,7 +18,7 @@ Each worker has a `name` (its address), a `role`, a `workdir`, and optionally `m
 
 Messages to `human` are printed by `awm start`. With `"notify": true` (the default) each one also pops up a Windows toast with the sender and the start of the message, plus a short beep; set `"notify": false` to turn that off. On other platforms there is no notification yet.
 
-Every turn's cost (as reported by the SDK) is recorded. Set `"dailyBudgetUsd"` to stop starting new turns once all workers together have spent that much today (local time); running turns finish, and you get one message. Each worker can always read and write its own notes file, even with a read-only `allowedTools`.
+Every turn's cost (as reported by the SDK) is recorded. Set `"dailyBudgetUsd"` to stop starting new turns once all workers together have spent that much today (local time); running turns finish, and you get one message. If the API refuses turns account-wide (rate or usage limit, bad credentials, API or gateway down), all deliveries pause and are retried one message at a time with a growing wait (5 to 30 min); queued messages are kept and you get one message when it starts and one when it is over. Each worker can always read and write its own notes file, even with a read-only `allowedTools`.
 
 Add `bin/` to your PATH, or call `bin/awm` (bash) or `bin\awm.cmd` (cmd/PowerShell) directly. `AWM_CONFIG` selects another config file.
 

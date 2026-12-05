@@ -21,11 +21,11 @@ npm run typecheck                         # tsc -p . (noEmit); there is no linte
 npm test                                  # node:test, scheduler tests with fake sessions, no API calls (~7 s)
 node --no-warnings --test --test-name-pattern="preempt" "test/**/*.test.ts"   # run matching tests only
 npm run awm -- <command>                  # same as bin/awm (bash) or bin\awm.cmd
-npm run probe -- t1|t3|t4|t5|t7|all       # SDK behaviour probes (probe/sdk-probe.ts), one test at a time or all
+npm run probe -- t1|t3|t4|t5|t7|t8|t9|all # SDK behaviour probes (probe/sdk-probe.ts); t9 uses a local fake API (free)
 AWM_CONFIG=examples/smoke/awm.config.json bin/awm start   # two-worker smoke setup: M=1, 60 s cache TTL, isolated CLAUDE_CONFIG_DIR
 ```
 
-- The probes and the smoke setup make **real API calls**, through the auth copied from the user's `~/.claude/settings.json`. Run them only when needed.
+- The probes (except t9) and the smoke setup make **real API calls**, through the auth copied from the user's `~/.claude/settings.json`. Run them only when needed.
 - Both use isolated config dirs under `.probe/`, so they never touch `~/.claude`.
 - Tests (`test/harness.ts`) run a real `Manager` and `Store` in a temp dir with `FakeSession`, which is put in place of the real SDK session through `ManagerDeps.createSession`.
   - Timings are shrunk to milliseconds through `ManagerDeps` and small `cacheTtlSec`/`busyTimeoutSec` values.
@@ -55,7 +55,7 @@ The daemon writes `meta.heartbeat` every tick. The CLI treats a heartbeat older 
 
 **Scheduler loop** (`Manager.step`, serialized via `tick()`/`kick()`). Each tick does, in order:
 1. Handle attach/detach requests.
-2. Handle stuck turns, then check `dailyBudgetUsd`. When today's spend has reached it, steps 3 and 4 are skipped.
+2. Handle stuck turns, then work out how many deliveries may start: none when today's spend has reached `dailyBudgetUsd` or during an API outage pause, one at a time while probing after the pause, otherwise any number.
 3. Deliver to open `IDLE` workers that have mail.
 4. Open `CLOSED` workers that have mail, oldest waiting message first, closing the least-recently-used idle worker when `M` is reached.
 5. Close idle workers whose last API call is older than the cache TTL. A worker with live background tasks is held open for up to `bgHoldMaxSec`.
@@ -66,6 +66,7 @@ The daemon writes `meta.heartbeat` every tick. The CLI treats a heartbeat older 
 - Each turn starts with a `system/init` stream message and ends with a `result`.
 - An `init` arriving while the worker is `IDLE` with nothing in flight is a **self-started turn**: a background shell finished and woke the session. Mark the worker `BUSY`.
 - Compaction is sent as a `/compact` prompt. While `live.compacting` is true, `onResult` only records its cost, because `deliver()` awaits the result via `nextResult()`.
+- Account-wide API failures (`accountWideError`: rate limit, auth, overloaded, unreachable) pause all deliveries instead of using up the messages' retries (`enterOutage`/`endOutage`, DESIGN.md §13). The error label comes from the turn's synthetic assistant message and reaches `onResult` as `apiError`.
 - Cost: every result adds a `usage` row (`Manager.recordUsage`). `total_cost_usd` is a running total per session that continues across resume, so the turn's cost is the increase over `live.costBase`, which starts from `workers.session_cost` on resume.
 
 **Workers are isolated from the human's Claude Code settings** (`Manager.options`, `workerEnv` in `src/config.ts`):
@@ -84,6 +85,7 @@ Measured with Agent SDK 0.3.337 and Claude Code 2.1.337 on Windows. Details are 
 
 - Auto-compaction fires at `autoCompactWindow − 33K` (`AUTO_COMPACT_BUFFER`). `"auto"` means about 967K on Opus 5.5. `loadConfig` rejects configs where this point is below `t2 + turnHeadroom`.
 - `query.backgroundTasks()` does **not** list running shells; it moves foreground tasks to the background. To see what is running, use the latest `background_tasks_changed` payload.
+- When the API refuses a request (after the SDK's own retries), the turn still ends with a `result`: subtype `success`, `is_error: true`, `terminal_reason: "api_error"`, `api_error_status` (null if the connection was refused). The session stays open. 529 and connection refused are both labelled `server_error` (probe t9, a local fake API, no real calls).
 - A `PreToolUse` hook returning `permissionDecision: "allow"` overrides a `dontAsk` denial for that one call (probe t8).
 - `close()` does **not** kill background shells; they keep running as orphans. Call `stopTask` before closing (`WorkerSession.stopBackgroundTasks`).
 - `session_state_changed` is in the types but was never emitted, so don't depend on it.

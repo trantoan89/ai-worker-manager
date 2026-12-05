@@ -135,6 +135,12 @@ async function main() {
     case "status": {
       const alive = daemonAlive(store);
       console.log(alive ? `daemon: running (pid ${store.getMeta("daemon_pid")})` : "daemon: not running");
+      const outage = alive ? store.getMeta("outage") : null;
+      if (outage) {
+        const o = JSON.parse(outage) as { since: number; until: number; reason: string };
+        const next = o.until > Date.now() ? `next try at ${new Date(o.until).toLocaleTimeString()}` : "trying one message now";
+        console.log(`API UNAVAILABLE since ${new Date(o.since).toLocaleTimeString()} (${o.reason}); deliveries paused, ${next}`);
+      }
       const counts = store.queuedCounts();
       const warmMs = (cfg.cacheTtlSec - cfg.cacheMarginSec) * 1000;
       const today = store.costByWorkerSince(startOfToday());
