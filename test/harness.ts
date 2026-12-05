@@ -37,6 +37,8 @@ export class FakeSession implements SessionLike {
   interrupts = 0;
   stoppedTasks: string[] = [];
   tokens: number;
+  /** Running total_cost_usd of this session; like the SDK, it continues across resume. */
+  cost: number;
   /** When true, interrupt() does nothing (simulates a hung turn). */
   ignoreInterrupt = false;
   private h: Harness;
@@ -51,6 +53,7 @@ export class FakeSession implements SessionLike {
     this.hooks = hooks;
     this.sessionId = options.resume ?? randomUUID();
     this.tokens = h.tokensBySession.get(this.sessionId) ?? h.initialTokens;
+    this.cost = h.costBySession.get(this.sessionId) ?? 0;
     h.writeTranscript(this.sessionId);
   }
 
@@ -140,7 +143,16 @@ export class FakeSession implements SessionLike {
 
   private result(subtype: ResultSubtype) {
     this.h.tokensBySession.set(this.sessionId!, this.tokens);
-    const r = { type: "result", subtype, is_error: subtype !== "success", session_id: this.sessionId } as unknown as SDKResultMessage;
+    this.cost += this.h.turnCost;
+    this.h.costBySession.set(this.sessionId!, this.cost);
+    const r = {
+      type: "result",
+      subtype,
+      is_error: subtype !== "success",
+      session_id: this.sessionId,
+      total_cost_usd: this.cost,
+      usage: { input_tokens: 10, output_tokens: 100, cache_read_input_tokens: 1_000, cache_creation_input_tokens: 200 },
+    } as unknown as SDKResultMessage;
     const waiters = [...this.waiters];
     this.waiters.clear();
     waiters.forEach((w) => w(r));
@@ -166,10 +178,13 @@ export class Harness {
   readonly sessions: FakeSession[] = [];
   readonly behaviors = new Map<string, Behavior>();
   readonly tokensBySession = new Map<string, number>();
+  readonly costBySession = new Map<string, number>();
   readonly logs: string[] = [];
   /** Calls of the (recording) desktop notifier; tests never show a real toast. */
   readonly notifications: { from: string; body: string }[] = [];
   initialTokens = 20_000;
+  /** What each fake result adds to its session's total_cost_usd (a power of two keeps sums exact). */
+  turnCost = 0.25;
   private running?: Promise<void>;
 
   constructor(over: Partial<Config> = {}, workers = ["alice", "bob"], deps: Partial<ManagerDeps> = {}) {

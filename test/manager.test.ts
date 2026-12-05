@@ -392,3 +392,65 @@ describe("human notifications", () => {
     await h.until(() => h.msg(b).status === "done", "later delivery works");
   });
 });
+
+describe("cost tracking", () => {
+  const turns = (worker: string) => h.store.costByDay(1).find((d) => d.worker === worker)?.turns ?? 0;
+  const spent = (worker: string) => h.store.costByWorkerSince(0).get(worker) ?? 0;
+
+  test("each turn's cost is recorded once, from the session's running total", async () => {
+    h = new Harness().start();
+    const a = h.send("alice", "one");
+    await h.until(() => h.msg(a).status === "done", "one done");
+    const b = h.send("alice", "two");
+    await h.until(() => h.msg(b).status === "done", "two done");
+    assert.equal(turns("alice"), 2);
+    assert.equal(spent("alice"), 0.5);
+    assert.equal(h.worker("alice").session_cost, 0.5);
+    assert.equal(spent("bob"), 0);
+  });
+
+  test("a resumed session continues its total without double counting", async () => {
+    h = new Harness({ maxOpen: 1 }).start();
+    const a1 = h.send("alice", "one");
+    await h.until(() => h.msg(a1).status === "done", "alice done");
+    const b = h.send("bob", "two");
+    await h.until(() => h.msg(b).status === "done", "bob done");
+    const a2 = h.send("alice", "three");
+    await h.until(() => h.msg(a2).status === "done", "alice done again");
+    assert.equal(h.sessionsOf("alice").length, 2, "alice was closed and resumed");
+    assert.equal(h.session("alice").cost, 0.5, "the fake total continued across resume");
+    assert.equal(spent("alice"), 0.5);
+    assert.equal(spent("bob"), 0.25);
+    assert.equal(h.store.costSince(0), 0.75);
+  });
+
+  test("a /compact turn is counted", async () => {
+    h = new Harness({ t1: 30_000, t2: 80_000 });
+    h.initialTokens = 40_000;
+    h.start();
+    const a = h.send("alice", "hi");
+    await h.until(() => h.msg(a).status === "done", "done");
+    assert.equal(h.session("alice").sent[0], "/compact");
+    assert.equal(turns("alice"), 2);
+    assert.equal(spent("alice"), 0.5);
+  });
+
+  test("dailyBudgetUsd: no new turns once reached, and the human is told once", async () => {
+    h = new Harness({ dailyBudgetUsd: 0.5 }).start();
+    const a = h.send("alice", "one");
+    await h.until(() => h.msg(a).status === "done", "one done");
+    const b = h.send("alice", "two");
+    await h.until(() => h.msg(b).status === "done", "two done");
+    const c = h.send("alice", "three");
+    const d = h.send("bob", "four");
+    await h.until(() => h.events("budget-paused").length === 1, "paused");
+    await sleep(150); // many more ticks
+    assert.equal(h.msg(c).status, "queued");
+    assert.equal(h.msg(d).status, "queued");
+    assert.equal(h.sessionsOf("bob").length, 0, "bob was never opened");
+    assert.equal(h.events("budget-paused").length, 1);
+    const told = h.notifications.filter((n) => n.from === "system");
+    assert.equal(told.length, 1);
+    assert.match(told[0].body, /Daily budget reached: \$0\.50/);
+  });
+});

@@ -14,7 +14,8 @@ import { formatBatch } from "./messages.ts";
 import { createNotifier, type Notifier } from "./notify.ts";
 import { systemPromptAppend } from "./prompt.ts";
 import { WorkerSession, type SessionFactory, type SessionHooks, type SessionLike } from "./session.ts";
-import { newId, type Store, type WorkerRow } from "./store.ts";
+import { notesFileHook } from "./hooks.ts";
+import { newId, startOfToday, type Store, type WorkerRow } from "./store.ts";
 import { AWM_SERVER, SEND_MESSAGE_TOOL, awmServer } from "./tools.ts";
 
 /** Injectable dependencies and timings (tests shrink the timings and fake the sessions). */
@@ -55,6 +56,8 @@ interface Live {
   /** No delivery before this time (backoff after a failed turn). */
   retryAt: number;
   failuresInRow: number;
+  /** Last cumulative total_cost_usd of this session; per-turn cost = new total - costBase. */
+  costBase: number;
 }
 
 /** The scheduler daemon (DESIGN.md §5–§8). */
@@ -149,6 +152,7 @@ export class Manager {
     this.printHumanMessages();
     await this.handleRequests();
     await this.checkStuck(now);
+    const paused = this.budgetPaused(now);
 
     const configured = new Set(cfg.workers.map((w) => w.name));
     const rows = new Map(
@@ -159,15 +163,15 @@ export class Manager {
     );
     const oldest = store.oldestQueued();
 
-    // 1. Deliver to open idle workers.
-    for (const [name, live] of this.live) {
+    // 1. Deliver to open idle workers (not while the daily budget is used up).
+    for (const [name, live] of paused ? [] : this.live) {
       const r = rows.get(name);
       if (r?.state === "IDLE" && !r.request && oldest.has(name) && this.ready(live, now)) void this.deliver(name);
     }
 
     // 2. Open closed workers with mail, oldest waiting message first.
     const waiting = [...rows.values()]
-      .filter((r) => r.state === "CLOSED" && !r.request && oldest.has(r.name))
+      .filter((r) => !paused && r.state === "CLOSED" && !r.request && oldest.has(r.name))
       .filter((r) => (this.openBackoff.get(r.name)?.until ?? 0) <= now)
       .sort((a, b) => oldest.get(a.name)! - oldest.get(b.name)!);
     for (const w of waiting) {
@@ -189,6 +193,24 @@ export class Manager {
       if (bg && now - (r.idle_since ?? now) <= cfg.bgHoldMaxSec * 1000) continue;
       await this.closeWorker(name, bg ? `idle, ${bg} background task(s) held past BG_HOLD_MAX` : "idle past cache lifetime");
     }
+  }
+
+  /** True (and the human is told once per day) when today's spend has reached dailyBudgetUsd. */
+  private budgetPaused(now: number): boolean {
+    const budget = this.cfg.dailyBudgetUsd;
+    if (!budget) return false;
+    const spent = this.store.costSince(startOfToday(now));
+    if (spent < budget) return false;
+    const day = String(startOfToday(now));
+    if (this.store.getMeta("budget_paused_day") !== day) {
+      this.store.setMeta("budget_paused_day", day);
+      this.info(null, "budget-paused", `$${spent.toFixed(2)} spent today >= dailyBudgetUsd $${budget}`);
+      this.notifyHuman(
+        `Daily budget reached: $${spent.toFixed(2)} spent today (limit $${budget}). ` +
+          `No new turns start until midnight; running turns finish. To continue today, raise dailyBudgetUsd and restart the daemon.`,
+      );
+    }
+    return true;
   }
 
   private ready(live: Live, now: number) {
@@ -236,7 +258,18 @@ export class Manager {
       this.openFailed(name, String(e));
       return false;
     }
-    this.live.set(name, { session, inFlight: null, compacting: false, closing: false, interruptedAt: null, preface, retryAt: 0, failuresInRow: 0 });
+    this.live.set(name, {
+      session,
+      inFlight: null,
+      compacting: false,
+      closing: false,
+      interruptedAt: null,
+      preface,
+      retryAt: 0,
+      failuresInRow: 0,
+      // A resumed session's total continues from what its transcript saved (DESIGN.md §14).
+      costBase: resume ? (r.session_cost ?? 0) : 0,
+    });
     this.store.updateWorker(name, { state: "IDLE", idle_since: Date.now(), bg_tasks: 0 });
     this.info(name, "open", resume ? `resume ${resume}` : "new session");
     return true;
@@ -362,7 +395,9 @@ export class Manager {
       },
       onResult: (res: SDKResultMessage) => {
         const live = this.live.get(name);
-        if (!live || live.compacting) return; // deliver() awaits the compaction result itself
+        if (!live) return;
+        this.recordUsage(name, live, res); // every turn costs, /compact turns included
+        if (live.compacting) return; // deliver() awaits the compaction result itself
         const ok = res.subtype === "success" && !res.is_error;
         if (live.inFlight) this.finishDelivery(name, ok, ok ? undefined : res.subtype);
         else this.info(name, "self-turn-done", res.subtype);
@@ -509,9 +544,40 @@ export class Manager {
       allowedTools: [...(w.allowedTools ?? DEFAULT_ALLOWED_TOOLS), SEND_MESSAGE_TOOL],
       disallowedTools: w.disallowedTools ?? [],
       additionalDirectories: [path.dirname(w.notes!)],
+      hooks: { PreToolUse: [notesFileHook(w.notes!)] },
       mcpServers: { [AWM_SERVER]: awmServer(this.store, cfg, w.name, () => this.kick()) },
       systemPrompt: { type: "preset", preset: "claude_code", append: systemPromptAppend(cfg, w) },
     };
+  }
+
+  /**
+   * The SDK reports a running total per session (total_cost_usd), which continues
+   * across resume. The cost of this turn is the increase since the last result.
+   */
+  private recordUsage(name: string, live: Live, res: SDKResultMessage) {
+    const total = typeof res.total_cost_usd === "number" ? res.total_cost_usd : 0;
+    // A total below the base means the running total was reset (e.g. a fresh session or /clear).
+    const cost = total >= live.costBase ? total - live.costBase : total;
+    if (total > 0) {
+      live.costBase = total;
+      this.store.updateWorker(name, { session_cost: total });
+    }
+    const u = (res.usage ?? {}) as {
+      input_tokens?: number;
+      output_tokens?: number;
+      cache_read_input_tokens?: number;
+      cache_creation_input_tokens?: number;
+    };
+    this.store.addUsage({
+      time: Date.now(),
+      worker: name,
+      session_id: res.session_id ?? null,
+      cost_usd: cost,
+      input_tokens: u.input_tokens ?? 0,
+      output_tokens: u.output_tokens ?? 0,
+      cache_read_tokens: u.cache_read_input_tokens ?? 0,
+      cache_write_tokens: u.cache_creation_input_tokens ?? 0,
+    });
   }
 
   private notifyHuman(body: string) {

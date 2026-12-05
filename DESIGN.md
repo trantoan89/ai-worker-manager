@@ -35,6 +35,7 @@ AI Worker Manager runs a team of AI workers (Claude sessions) under these limits
 | `BUSY_TIMEOUT` | 60 min | A turn running longer than this is treated as stuck. |
 | `MAX_RETRIES` | 3 | Delivery attempts before a message is marked failed. |
 | `NOTIFY` | on | Desktop notification for each message to the human (§11). |
+| `DAILY_BUDGET` | none | Spend limit in USD per local day, all workers together (`dailyBudgetUsd`, §14). |
 
 Validation at startup:
 
@@ -282,6 +283,7 @@ Rules:
 
 - Each message carries `thread_id` and `hops` (the previous message in the thread's hops + 1).
 - When `hops > MAX_HOPS`, the message is not delivered. The manager instead sends a `system` message to `human` with a summary of the thread.
+- A daily spend limit for all workers together (`dailyBudgetUsd`, §14).
 - Optional: a token or cost budget for each thread and for each worker per day.
 
 ## 11. The human
@@ -321,6 +323,7 @@ awm detach planner             # manager: state = CLOSED; queued messages are de
   - In `dontAsk`, anything that would prompt is denied instead of waiting.
   - Never use `bypassPermissions`: `allowed_tools` does not limit it.
   - `BUSY_TIMEOUT` catches anything that still hangs.
+- **The notes file is always writable.** A `PreToolUse` hook (`src/hooks.ts`) returns `permissionDecision: "allow"` for `Read`/`Write`/`Edit` of the worker's own notes file, whatever the role's `allowed_tools`. Without it, a read-only role (a reviewer with only `Read`/`Grep`) is denied in `dontAsk` mode and loses its only recovery path (§13). Every other path falls through to the normal rules. Verified by probe t8 (§16.4).
 
 ## 13. Failure handling
 
@@ -338,8 +341,16 @@ Because of this, a message may be delivered **at least once**. Workers should tr
 ## 14. Observability
 
 - An append-only event log: state changes, deliveries, compactions, closes, failures.
-- `awm status`: each worker's state, inbox size, context tokens, idle time and whether its cache is warm.
+- `awm status`: each worker's state, inbox size, context tokens, idle time, whether its cache is warm, and today's spend.
 - `awm log <worker|thread>`: message history.
+- `awm cost [-d days]`: spend, turns and output tokens per day and worker.
+
+### Cost
+
+- Every `result` (including `/compact` turns and failed turns) adds one row to the `usage` table: time, worker, session id, cost in USD and the turn's token usage.
+- `total_cost_usd` in a result is a **running total for the session**, and a resumed session continues from the total saved in its transcript. So the cost of a turn is the increase since the previous result. The manager keeps the last total per worker (`workers.session_cost`) and uses it as the base when it resumes that session. A total lower than the base (a fresh session) counts in full.
+- The SDK computes the cost from its own price table, so it is an estimate, not a bill.
+- **Daily budget** (`dailyBudgetUsd`, optional): when today's spend (local day, all workers) reaches it, the scheduler starts no new deliveries and opens no sessions until midnight. Turns already running finish, and a background shell can still wake an open session. The human gets one `system` message per day. To continue the same day, raise the limit and restart the daemon.
 
 ## 15. Agent SDK mapping
 
@@ -375,7 +386,7 @@ Notes:
 
 ### 15.2 Manager CLI
 
-`awm start`, `awm stop`, `awm send`, `awm status`, `awm log`, `awm attach`, `awm detach`.
+`awm start`, `awm stop`, `awm send`, `awm status`, `awm cost`, `awm inbox`, `awm log`, `awm events`, `awm attach`, `awm detach`.
 
 ### 15.3 Why TypeScript
 
@@ -466,6 +477,7 @@ Tested on 2026-12-05 with `probe/sdk-probe.ts` (Agent SDK 0.3.337, Claude Code 2
 | 5 | Background shells on `close()` | **They survive** (Windows). The heartbeat file kept growing after `close()`. The process is orphaned and its result is lost. |
 | 6 | Python `resume` with `ClaudeSDKClient` | N/A: we chose TypeScript. |
 | 7 | SDK session → `claude -p --resume <id>` → SDK `resume` again | **Works, and the session id stays the same.** The final SDK turn recalled facts from both the SDK turn and the CLI turn, and all of them are in one transcript file. Only `-p` (print mode) was tested. Interactive `claude --resume` uses the same mechanism, but should get a quick manual check. |
+| 8 | Can a `PreToolUse` hook let a `dontAsk` worker with no `Read`/`Write`/`Edit` allowed write and edit one specific file? | **Yes.** `permissionDecision: "allow"` for the notes path let `Write` and `Edit` succeed; a `Write` to another path in the same turn was still denied. |
 
 Two claims from the docs research were corrected by these tests:
 - `"auto"` compacts at 967K on Opus 5.5, not about 400K.
@@ -476,4 +488,4 @@ Two claims from the docs research were corrected by these tests:
 - Role queues: several workers per role, with any idle worker of that role taking the next message.
 - Message priorities.
 - Turn-count time slices for fairness (§6).
-- Per-thread and per-worker cost budgets.
+- Per-thread and per-worker cost budgets (a daily total exists, §14).

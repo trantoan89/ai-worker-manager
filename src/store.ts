@@ -18,6 +18,20 @@ export interface WorkerRow {
   turn_started_at: number | null;
   request: WorkerRequest | null;
   bg_tasks: number;
+  /** Last cumulative total_cost_usd seen for session_id (the SDK's total continues across resume). */
+  session_cost: number | null;
+}
+
+/** One finished turn (including /compact turns) and what it cost. */
+export interface UsageRow {
+  time: number;
+  worker: string;
+  session_id: string | null;
+  cost_usd: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
 }
 
 export interface MessageRow {
@@ -55,7 +69,15 @@ const WORKER_COLUMNS = new Set([
   "turn_started_at",
   "request",
   "bg_tasks",
+  "session_cost",
 ]);
+
+/** Local midnight of the current day, in ms. */
+export function startOfToday(now = Date.now()): number {
+  const d = new Date(now);
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
+}
 
 /** SQLite store shared by the daemon and the CLI (WAL mode, so both can use it at once). */
 export class Store {
@@ -101,7 +123,22 @@ export class Store {
         detail TEXT
       );
       CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+      CREATE TABLE IF NOT EXISTS usage (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        time INTEGER NOT NULL,
+        worker TEXT NOT NULL,
+        session_id TEXT,
+        cost_usd REAL NOT NULL,
+        input_tokens INTEGER NOT NULL,
+        output_tokens INTEGER NOT NULL,
+        cache_read_tokens INTEGER NOT NULL,
+        cache_write_tokens INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS usage_time ON usage (time);
     `);
+    // Migrations for databases created by older versions.
+    const cols = this.db.prepare("PRAGMA table_info(workers)").all() as unknown as { name: string }[];
+    if (!cols.some((c) => c.name === "session_cost")) this.db.exec("ALTER TABLE workers ADD COLUMN session_cost REAL");
   }
 
   tx<T>(fn: () => T): T {
@@ -221,6 +258,43 @@ export class Store {
       this.db.exec("UPDATE workers SET state = 'CLOSED', bg_tasks = 0, turn_started_at = NULL WHERE state != 'ATTACHED'");
       this.db.exec("UPDATE messages SET status = 'queued' WHERE status = 'in_flight'");
     });
+  }
+
+  // ------------------------------------------------------------ usage / cost
+
+  addUsage(u: UsageRow) {
+    this.db
+      .prepare(
+        `INSERT INTO usage (time, worker, session_id, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(u.time, u.worker, u.session_id, u.cost_usd, u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_write_tokens);
+  }
+
+  /** Total cost since `time` (ms). */
+  costSince(time: number): number {
+    const r = this.db.prepare("SELECT COALESCE(SUM(cost_usd), 0) AS c FROM usage WHERE time >= ?").get(time) as { c: number };
+    return r.c;
+  }
+
+  /** worker -> cost since `time` (ms). */
+  costByWorkerSince(time: number): Map<string, number> {
+    const rows = this.db
+      .prepare("SELECT worker, SUM(cost_usd) AS c FROM usage WHERE time >= ? GROUP BY worker")
+      .all(time) as unknown as { worker: string; c: number }[];
+    return new Map(rows.map((r) => [r.worker, r.c]));
+  }
+
+  /** Per local day and worker, newest day first, for the last `days` days. */
+  costByDay(days: number): { day: string; worker: string; cost: number; turns: number; output_tokens: number }[] {
+    const since = startOfToday() - (days - 1) * 86_400_000;
+    return this.db
+      .prepare(
+        `SELECT date(time / 1000, 'unixepoch', 'localtime') AS day, worker,
+                SUM(cost_usd) AS cost, COUNT(*) AS turns, SUM(output_tokens) AS output_tokens
+         FROM usage WHERE time >= ? GROUP BY day, worker ORDER BY day DESC, worker`,
+      )
+      .all(since) as unknown as { day: string; worker: string; cost: number; turns: number; output_tokens: number }[];
   }
 
   // ------------------------------------------------------------ events / meta

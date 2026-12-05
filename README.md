@@ -18,6 +18,8 @@ Each worker has a `name` (its address), a `role`, a `workdir`, and optionally `m
 
 Messages to `human` are printed by `awm start`. With `"notify": true` (the default) each one also pops up a Windows toast with the sender and the start of the message, plus a short beep; set `"notify": false` to turn that off. On other platforms there is no notification yet.
 
+Every turn's cost (as reported by the SDK) is recorded. Set `"dailyBudgetUsd"` to stop starting new turns once all workers together have spent that much today (local time); running turns finish, and you get one message. Each worker can always read and write its own notes file, even with a read-only `allowedTools`.
+
 Add `bin/` to your PATH, or call `bin/awm` (bash) or `bin\awm.cmd` (cmd/PowerShell) directly. `AWM_CONFIG` selects another config file.
 
 ## Commands
@@ -26,7 +28,8 @@ Add `bin/` to your PATH, or call `bin/awm` (bash) or `bin\awm.cmd` (cmd/PowerShe
 |---|---|
 | `awm start` | Run the scheduler daemon in the foreground. Stop it with Ctrl+C or `awm stop`. |
 | `awm send --to <worker> "text"` | Send a message as the human (`--reply-to <id>` to answer one). |
-| `awm status` | Each worker's state, inbox size, context size, cache warmth and background tasks. |
+| `awm status` | Each worker's state, inbox size, context size, cache warmth, background tasks and today's spend. |
+| `awm cost [-d 7]` | Spend, turns and output tokens per day and worker. |
 | `awm inbox [--peek]` | Read messages addressed to you (marks them read). |
 | `awm log [<worker>] [--thread <id>] [-n 30]` | Message history. |
 | `awm events [<worker>] [-n 40]` | Manager event log: open, close, deliver, compact, failures. |

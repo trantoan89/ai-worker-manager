@@ -6,6 +6,7 @@
  *   awm stop                          ask the daemon to stop
  *   awm send --to <name> [--reply-to <id>] <text...>   (text "-" = read stdin)
  *   awm status
+ *   awm cost [-d <days>]              spend per day and worker (default 7 days)
  *   awm inbox [--peek]                messages for the human (marks them read)
  *   awm log [<worker>] [--thread <id>] [-n <count>]
  *   awm events [<worker>] [-n <count>]
@@ -18,7 +19,7 @@ import { parseArgs } from "node:util";
 import { loadConfig, type Config } from "./config.ts";
 import { Manager } from "./manager.ts";
 import { sendMessage } from "./messages.ts";
-import { Store, type MessageRow, type WorkerRow } from "./store.ts";
+import { startOfToday, Store, type MessageRow, type WorkerRow } from "./store.ts";
 
 const HEARTBEAT_STALE_MS = 5_000;
 
@@ -47,6 +48,7 @@ const ago = (t: number | null) => {
 };
 const ktok = (n: number | null) => (n == null ? "-" : `${Math.round(n / 1000)}K`);
 const time = (t: number) => new Date(t).toLocaleString();
+const usd = (n: number) => `$${n.toFixed(2)}`;
 
 function table(rows: string[][]) {
   const widths = rows[0].map((_, i) => Math.max(...rows.map((r) => r[i].length)));
@@ -135,7 +137,8 @@ async function main() {
       console.log(alive ? `daemon: running (pid ${store.getMeta("daemon_pid")})` : "daemon: not running");
       const counts = store.queuedCounts();
       const warmMs = (cfg.cacheTtlSec - cfg.cacheMarginSec) * 1000;
-      const rows = [["WORKER", "STATE", "INBOX", "CONTEXT", "LAST API", "CACHE", "BG", "SESSION"]];
+      const today = store.costByWorkerSince(startOfToday());
+      const rows = [["WORKER", "STATE", "INBOX", "CONTEXT", "LAST API", "CACHE", "BG", "TODAY", "SESSION"]];
       for (const w of store.workers().filter((x) => workerNames.has(x.name))) {
         const warm = w.last_api_time && Date.now() - w.last_api_time < warmMs;
         rows.push([
@@ -146,12 +149,43 @@ async function main() {
           ago(w.last_api_time),
           w.last_api_time ? (warm ? "warm" : "cold") : "-",
           String(w.bg_tasks),
+          usd(today.get(w.name) ?? 0),
           w.session_id?.slice(0, 8) ?? "-",
         ]);
       }
       table(rows);
+      const spent = [...today.values()].reduce((a, b) => a + b, 0);
+      if (cfg.dailyBudgetUsd) {
+        const paused = spent >= cfg.dailyBudgetUsd;
+        console.log(`
+spent today: ${usd(spent)} of ${usd(cfg.dailyBudgetUsd)}${paused ? "  PAUSED: no new turns until midnight" : ""}`);
+      } else {
+        console.log(`
+spent today: ${usd(spent)} (no dailyBudgetUsd)`);
+      }
       const human = counts.get("human") ?? 0;
       if (human) console.log(`\n${human} unread message(s) for you: awm inbox`);
+      return;
+    }
+
+    case "cost": {
+      const { values } = parseArgs({ args, options: { days: { type: "string", short: "d" } } });
+      const days = Number(values.days ?? 7);
+      if (!Number.isInteger(days) || days < 1) fail("cost: -d must be a positive integer");
+      const data = store.costByDay(days);
+      if (!data.length) {
+        console.log(`no usage recorded in the last ${days} day(s)`);
+        return;
+      }
+      const rows = [["DAY", "WORKER", "TURNS", "OUTPUT", "COST"]];
+      let total = 0;
+      for (const d of data) {
+        rows.push([d.day, d.worker, String(d.turns), ktok(d.output_tokens), usd(d.cost)]);
+        total += d.cost;
+      }
+      table(rows);
+      console.log(`
+total: ${usd(total)}`);
       return;
     }
 

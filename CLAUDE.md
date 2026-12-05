@@ -55,7 +55,7 @@ The daemon writes `meta.heartbeat` every tick. The CLI treats a heartbeat older 
 
 **Scheduler loop** (`Manager.step`, serialized via `tick()`/`kick()`). Each tick does, in order:
 1. Handle attach/detach requests.
-2. Handle stuck turns.
+2. Handle stuck turns, then check `dailyBudgetUsd`. When today's spend has reached it, steps 3 and 4 are skipped.
 3. Deliver to open `IDLE` workers that have mail.
 4. Open `CLOSED` workers that have mail, oldest waiting message first, closing the least-recently-used idle worker when `M` is reached.
 5. Close idle workers whose last API call is older than the cache TTL. A worker with live background tasks is held open for up to `bgHoldMaxSec`.
@@ -65,12 +65,13 @@ The daemon writes `meta.heartbeat` every tick. The CLI treats a heartbeat older 
 **Turn tracking** (`src/session.ts`):
 - Each turn starts with a `system/init` stream message and ends with a `result`.
 - An `init` arriving while the worker is `IDLE` with nothing in flight is a **self-started turn**: a background shell finished and woke the session. Mark the worker `BUSY`.
-- Compaction is sent as a `/compact` prompt. While `live.compacting` is true, `onResult` ignores the result, because `deliver()` awaits it via `nextResult()`.
+- Compaction is sent as a `/compact` prompt. While `live.compacting` is true, `onResult` only records its cost, because `deliver()` awaits the result via `nextResult()`.
+- Cost: every result adds a `usage` row (`Manager.recordUsage`). `total_cost_usd` is a running total per session that continues across resume, so the turn's cost is the increase over `live.costBase`, which starts from `workers.session_cost` on resume.
 
 **Workers are isolated from the human's Claude Code settings** (`Manager.options`, `workerEnv` in `src/config.ts`):
 - `settingSources: ["project"]`: the user's hooks, permission mode and so on are never loaded.
 - Only `apiKeyHelper` and `ANTHROPIC_BASE_URL` are copied from `~/.claude/settings.json`.
-- `permissionMode: "dontAsk"`.
+- `permissionMode: "dontAsk"`. A `PreToolUse` hook (`src/hooks.ts`) allows `Read`/`Write`/`Edit` of the worker's own notes file whatever its `allowedTools`.
 - Per-model `autoCompactWindow` / `effortLevel` go in through the inline `settings` option.
 - `workerEnv` strips the parent's `CLAUDECODE` / `CLAUDE_CODE_*` variables. This matters when the daemon is started from inside a Claude Code session.
 - `workerEnv` sets `AWM_WORKER`, which `awm send` uses as the sender. That is how detached jobs report back as their worker.
@@ -83,6 +84,7 @@ Measured with Agent SDK 0.3.337 and Claude Code 2.1.337 on Windows. Details are 
 
 - Auto-compaction fires at `autoCompactWindow − 33K` (`AUTO_COMPACT_BUFFER`). `"auto"` means about 967K on Opus 5.5. `loadConfig` rejects configs where this point is below `t2 + turnHeadroom`.
 - `query.backgroundTasks()` does **not** list running shells; it moves foreground tasks to the background. To see what is running, use the latest `background_tasks_changed` payload.
+- A `PreToolUse` hook returning `permissionDecision: "allow"` overrides a `dontAsk` denial for that one call (probe t8).
 - `close()` does **not** kill background shells; they keep running as orphans. Call `stopTask` before closing (`WorkerSession.stopBackgroundTasks`).
 - `session_state_changed` is in the types but was never emitted, so don't depend on it.
 - Transcript cleanup (`cleanupPeriodDays`) ages files by **mtime** and also runs in SDK sessions. A missing transcript on resume makes the manager start a fresh session seeded from the worker's notes file.

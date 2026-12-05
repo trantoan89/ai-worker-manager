@@ -34,7 +34,7 @@ ${team || "(no other workers)"}
 ## Notes
 
 Keep your notes file up to date: ${fwd(w.notes!)}
-Record goals, decisions, current state and open items there. Your conversation may be compacted or lost; the notes file is how you recover.
+Record goals, decisions, current state and open items there. Your conversation may be compacted or lost; the notes file is how you recover. You may always read and write it, whatever your other tool permissions.
 
 ## Long-running jobs
 

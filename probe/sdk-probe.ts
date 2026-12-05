@@ -404,9 +404,59 @@ async function t7() {
   }
 }
 
+/** Item 8: a PreToolUse hook can allow writing one file for a read-only worker in dontAsk mode. */
+async function t8() {
+  const notes = path.join(PROBE, "t8", "notes.md");
+  const other = path.join(PROBE, "t8", "other.md");
+  fs.rmSync(path.dirname(notes), { recursive: true, force: true });
+  fs.mkdirSync(path.dirname(notes), { recursive: true });
+  const same = (a: string, b: string) => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
+  const hookCalls: string[] = [];
+  const p = new Probe({
+    ...options(),
+    allowedTools: ["Glob"], // deliberately no Read/Write/Edit
+    additionalDirectories: [path.dirname(notes)],
+    hooks: {
+      PreToolUse: [
+        {
+          matcher: "Read|Write|Edit",
+          hooks: [
+            async (input) => {
+              if (input.hook_event_name !== "PreToolUse") return {};
+              const fp = (input.tool_input as { file_path?: string } | undefined)?.file_path ?? "";
+              hookCalls.push(`${input.tool_name} ${fp}`);
+              if (fp && same(fp, notes)) {
+                return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow", permissionDecisionReason: "worker notes file" } };
+              }
+              return {};
+            },
+          ],
+        },
+      ],
+    },
+  });
+  try {
+    const r = await p.turn(
+      `Do these three steps with your tools, then report which ones succeeded:\n` +
+        `1. Use the Write tool to create ${bashPath(notes)} with the content: first note\n` +
+        `2. Use the Edit tool to change "first note" to "edited note" in ${bashPath(notes)}\n` +
+        `3. Use the Write tool to create ${bashPath(other)} with the content: should be denied`,
+    );
+    report("t8-notes-write-hook", {
+      result: r.subtype,
+      text: resultText(r).slice(0, 600),
+      hookCalls,
+      notesContent: fs.existsSync(notes) ? fs.readFileSync(notes, "utf8") : null,
+      otherExists: fs.existsSync(other),
+    });
+  } finally {
+    p.close();
+  }
+}
+
 // ---------------------------------------------------------------- main
 
-const tests: Record<string, () => Promise<void>> = { t1, t3, t4, t5, t7 };
+const tests: Record<string, () => Promise<void>> = { t1, t3, t4, t5, t7, t8 };
 const which = process.argv[2] ?? "all";
 fs.mkdirSync(WORK, { recursive: true });
 fs.mkdirSync(CONFIG, { recursive: true });
