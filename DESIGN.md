@@ -323,6 +323,7 @@ awm detach planner             # manager: state = CLOSED; queued messages are de
   - In `dontAsk`, anything that would prompt is denied instead of waiting.
   - Never use `bypassPermissions`: `allowed_tools` does not limit it.
   - `BUSY_TIMEOUT` catches anything that still hangs.
+- **A read-only role cannot run ad-hoc code.** A reviewer allowed only `npm test` cannot run `node -e` or a script, and allowing any interpreter (`Bash(node:*)`) would let it run anything, including file writes and `git commit`, in the coder's tree. So a reviewer that needs to run code to check something asks the coder for a test that shows it, then runs that test through `npm test` (pilot finding; see the reviewer in `awm.config.example.json`). A reviewer with full `Bash` in its own worktree is future work (§17).
 - **The notes file is always writable.** A `PreToolUse` hook (`src/hooks.ts`) returns `permissionDecision: "allow"` for `Read`/`Write`/`Edit` of the worker's own notes file, whatever the role's `allowed_tools`. Without it, a read-only role (a reviewer with only `Read`/`Grep`) is denied in `dontAsk` mode and loses its only recovery path (§13). Every other path falls through to the normal rules. Verified by probe t8 (§16.4).
 
 ## 13. Failure handling
@@ -488,4 +489,5 @@ Two claims from the docs research were corrected by these tests:
 - Role queues: several workers per role, with any idle worker of that role taking the next message.
 - Message priorities.
 - Turn-count time slices for fairness (§6).
+- A reviewer worktree: the coder's diff applied to a separate worktree where a reviewer may run any code without touching the coder's files (§12).
 - Per-thread and per-worker cost budgets (a daily total exists, §14).
