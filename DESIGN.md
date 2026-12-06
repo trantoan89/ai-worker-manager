@@ -391,6 +391,7 @@ Because of this, a message may be delivered **at least once**. Workers should tr
 
 - An append-only event log: state changes, deliveries, compactions, closes, failures.
 - `awm status`: each worker's state, inbox size, context tokens, idle time, whether its cache is warm, and today's spend; pool messages waiting for a free member.
+  - In a color terminal, the context size is colored against the threshold that applies now (T2 while the cache is warm, else T1): green, yellow within 10% below it, red at or over it (the next delivery compacts first). States, non-zero inboxes, the budget and warnings are colored too. Piped output or `NO_COLOR` gives plain text.
 - `awm log <worker|pool|thread>`: message history.
 - `awm cost [-d days]`: spend, turns and output tokens per day and worker.
 

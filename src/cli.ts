@@ -20,7 +20,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { parseArgs } from "node:util";
+import { parseArgs, styleText } from "node:util";
 import { adoptSession } from "./adopt.ts";
 import { CLI_PATH, loadConfig, pools, type Config } from "./config.ts";
 import { Manager } from "./manager.ts";
@@ -58,9 +58,48 @@ const ktok = (n: number | null) => (n == null ? "-" : `${Math.round(n / 1000)}K`
 const time = (t: number) => new Date(t).toLocaleString();
 const usd = (n: number) => `$${n.toFixed(2)}`;
 
-function table(rows: string[][]) {
-  const widths = rows[0].map((_, i) => Math.max(...rows.map((r) => r[i].length)));
-  for (const r of rows) console.log(r.map((c, i) => c.padEnd(widths[i])).join("  ").trimEnd());
+type Style = Parameters<typeof styleText>[0];
+/**
+ * Colors `text` when stdout is a color terminal. styleText leaves it plain
+ * when stdout is piped or NO_COLOR is set (FORCE_COLOR forces colors).
+ */
+const paint = (style: Style | undefined, text: string) => (style ? styleText(style, text) : text);
+
+/** A table cell: plain text, or text with a style. */
+type Cell = string | [text: string, style: Style | undefined];
+
+/** Columns are padded on the plain text, so colors do not shift them. */
+function table(rows: Cell[][]) {
+  const text = (c: Cell) => (typeof c === "string" ? c : c[0]);
+  const widths = rows[0].map((_, i) => Math.max(...rows.map((r) => text(r[i]).length)));
+  for (const r of rows) {
+    const line = r.map((c, i) => {
+      const pad = " ".repeat(i === r.length - 1 ? 0 : widths[i] - text(c).length);
+      return (typeof c === "string" ? c : paint(c[1], c[0])) + pad;
+    });
+    console.log(line.join("  ").trimEnd());
+  }
+}
+
+const STATE_STYLE: Record<string, Style> = {
+  BUSY: "yellow",
+  IDLE: "green",
+  COMPACTING: "magenta",
+  STARTING: "cyan",
+  CLOSING: "cyan",
+  ATTACHED: "blue",
+  CLOSED: "gray",
+};
+
+/**
+ * A context size's color, against the compaction threshold that applies now
+ * (T2 while the cache is warm, else T1; DESIGN.md §7): red at or over it (the
+ * next delivery compacts first), yellow within 10% below it, green under that.
+ */
+function contextStyle(tokens: number | null, limit: number): Style | undefined {
+  if (tokens == null) return undefined;
+  if (tokens >= limit) return "red";
+  return tokens >= limit * 0.9 ? "yellow" : "green";
 }
 
 function printMessage(m: MessageRow) {
@@ -165,46 +204,59 @@ async function main() {
 
     case "status": {
       const alive = daemonAlive(store);
-      console.log(alive ? `daemon: running (pid ${store.getMeta("daemon_pid")})` : "daemon: not running");
+      console.log(
+        alive
+          ? `daemon: ${paint("green", "running")} (pid ${store.getMeta("daemon_pid")})`
+          : `daemon: ${paint(["red", "bold"], "not running")}`,
+      );
       const outage = alive ? store.getMeta("outage") : null;
       if (outage) {
         const o = JSON.parse(outage) as { since: number; until: number; reason: string };
         const next = o.until > Date.now() ? `next try at ${new Date(o.until).toLocaleTimeString()}` : "trying one message now";
-        console.log(`API UNAVAILABLE since ${new Date(o.since).toLocaleTimeString()} (${o.reason}); deliveries paused, ${next}`);
+        console.log(
+          paint(["red", "bold"], `API UNAVAILABLE since ${new Date(o.since).toLocaleTimeString()} (${o.reason}); deliveries paused, ${next}`),
+        );
       }
       const counts = store.queuedCounts();
       const warmMs = (cfg.cacheTtlSec - cfg.cacheMarginSec) * 1000;
       const today = store.costByWorkerSince(startOfToday());
-      const rows = [["WORKER", "STATE", "INBOX", "CONTEXT", "LAST API", "CACHE", "BG", "TODAY", "SESSION"]];
+      const header = ["WORKER", "STATE", "INBOX", "CONTEXT", "LAST API", "CACHE", "BG", "TODAY", "SESSION"];
+      const rows: Cell[][] = [header.map((h): Cell => [h, "bold"])];
       for (const w of store.workers().filter((x) => workerNames.has(x.name))) {
-        const warm = w.last_api_time && Date.now() - w.last_api_time < warmMs;
+        const warm = !!w.last_api_time && Date.now() - w.last_api_time < warmMs;
+        const inbox = counts.get(w.name) ?? 0;
+        const spentToday = today.get(w.name) ?? 0;
         rows.push([
-          w.name,
-          w.state + (w.request ? ` (${w.request})` : ""),
-          String(counts.get(w.name) ?? 0),
-          ktok(w.context_tokens),
+          [w.name, "bold"],
+          [w.state + (w.request ? ` (${w.request})` : ""), STATE_STYLE[w.state]],
+          [String(inbox), inbox ? ["cyan", "bold"] : "gray"],
+          [ktok(w.context_tokens), contextStyle(w.context_tokens, warm ? cfg.t2 : cfg.t1)],
           ago(w.last_api_time),
-          w.last_api_time ? (warm ? "warm" : "cold") : "-",
-          String(w.bg_tasks),
-          usd(today.get(w.name) ?? 0),
-          w.session_id?.slice(0, 8) ?? "-",
+          w.last_api_time ? (warm ? ["warm", "green"] : ["cold", "gray"]) : "-",
+          [String(w.bg_tasks), w.bg_tasks ? "cyan" : "gray"],
+          [usd(spentToday), spentToday ? undefined : "gray"],
+          [w.session_id?.slice(0, 8) ?? "-", "gray"],
         ]);
       }
       table(rows);
       for (const [pool, members] of pools(cfg)) {
         const n = counts.get(pool) ?? 0;
-        if (n) console.log(`pool ${pool}: ${n} message(s) waiting for a free member (${members.map((m) => m.name).join(", ")})`);
+        if (n) {
+          const names = members.map((m) => m.name).join(", ");
+          console.log(`pool ${paint("bold", pool)}: ${paint(["cyan", "bold"], String(n))} message(s) waiting for a free member (${names})`);
+        }
       }
       const spent = [...today.values()].reduce((a, b) => a + b, 0);
       if (cfg.dailyBudgetUsd) {
         const paused = spent >= cfg.dailyBudgetUsd;
-        console.log(`
-spent today: ${usd(spent)} of ${usd(cfg.dailyBudgetUsd)}${paused ? "  PAUSED: no new turns until midnight" : ""}`);
+        const style: Style = paused ? ["red", "bold"] : spent >= cfg.dailyBudgetUsd * 0.8 ? "yellow" : "green";
+        const pause = paused ? paint(["red", "bold"], "  PAUSED: no new turns until midnight") : "";
+        console.log(`\nspent today: ${paint(style, usd(spent))} of ${usd(cfg.dailyBudgetUsd)}${pause}`);
       } else {
-        console.log(`
-spent today: ${usd(spent)} (no dailyBudgetUsd)`);
+        console.log(`\nspent today: ${usd(spent)} (no dailyBudgetUsd)`);
       }
-      if (store.getMeta("shutdown_mode")) console.log("shutdown mode: ON (the computer shuts down once all workers are closed)");
+      if (store.getMeta("shutdown_mode"))
+        console.log(`shutdown mode: ${paint(["yellow", "bold"], "ON")} (the computer shuts down once all workers are closed)`);
       const powerOff = alive ? store.getMeta("power_off") : null;
       if (powerOff) {
         const p = JSON.parse(powerOff) as { step: string; at?: number };
@@ -214,12 +266,12 @@ spent today: ${usd(spent)} (no dailyBudgetUsd)`);
             : p.step === "command"
               ? "running the shutdown command"
               : `the computer turns off at ${new Date(p.at ?? 0).toLocaleTimeString()} (cancel: ${shutdownCommand().cancel})`;
-        console.log(`SHUTTING DOWN: ${what}; no new turns start`);
+        console.log(paint(["red", "bold"], `SHUTTING DOWN: ${what}; no new turns start`));
       }
       const logFile = path.join(cfg.dataDir, "logs", "awm.log");
-      if (fs.existsSync(logFile)) console.log(`log (awm supervise): ${logFile}`);
+      if (fs.existsSync(logFile)) console.log(paint("gray", `log (awm supervise): ${logFile}`));
       const human = counts.get("human") ?? 0;
-      if (human) console.log(`\n${human} unread message(s) for you: awm inbox`);
+      if (human) console.log(`\n${paint(["cyan", "bold"], `${human} unread message(s) for you`)}: awm inbox`);
       return;
     }
 
