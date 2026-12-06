@@ -32,6 +32,26 @@ export interface UsageRow {
   output_tokens: number;
   cache_read_tokens: number;
   cache_write_tokens: number;
+  /** What kind of turn it was; see TurnKind. */
+  kind?: TurnKind;
+  /** Context size when the turn ended; written shortly after the row (setUsageContext). */
+  context_tokens?: number | null;
+}
+
+/**
+ * turn: a delivery; self: a turn the worker started by itself (a background task finished);
+ * compact: the manager's /compact; auto-compact: a turn during which the SDK compacted by itself.
+ */
+export type TurnKind = "turn" | "self" | "compact" | "auto-compact";
+
+/** One turn's end, for `awm context`. */
+export interface TurnContextRow {
+  time: number;
+  worker: string;
+  session_id: string | null;
+  kind: TurnKind | null;
+  context_tokens: number;
+  cost_usd: number;
 }
 
 export interface MessageRow {
@@ -134,7 +154,9 @@ export class Store {
         input_tokens INTEGER NOT NULL,
         output_tokens INTEGER NOT NULL,
         cache_read_tokens INTEGER NOT NULL,
-        cache_write_tokens INTEGER NOT NULL
+        cache_write_tokens INTEGER NOT NULL,
+        kind TEXT,
+        context_tokens INTEGER
       );
       CREATE INDEX IF NOT EXISTS usage_time ON usage (time);
     `);
@@ -143,6 +165,9 @@ export class Store {
     if (!cols.some((c) => c.name === "session_cost")) this.db.exec("ALTER TABLE workers ADD COLUMN session_cost REAL");
     const mcols = this.db.prepare("PRAGMA table_info(messages)").all() as unknown as { name: string }[];
     if (!mcols.some((c) => c.name === "pool")) this.db.exec("ALTER TABLE messages ADD COLUMN pool TEXT");
+    const ucols = this.db.prepare("PRAGMA table_info(usage)").all() as unknown as { name: string }[];
+    if (!ucols.some((c) => c.name === "kind")) this.db.exec("ALTER TABLE usage ADD COLUMN kind TEXT");
+    if (!ucols.some((c) => c.name === "context_tokens")) this.db.exec("ALTER TABLE usage ADD COLUMN context_tokens INTEGER");
   }
 
   tx<T>(fn: () => T): T {
@@ -288,13 +313,42 @@ export class Store {
 
   // ------------------------------------------------------------ usage / cost
 
-  addUsage(u: UsageRow) {
-    this.db
+  /** Returns the row id (for setUsageContext). */
+  addUsage(u: UsageRow): number {
+    const r = this.db
       .prepare(
-        `INSERT INTO usage (time, worker, session_id, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO usage (time, worker, session_id, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, kind, context_tokens)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(u.time, u.worker, u.session_id, u.cost_usd, u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_write_tokens);
+      .run(
+        u.time,
+        u.worker,
+        u.session_id,
+        u.cost_usd,
+        u.input_tokens,
+        u.output_tokens,
+        u.cache_read_tokens,
+        u.cache_write_tokens,
+        u.kind ?? null,
+        u.context_tokens ?? null,
+      );
+    return Number(r.lastInsertRowid);
+  }
+
+  setUsageContext(id: number, tokens: number) {
+    this.db.prepare("UPDATE usage SET context_tokens = ? WHERE id = ?").run(tokens, id);
+  }
+
+  /** Turn ends with a recorded context size in [since, until), by worker then time. */
+  turnContexts(since: number, until: number, workers: string[]): TurnContextRow[] {
+    if (!workers.length) return [];
+    return this.db
+      .prepare(
+        `SELECT time, worker, session_id, kind, context_tokens, cost_usd FROM usage
+         WHERE time >= ? AND time < ? AND context_tokens IS NOT NULL AND worker IN (${workers.map(() => "?").join(", ")})
+         ORDER BY worker, time, id`,
+      )
+      .all(since, until, ...workers) as unknown as TurnContextRow[];
   }
 
   /** Total cost since `time` (ms). */

@@ -71,7 +71,7 @@ The daemon writes `meta.heartbeat` every tick. The CLI treats a heartbeat older 
 - An `init` arriving while the worker is `IDLE` with nothing in flight is a **self-started turn**: a background shell finished and woke the session. Mark the worker `BUSY`.
 - Compaction is sent as a `/compact` prompt. While `live.compacting` is true, `onResult` only records its cost, because `deliver()` awaits the result via `nextResult()`.
 - Account-wide API failures (`accountWideError`: rate limit, auth, overloaded, unreachable) pause all deliveries instead of using up the messages' retries (`enterOutage`/`endOutage`, DESIGN.md §13). The error label comes from the turn's synthetic assistant message and reaches `onResult` as `apiError`.
-- Cost: every result adds a `usage` row (`Manager.recordUsage`). `total_cost_usd` is a running total per session that continues across resume, so the turn's cost is the increase over `live.costBase`, which starts from `workers.session_cost` on resume.
+- Cost: every result adds a `usage` row (`Manager.recordUsage`) with the turn's kind; the context size at the turn's end is filled in a moment later (`setUsageContext`) and is what `awm context` (`src/context-report.ts`) reports. `total_cost_usd` is a running total per session that continues across resume, so the turn's cost is the increase over `live.costBase`, which starts from `workers.session_cost` on resume.
 
 **Workers are isolated from the human's Claude Code settings** (`Manager.options`, `workerEnv` in `src/config.ts`):
 - `settingSources: ["project"]`: the user's hooks, permission mode and so on are never loaded.

@@ -18,7 +18,7 @@ import { systemPromptAppend } from "./prompt.ts";
 import { WorkerSession, type SessionFactory, type SessionHooks, type SessionLike } from "./session.ts";
 import { notesFileHook } from "./hooks.ts";
 import { runScript, SHUTDOWN_DELAY_SEC, shutdownCommand, shutdownComputer } from "./power.ts";
-import { newId, startOfToday, type MessageRow, type Store, type WorkerRow } from "./store.ts";
+import { newId, startOfToday, type MessageRow, type Store, type TurnKind, type WorkerRow } from "./store.ts";
 import { SEND_MESSAGE_TOOL, awmServer } from "./tools.ts";
 
 /** Injectable dependencies and timings (tests shrink the timings and fake the sessions). */
@@ -114,6 +114,8 @@ interface Live {
   lastOutage: string | null;
   /** Context size last written by onApiCall; the blocks of one response repeat it, so they skip the write. */
   apiTokens?: number;
+  /** The SDK auto-compacted during the current turn (recorded as the turn's kind). */
+  autoCompacted?: boolean;
 }
 
 /** The scheduler daemon (DESIGN.md §5–§8). */
@@ -712,7 +714,17 @@ export class Manager {
       onResult: (res: SDKResultMessage, apiError?: SDKAssistantMessageError) => {
         const live = this.live.get(name);
         if (!live) return;
-        this.recordUsage(name, live, res); // every turn costs, /compact turns included
+        const kind: TurnKind = live.compacting ? "compact" : live.autoCompacted ? "auto-compact" : live.inFlight ? "turn" : "self";
+        live.autoCompacted = false;
+        const usageId = this.recordUsage(name, live, res, kind); // every turn costs, /compact turns included
+        // The context size at the end of this turn (awm context). It is also the worker's
+        // current size, except after /compact: deliver() writes that itself.
+        const compacting = live.compacting;
+        void live.session.contextTokens().then((t) => {
+          if (t === undefined) return;
+          this.store.setUsageContext(usageId, t);
+          if (!compacting) this.store.updateWorker(name, { context_tokens: t });
+        });
         const ok = res.subtype === "success" && !res.is_error;
         const outage = accountWideError(res, apiError);
         live.lastOutage = outage;
@@ -729,9 +741,6 @@ export class Manager {
           turn_started_at: null,
           session_id: res.session_id,
           last_api_time: live.session.lastApiTime ?? null,
-        });
-        void live.session.contextTokens().then((t) => {
-          if (t !== undefined) this.store.updateWorker(name, { context_tokens: t });
         });
         this.kick();
       },
@@ -750,6 +759,7 @@ export class Manager {
         const post = postTokens === undefined ? "" : ` post=${postTokens}`;
         this.info(name, trigger === "auto" ? "auto-compact" : "compact-boundary", `trigger=${trigger} pre=${preTokens}${post}`);
         const live = this.live.get(name);
+        if (live && trigger === "auto") live.autoCompacted = true;
         if (live && !live.closing && postTokens !== undefined) {
           live.apiTokens = postTokens;
           this.store.updateWorker(name, { context_tokens: postTokens });
@@ -897,7 +907,7 @@ export class Manager {
    * The SDK reports a running total per session (total_cost_usd), which continues
    * across resume. The cost of this turn is the increase since the last result.
    */
-  private recordUsage(name: string, live: Live, res: SDKResultMessage) {
+  private recordUsage(name: string, live: Live, res: SDKResultMessage, kind: TurnKind): number {
     const total = typeof res.total_cost_usd === "number" ? res.total_cost_usd : 0;
     // A total below the base means the running total was reset (e.g. a fresh session or /clear).
     const cost = total >= live.costBase ? total - live.costBase : total;
@@ -911,7 +921,7 @@ export class Manager {
       cache_read_input_tokens?: number;
       cache_creation_input_tokens?: number;
     };
-    this.store.addUsage({
+    return this.store.addUsage({
       time: Date.now(),
       worker: name,
       session_id: res.session_id ?? null,
@@ -920,6 +930,7 @@ export class Manager {
       output_tokens: u.output_tokens ?? 0,
       cache_read_tokens: u.cache_read_input_tokens ?? 0,
       cache_write_tokens: u.cache_creation_input_tokens ?? 0,
+      kind,
     });
   }
 

@@ -8,6 +8,9 @@
  *   awm send --to <name> [--reply-to <id>] <text...>   (text "-" = read stdin)
  *   awm status
  *   awm cost [-d <days>]              spend per day and worker (default 7 days)
+ *   awm context [<worker or pool>...] [--since <when>] [--until <when>] [--summary]
+ *                                     context size at the end of each turn (default: the last 24h);
+ *                                     <when>: 30m, 6h, 2d, 1w, today, 14:00, 2026-12-05 or 2026-12-05T14:00
  *   awm inbox [--peek]                messages for the human (marks them read)
  *   awm log [<worker or pool>] [--thread <id>] [-n <count>]
  *   awm events [<worker>] [-n <count>]
@@ -20,9 +23,11 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { parseArgs, styleText } from "node:util";
+import { parseArgs } from "node:util";
 import { adoptSession } from "./adopt.ts";
 import { CLI_PATH, loadConfig, pools, type Config } from "./config.ts";
+import { contextReport, parseWhen } from "./context-report.ts";
+import { ktok, paint, tableLines, usd, type Cell, type Style } from "./format.ts";
 import { Manager } from "./manager.ts";
 import { shutdownCommand, SHUTDOWN_DELAY_SEC } from "./power.ts";
 import { sendMessage } from "./messages.ts";
@@ -54,32 +59,8 @@ const ago = (t: number | null) => {
   if (s < 3600) return `${Math.floor(s / 60)}m${String(s % 60).padStart(2, "0")}s`;
   return `${Math.floor(s / 3600)}h${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}m`;
 };
-const ktok = (n: number | null) => (n == null ? "-" : `${Math.round(n / 1000)}K`);
 const time = (t: number) => new Date(t).toLocaleString();
-const usd = (n: number) => `$${n.toFixed(2)}`;
-
-type Style = Parameters<typeof styleText>[0];
-/**
- * Colors `text` when stdout is a color terminal. styleText leaves it plain
- * when stdout is piped or NO_COLOR is set (FORCE_COLOR forces colors).
- */
-const paint = (style: Style | undefined, text: string) => (style ? styleText(style, text) : text);
-
-/** A table cell: plain text, or text with a style. */
-type Cell = string | [text: string, style: Style | undefined];
-
-/** Columns are padded on the plain text, so colors do not shift them. */
-function table(rows: Cell[][]) {
-  const text = (c: Cell) => (typeof c === "string" ? c : c[0]);
-  const widths = rows[0].map((_, i) => Math.max(...rows.map((r) => text(r[i]).length)));
-  for (const r of rows) {
-    const line = r.map((c, i) => {
-      const pad = " ".repeat(i === r.length - 1 ? 0 : widths[i] - text(c).length);
-      return (typeof c === "string" ? c : paint(c[1], c[0])) + pad;
-    });
-    console.log(line.join("  ").trimEnd());
-  }
-}
+const table = (rows: Cell[][]) => tableLines(rows).forEach((l) => console.log(l));
 
 const STATE_STYLE: Record<string, Style> = {
   BUSY: "yellow",
@@ -293,6 +274,30 @@ async function main() {
       table(rows);
       console.log(`
 total: ${usd(total)}`);
+      return;
+    }
+
+    case "context": {
+      const { values, positionals } = parseArgs({
+        args,
+        allowPositionals: true,
+        options: { since: { type: "string" }, until: { type: "string" }, summary: { type: "boolean", short: "s" } },
+      });
+      const now = Date.now();
+      const since = parseWhen(values.since ?? "24h", now);
+      const until = values.until ? parseWhen(values.until, now) : now;
+      if (since === null) fail(`context: cannot read --since "${values.since}"`);
+      if (until === null) fail(`context: cannot read --until "${values.until}"`);
+      if (since >= until) fail("context: --since must be before --until");
+      const groups = pools(cfg);
+      const names: string[] = [];
+      for (const p of positionals) {
+        const members = groups.get(p)?.map((m) => m.name) ?? [needWorker(p).name];
+        for (const m of members) if (!names.includes(m)) names.push(m);
+      }
+      const workers = names.length ? names : [...workerNames];
+      const rows = store.turnContexts(since, until, workers);
+      for (const l of contextReport(rows, cfg, { since, until, now, workers, summary: values.summary })) console.log(l);
       return;
     }
 

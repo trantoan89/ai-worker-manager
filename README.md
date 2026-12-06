@@ -40,6 +40,7 @@ Add `bin/` to your PATH, or call `bin/awm` (bash) or `bin\awm.cmd` (cmd/PowerShe
 | `awm send --to <worker> "text"` | Send a message as the human (`--reply-to <id>` to answer one). |
 | `awm status` | Each worker's state, inbox size, context size, cache warmth, background tasks and today's spend. |
 | `awm cost [-d 7]` | Spend, turns and output tokens per day and worker. |
+| `awm context [worker\|pool...] [--since 24h] [--until <when>] [-s]` | Context size at the end of each turn, per worker, with its change, cost and a bar colored against T1/T2. `<when>`: `30m`, `6h`, `2d`, `1w`, `today`, `14:00`, `2026-12-05 14:00`. `-s`: one summary row per worker. |
 | `awm inbox [--peek]` | Read messages addressed to you (marks them read). |
 | `awm log [<worker>] [--thread <id>] [-n 30]` | Message history. |
 | `awm events [<worker>] [-n 40]` | Manager event log: open, close, deliver, compact, failures. |
