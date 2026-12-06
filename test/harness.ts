@@ -228,6 +228,7 @@ export class Harness {
       busyTimeoutSec: 60,
       maxRetries: 3,
       notify: true,
+      shutdownScriptTimeoutSec: 30,
       claudeConfigDir: path.join(d, "claude"),
       inheritAuthFromUserSettings: false,
       env: {},

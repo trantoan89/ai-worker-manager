@@ -71,6 +71,13 @@ export interface Config {
   notify: boolean;
   /** Pause new turns once today's spend (local day, all workers) reaches this. Unset = no limit. */
   dailyBudgetUsd?: number;
+  /**
+   * Shutdown mode (DESIGN.md §15.5): a command line run through the shell, from
+   * the config file's directory, before the computer is shut down. Unset = none.
+   */
+  shutdownScript?: string;
+  /** The shutdown script is killed after this; the computer shuts down anyway. */
+  shutdownScriptTimeoutSec: number;
   /** CLAUDE_CONFIG_DIR for workers; unset = the default (~/.claude). */
   claudeConfigDir?: string;
   /** Copy apiKeyHelper and env.ANTHROPIC_BASE_URL from ~/.claude/settings.json. */
@@ -97,6 +104,7 @@ const DEFAULTS = {
   busyTimeoutSec: 3600,
   maxRetries: 3,
   notify: true,
+  shutdownScriptTimeoutSec: 30,
   inheritAuthFromUserSettings: true,
   env: {},
   settings: {},
@@ -145,6 +153,13 @@ export function loadConfig(file = configPath()): Config {
     throw new Error(`dailyBudgetUsd must be a positive number, got ${JSON.stringify(c.dailyBudgetUsd)}`);
   }
   if (c.dailyBudgetUsd === null) delete c.dailyBudgetUsd;
+  if (c.shutdownScript === null || c.shutdownScript === "") delete c.shutdownScript;
+  if (c.shutdownScript !== undefined && typeof c.shutdownScript !== "string") {
+    throw new Error(`shutdownScript must be a command line (string), got ${JSON.stringify(c.shutdownScript)}`);
+  }
+  if (!(typeof c.shutdownScriptTimeoutSec === "number" && c.shutdownScriptTimeoutSec > 0)) {
+    throw new Error(`shutdownScriptTimeoutSec must be a positive number, got ${JSON.stringify(c.shutdownScriptTimeoutSec)}`);
+  }
   if (!(c.t1 < c.t2)) throw new Error(`t1 (${c.t1}) must be < t2 (${c.t2})`);
   const autoAt = c.autoCompactWindow - AUTO_COMPACT_BUFFER;
   if (autoAt < c.t2 + c.turnHeadroom) {

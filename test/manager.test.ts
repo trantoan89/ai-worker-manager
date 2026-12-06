@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
 import { afterEach, describe, test } from "node:test";
 import { answer, Harness, type ApiError, type FakeSession } from "./harness.ts";
-import { accountWideError } from "../src/manager.ts";
+import { accountWideError, type ManagerDeps } from "../src/manager.ts";
+import type { ScriptOptions } from "../src/power.ts";
+import type { Config } from "../src/config.ts";
 
 let h: Harness;
 afterEach(async () => {
@@ -538,5 +540,150 @@ describe("API outages", () => {
     await h.until(() => h.msg(a).status === "failed", "failed", 5_000);
     assert.equal(h.events("api-unavailable").length, 0);
     assert.match(h.events("turn-failed").at(-1)!.detail!, /API Error: invalid_request/);
+  });
+});
+
+describe("shutdown mode", () => {
+  /** A harness whose shutdown command is recorded (or fails with `fail`). */
+  const withShutdown = (over: Partial<Config> = {}, fail?: string, deps: Partial<ManagerDeps> = {}) => {
+    const calls: number[] = [];
+    h = new Harness({ cacheTtlSec: 0.05, ...over }, ["alice", "bob"], {
+      shutdownComputer: async () => {
+        calls.push(Date.now());
+        if (fail) throw new Error(fail);
+      },
+      ...deps,
+    });
+    return calls;
+  };
+
+  test("powers off once the work is done and every worker has closed, then turns itself off", async () => {
+    const calls = withShutdown();
+    h.behaviors.set("alice", (s) => s.turn({ during: () => s.sendMessage("bob", "your part") }));
+    h.store.setMeta("shutdown_mode", "1");
+    h.start();
+    const a = h.send("alice", "work");
+    await h.until(() => calls.length === 1, "shutdown called");
+    assert.equal(h.msg(a).status, "done");
+    assert.equal(h.store.queued("bob").length, 0, "bob's mail was handled first");
+    assert.ok(["alice", "bob"].every((n) => h.worker(n).state === "CLOSED"));
+    assert.equal(h.store.getMeta("shutdown_mode"), undefined, "one-shot");
+    assert.ok(h.notifications.some((n) => n.from === "system" && /shuts down in 60 s/.test(n.body)));
+    await sleep(100);
+    assert.equal(calls.length, 1);
+  });
+
+  test("turning it on while every worker is already closed waits for the next work", async () => {
+    const calls = withShutdown();
+    h.store.setMeta("shutdown_mode", "1");
+    h.start();
+    await sleep(100);
+    assert.equal(calls.length, 0, "a daemon start or an idle team does not power off");
+    h.send("alice", "work");
+    await h.until(() => calls.length === 1, "shutdown after the work");
+  });
+
+  test("an attached worker or queued mail keeps the computer on", async () => {
+    const calls = withShutdown({ dailyBudgetUsd: 0.25 });
+    h.start();
+    const a = h.send("alice", "one");
+    await h.until(() => h.msg(a).status === "done", "one done");
+    h.store.setMeta("shutdown_mode", "1");
+    const b = h.send("bob", "two"); // budget reached: stays queued, bob stays closed
+    await h.until(() => h.worker("alice").state === "CLOSED", "alice closed");
+    await sleep(100);
+    assert.equal(calls.length, 0, "mail is waiting");
+    h.store.setStatus([b], "done");
+    h.store.updateWorker("bob", { session_id: "s", state: "ATTACHED" });
+    await sleep(100);
+    assert.equal(calls.length, 0, "bob is attached");
+    h.store.updateWorker("bob", { state: "CLOSED" });
+    await h.until(() => calls.length === 1, "shutdown once bob is back");
+  });
+
+  test("off: never powers off", async () => {
+    const calls = withShutdown();
+    h.start();
+    const a = h.send("alice", "work");
+    await h.until(() => h.msg(a).status === "done", "done");
+    await h.until(() => h.worker("alice").state === "CLOSED", "closed");
+    await sleep(100);
+    assert.equal(calls.length, 0);
+  });
+
+  test("a failing shutdown command is reported to the human and turns the mode off", async () => {
+    const calls = withShutdown({}, "access denied");
+    h.store.setMeta("shutdown_mode", "1");
+    h.start();
+    h.send("alice", "work");
+    await h.until(() => h.events("shutdown-failed").length === 1, "failure logged");
+    assert.equal(calls.length, 1);
+    assert.equal(h.store.getMeta("shutdown_mode"), undefined);
+    assert.ok(h.notifications.some((n) => /could not be shut down \(access denied\)/.test(n.body)));
+  });
+
+  describe("shutdown script", () => {
+    /** Each script run: its command line and options; the script itself takes `scriptMs` and succeeds unless `scriptFails`. */
+    let runs: { command: string; opts: ScriptOptions; at: number }[];
+    let scriptMs: number;
+    let scriptFails: string | undefined;
+    const runScript = async (command: string, opts: ScriptOptions) => {
+      runs.push({ command, opts, at: Date.now() });
+      await sleep(scriptMs);
+      return scriptFails ? { ok: false, detail: scriptFails } : { ok: true, detail: "exit 0" };
+    };
+    const setup = (over: Partial<Config> = {}, deps: Partial<ManagerDeps> = {}) => {
+      runs = [];
+      return withShutdown({ shutdownScript: "backup.cmd --all", ...over }, undefined, { runScript, ...deps });
+    };
+
+    test("runs before the shutdown command, from the config's directory, with its timeout", async () => {
+      scriptMs = 50;
+      scriptFails = undefined;
+      const calls = setup({ shutdownScriptTimeoutSec: 30 });
+      h.store.setMeta("shutdown_mode", "1");
+      h.start();
+      h.send("alice", "work");
+      await h.until(() => calls.length === 1, "shutdown called");
+      assert.equal(runs.length, 1);
+      assert.equal(runs[0].command, "backup.cmd --all");
+      assert.equal(runs[0].opts.cwd, h.dir);
+      assert.equal(runs[0].opts.timeoutMs, 30_000);
+      assert.equal(runs[0].opts.env?.AWM_CONFIG, h.cfg.configPath);
+      assert.ok(calls[0] - runs[0].at >= 45, "the command waited for the script");
+      assert.equal(h.events("shutdown-script-done").length, 1);
+    });
+
+    test("a failed or timed-out script is reported, and the computer shuts down anyway", async () => {
+      scriptMs = 5;
+      scriptFails = "timed out after 30 s, killed";
+      const calls = setup();
+      h.store.setMeta("shutdown_mode", "1");
+      h.start();
+      h.send("alice", "work");
+      await h.until(() => calls.length === 1, "shutdown called");
+      assert.equal(h.events("shutdown-script-failed")[0].detail, "timed out after 30 s, killed");
+      assert.ok(h.notifications.some((n) => /shuts down in 60 s\. The shutdown script failed \(timed out after 30 s, killed\)/.test(n.body)));
+    });
+
+    test("no new turn starts while the script runs or the countdown is on; a cancelled countdown resumes", async () => {
+      scriptMs = 200;
+      scriptFails = undefined;
+      const calls = setup({}, { powerOffWaitMs: 300 });
+      h.store.setMeta("shutdown_mode", "1");
+      h.start();
+      h.send("alice", "work");
+      await h.until(() => runs.length === 1, "script started");
+      assert.equal(JSON.parse(h.store.getMeta("power_off")!).step, "script");
+      const late = h.send("bob", "arrives during the script");
+      await h.until(() => calls.length === 1, "shutdown called");
+      assert.equal(JSON.parse(h.store.getMeta("power_off")!).step, "countdown");
+      assert.equal(h.msg(late).status, "queued", "not delivered while powering off");
+      assert.equal(h.sessionsOf("bob").length, 0);
+      // The human ran `shutdown /a`: the daemon is still alive after the wait.
+      await h.until(() => h.msg(late).status === "done", "delivered after the cancelled countdown");
+      assert.equal(h.events("shutdown-cancelled").length, 1);
+      assert.equal(h.store.getMeta("power_off"), undefined);
+    });
   });
 });

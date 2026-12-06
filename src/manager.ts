@@ -17,6 +17,7 @@ import { createNotifier, type Notifier } from "./notify.ts";
 import { systemPromptAppend } from "./prompt.ts";
 import { WorkerSession, type SessionFactory, type SessionHooks, type SessionLike } from "./session.ts";
 import { notesFileHook } from "./hooks.ts";
+import { runScript, SHUTDOWN_DELAY_SEC, shutdownCommand, shutdownComputer } from "./power.ts";
 import { newId, startOfToday, type MessageRow, type Store, type WorkerRow } from "./store.ts";
 import { SEND_MESSAGE_TOOL, awmServer } from "./tools.ts";
 
@@ -36,6 +37,12 @@ export interface ManagerDeps {
   outageBaseMs: number;
   outageMaxMs: number;
   handleSignals: boolean;
+  /** Turns the computer off (shutdown mode, DESIGN.md §15.5). Default: `shutdownComputer`. Rejects on failure. */
+  shutdownComputer: () => Promise<void>;
+  /** Runs `cfg.shutdownScript` before that. Default: `runScript` (src/power.ts). */
+  runScript: typeof runScript;
+  /** After the shutdown command, deliveries stay paused this long; if the daemon is still alive then, it was cancelled. */
+  powerOffWaitMs: number;
 }
 
 /**
@@ -76,7 +83,18 @@ const DEFAULT_DEPS: Omit<ManagerDeps, "notify"> = {
   outageBaseMs: 5 * 60_000,
   outageMaxMs: 30 * 60_000,
   handleSignals: true,
+  shutdownComputer,
+  runScript,
+  powerOffWaitMs: (SHUTDOWN_DELAY_SEC + 30) * 1000,
 };
+
+/** A power-off under way (shutdown mode, DESIGN.md §15.5); mirrored in meta.power_off for `awm status`. */
+interface PowerOff {
+  until: number;
+  step: "script" | "command" | "countdown";
+  /** When the computer turns off (countdown only). */
+  at?: number;
+}
 
 /** In-memory state of an open worker. The DB row holds the durable part. */
 interface Live {
@@ -117,6 +135,14 @@ export class Manager {
    * after it, one test delivery at a time until a turn succeeds.
    */
   private outage: { since: number; failures: number; until: number; reason: string; lastProbe: string } | null = null;
+  /**
+   * Shutdown mode (DESIGN.md §15.5): set once the mode is on and the team is
+   * not done, so turning the mode on while nothing runs, or a daemon start
+   * (every worker CLOSED), never powers off by itself.
+   */
+  private shutdownArmed = false;
+  /** Shutdown mode fired: the script or the shutdown command runs, or the countdown is on. No new turns until `until`. */
+  private powerOff: PowerOff | null = null;
   /** resetsAt of the last "rejected" rate_limit_event (claude.ai sign-ins only), in ms. */
   private rateLimitResetsAt: number | undefined;
 
@@ -139,6 +165,7 @@ export class Manager {
     }
     store.setMeta("stop", null);
     store.setMeta("outage", null);
+    store.setMeta("power_off", null);
     store.setMeta("daemon_pid", String(process.pid));
     store.setMeta("heartbeat", String(Date.now()));
     this.info(null, "start", `pid=${process.pid} workers=${cfg.workers.map((w) => w.name).join(",")} M=${cfg.maxOpen}`);
@@ -196,7 +223,7 @@ export class Manager {
     this.printHumanMessages();
     await this.handleRequests();
     await this.checkStuck(now);
-    const paused = this.budgetPaused(now);
+    const paused = this.poweringOff(now) || this.budgetPaused(now);
     // How many deliveries may start this tick: none while paused, one at a time while probing an outage.
     let slots = paused ? 0 : this.deliverySlots(now);
     // While nothing may start, pool mail stays in its pool, for whichever member is free later.
@@ -254,6 +281,90 @@ export class Manager {
       if (bg && now - (r.idle_since ?? now) <= cfg.bgHoldMaxSec * 1000) continue;
       await this.closeWorker(name, bg ? `idle, ${bg} background task(s) held past BG_HOLD_MAX` : "idle past cache lifetime");
     }
+
+    // 4. Shutdown mode: power off once every worker is closed.
+    this.checkShutdownMode();
+  }
+
+  /**
+   * Shutdown mode (`awm shutdown-mode on`, DESIGN.md §15.5). The team is done
+   * when every worker is CLOSED with no attach/detach request and no message
+   * waits for a worker or a pool (mail for the human does not count). The
+   * computer is turned off when the team becomes done after it was seen not
+   * done while the mode was on. The mode turns itself off when it fires.
+   */
+  private checkShutdownMode() {
+    const { cfg, store } = this;
+    if (this.powerOff || !store.getMeta("shutdown_mode")) {
+      this.shutdownArmed = false;
+      return;
+    }
+    const names = new Set([...cfg.workers.map((w) => w.name), ...pools(cfg).keys()]);
+    const rows = store.workers().filter((r) => names.has(r.name));
+    const mail = [...store.queuedCounts().keys()].some((to) => names.has(to));
+    const done = !this.live.size && !mail && rows.every((r) => r.state === "CLOSED" && !r.request);
+    if (!done) {
+      this.shutdownArmed = true;
+      return;
+    }
+    if (!this.shutdownArmed) return;
+    this.shutdownArmed = false;
+    store.setMeta("shutdown_mode", null);
+    // No new turn starts from here on; the run happens outside the tick, so the heartbeat keeps going.
+    this.setPowerOff({ until: Infinity, step: cfg.shutdownScript ? "script" : "command" });
+    this.info(null, "shutdown-computer", `all workers closed, no mail waiting${cfg.shutdownScript ? "; running the shutdown script first" : ""}`);
+    void this.powerOffComputer();
+  }
+
+  /** Runs the shutdown script (if any), then the shutdown command (DESIGN.md §15.5). */
+  private async powerOffComputer() {
+    const { cfg } = this;
+    let scriptNote = "";
+    if (cfg.shutdownScript) {
+      this.info(null, "shutdown-script", `${cfg.shutdownScript} (timeout ${cfg.shutdownScriptTimeoutSec} s)`);
+      const r = await this.deps.runScript(cfg.shutdownScript, {
+        cwd: path.dirname(cfg.configPath),
+        timeoutMs: cfg.shutdownScriptTimeoutSec * 1000,
+        env: { ...process.env, AWM_CONFIG: cfg.configPath },
+      });
+      this.info(null, r.ok ? "shutdown-script-done" : "shutdown-script-failed", r.detail);
+      if (!r.ok) scriptNote = ` The shutdown script failed (${r.detail}); shutting down anyway.`;
+    }
+    if (this.shutDown) return; // `awm stop` while the script ran: leave the computer on
+    const { cancel } = shutdownCommand();
+    try {
+      this.setPowerOff({ until: Infinity, step: "command" });
+      await this.deps.shutdownComputer();
+      this.setPowerOff({ until: Date.now() + this.deps.powerOffWaitMs, step: "countdown", at: Date.now() + SHUTDOWN_DELAY_SEC * 1000 });
+      this.info(null, "shutdown-started", `powering off in ${SHUTDOWN_DELAY_SEC} s`);
+      this.notifyHuman(
+        `Shutdown mode: all workers are closed and no mail is waiting, so the computer shuts down in ${SHUTDOWN_DELAY_SEC} s.${scriptNote} ` +
+          `To cancel, run: ${cancel}. Shutdown mode is now off.`,
+      );
+    } catch (e) {
+      const err = String((e as Error)?.message ?? e);
+      this.setPowerOff(null);
+      this.info(null, "shutdown-failed", err);
+      this.notifyHuman(`Shutdown mode: the computer could not be shut down (${err}).${scriptNote} Shutdown mode is now off.`);
+    }
+    // Shown now: the next tick may never come.
+    this.printHumanMessages();
+    this.kick();
+  }
+
+  /** True while a power-off is under way: no new turns start (and the human may still cancel the countdown). */
+  private poweringOff(now: number): boolean {
+    const p = this.powerOff;
+    if (!p) return false;
+    if (now < p.until) return true;
+    this.setPowerOff(null);
+    this.info(null, "shutdown-cancelled", "the computer is still on after the countdown; deliveries resumed");
+    return false;
+  }
+
+  private setPowerOff(p: PowerOff | null) {
+    this.powerOff = p;
+    this.store.setMeta("power_off", p ? JSON.stringify({ step: p.step, at: p.at }) : null);
   }
 
   /** True (and the human is told once per day) when today's spend has reached dailyBudgetUsd. */
@@ -721,6 +832,7 @@ export class Manager {
     this.store.setMeta("stop", null);
     this.store.setMeta("daemon_pid", null);
     this.store.setMeta("heartbeat", null);
+    this.store.setMeta("power_off", null);
     this.info(null, "stopped", "");
     this.resolveStopped?.();
   }

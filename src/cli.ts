@@ -14,6 +14,7 @@
  *   awm attach <worker> [--interrupt] take over a worker's session in the CLI
  *   awm detach <worker>               give it back to the manager
  *   awm adopt <worker> <session-id> [--force]   make an existing Claude Code session the worker's session
+ *   awm shutdown-mode [on|off]        turn the computer off once all workers are closed (one-shot)
  */
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -23,6 +24,7 @@ import { parseArgs } from "node:util";
 import { adoptSession } from "./adopt.ts";
 import { CLI_PATH, loadConfig, pools, type Config } from "./config.ts";
 import { Manager } from "./manager.ts";
+import { shutdownCommand, SHUTDOWN_DELAY_SEC } from "./power.ts";
 import { sendMessage } from "./messages.ts";
 import { supervise } from "./supervise.ts";
 import { startOfToday, Store, type MessageRow, type WorkerRow } from "./store.ts";
@@ -202,6 +204,18 @@ spent today: ${usd(spent)} of ${usd(cfg.dailyBudgetUsd)}${paused ? "  PAUSED: no
         console.log(`
 spent today: ${usd(spent)} (no dailyBudgetUsd)`);
       }
+      if (store.getMeta("shutdown_mode")) console.log("shutdown mode: ON (the computer shuts down once all workers are closed)");
+      const powerOff = alive ? store.getMeta("power_off") : null;
+      if (powerOff) {
+        const p = JSON.parse(powerOff) as { step: string; at?: number };
+        const what =
+          p.step === "script"
+            ? `running the shutdown script (${cfg.shutdownScript})`
+            : p.step === "command"
+              ? "running the shutdown command"
+              : `the computer turns off at ${new Date(p.at ?? 0).toLocaleTimeString()} (cancel: ${shutdownCommand().cancel})`;
+        console.log(`SHUTTING DOWN: ${what}; no new turns start`);
+      }
       const logFile = path.join(cfg.dataDir, "logs", "awm.log");
       if (fs.existsSync(logFile)) console.log(`log (awm supervise): ${logFile}`);
       const human = counts.get("human") ?? 0;
@@ -308,6 +322,27 @@ total: ${usd(total)}`);
         console.log(`  cost so far: ${usd(r.cost)} (not counted again as awm spend)`);
       }
       console.log("Close any Claude Code window that still has this session open before starting the daemon.");
+      return;
+    }
+
+    case "shutdown-mode": {
+      const arg = args[0];
+      if (arg && arg !== "on" && arg !== "off") fail("usage: awm shutdown-mode [on|off]");
+      if (arg) store.setMeta("shutdown_mode", arg === "on" ? String(Date.now()) : null);
+      const on = !!store.getMeta("shutdown_mode");
+      console.log(`shutdown mode: ${on ? "on" : "off"}`);
+      if (on) {
+        const lines = ["Once the workers have worked and are all closed again, with no mail waiting for any of them, the daemon"];
+        if (cfg.shutdownScript) lines.push(`runs the shutdown script (timeout ${cfg.shutdownScriptTimeoutSec} s): ${cfg.shutdownScript}`);
+        lines.push(
+          `${cfg.shutdownScript ? "and then " : ""}shuts the computer down after ${SHUTDOWN_DELAY_SEC} s (cancel then with: ${shutdownCommand().cancel}) and turns this mode off.`,
+          "If every worker is already closed, it waits for the next work to finish.",
+        );
+        console.log(lines.join("\n"));
+        if (!daemonAlive(store)) console.log("No daemon is running: the mode takes effect when it starts.");
+      } else if (arg === "off") {
+        console.log(`If a shutdown is already counting down, cancel it with: ${shutdownCommand().cancel}`);
+      }
       return;
     }
 

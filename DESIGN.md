@@ -37,6 +37,8 @@ AI Worker Manager runs a team of AI workers (Claude sessions) under these limits
 | `NOTIFY` | on | Desktop notification for each message to the human (§11). |
 | `OUTAGE_BASE` / `OUTAGE_MAX` | 5 min / 30 min | First and longest pause after an account-wide API failure (§13). |
 | `DAILY_BUDGET` | none | Spend limit in USD per local day, all workers together (`dailyBudgetUsd`, §14). |
+| `SHUTDOWN_SCRIPT` | none | Command line run before shutdown mode turns the computer off (`shutdownScript`, §15.5). |
+| `SHUTDOWN_SCRIPT_TIMEOUT` | 30 s | The shutdown script is killed after this (`shutdownScriptTimeoutSec`, §15.5). |
 
 Validation at startup:
 
@@ -435,7 +437,7 @@ Notes:
 
 ### 15.2 Manager CLI
 
-`awm start`, `awm supervise`, `awm stop`, `awm send`, `awm status`, `awm cost`, `awm inbox`, `awm log`, `awm events`, `awm attach`, `awm detach`, `awm adopt` (§11).
+`awm start`, `awm supervise`, `awm stop`, `awm send`, `awm status`, `awm cost`, `awm inbox`, `awm log`, `awm events`, `awm attach`, `awm detach`, `awm adopt` (§11), `awm shutdown-mode` (§15.5).
 
 ### 15.3 Why TypeScript
 
@@ -458,6 +460,21 @@ Notes:
   - one instance at a time.
   `install -DryRun` prints the task without registering it. `uninstall` runs `awm stop` first.
 - Stop the daemon with `awm stop`, not by ending the task. Ending the task kills only the PowerShell window, and the node processes keep running. Logging off kills the daemon and its sessions; on the next logon, startup recovery (§13) resets the workers and requeues in-flight messages.
+
+### 15.5 Shutdown mode
+
+`awm shutdown-mode on|off` (no argument prints the current setting) turns the computer off when the team has finished: for example, start a long job in the evening and let the machine power off when it is done. The CLI sets or clears `meta.shutdown_mode`, so the daemon picks it up on its next tick. `awm status` shows it while it is on.
+
+- **Done** means: every configured worker is `CLOSED` with no attach/detach request, no session is open, and no queued message is addressed to a worker or a pool. Mail for `human` does not count; it stays in `awm inbox`. So an `ATTACHED` worker, mail held back by the daily budget or an API outage, or mail waiting for a worker's open backoff all keep the computer on.
+- **Armed first.** The daemon powers off only when the team becomes done after it saw the team not done while the mode was on (`Manager.shutdownArmed`, in memory). Turning the mode on while everything is already closed, and a daemon start (startup marks every worker `CLOSED`), therefore never power off by themselves; the next work that finishes does.
+- Workers close on the normal schedule (idle past the cache lifetime, §8), so the power-off comes about `cacheTtlSec` after the last turn.
+- **One-shot.** When it fires, the daemon clears the mode, logs a `shutdown-computer` event, runs the shutdown script if one is configured, and then runs `shutdown.exe /s /t 60` (other platforms: `shutdown -h +1`, which usually needs root). The human gets a `system` message (and a toast) saying how to cancel: `shutdown /a` (`shutdown -c`). If the command fails, the daemon logs `shutdown-failed` and tells the human; the mode stays off.
+- **Shutdown script** (`shutdownScript`, optional; `src/power.ts` `runScript`): a command line run through the shell (`cmd.exe` on Windows, `/bin/sh` elsewhere) from the config file's directory, with the daemon's environment plus `AWM_CONFIG`, so it can call `awm` (for example `awm send --to human ...`). Use it for a backup, a `git push`, or a final report.
+  - After `shutdownScriptTimeoutSec` (default 30) the script and every process it started are killed (`taskkill /t /f`; elsewhere the script's process group).
+  - A failed or timed-out script does not stop the shutdown: the daemon logs `shutdown-script-failed` with the exit code and the last lines of output, and the human's shutdown message says it failed. Success is logged as `shutdown-script-done`.
+  - If `awm stop` stops the daemon while the script runs, the shutdown command is not run.
+- **No new turns while powering off.** From the moment it fires until 90 s after the shutdown command started (the 60 s countdown plus 30 s), no delivery starts and no worker opens. Mail that arrives meanwhile stays queued, so the script's last view of the team is final. The script runs outside the scheduler tick, so the heartbeat keeps going and the CLI still sees the daemon. `awm status` shows the step (`meta.power_off`: script, command, or the countdown with its power-off time). If the daemon is still running after the 90 s, the human cancelled the countdown: it logs `shutdown-cancelled` and the team works as before.
+- Clearing the mode keeps a later reboot or the next day's work from powering off unexpectedly while the human is at the machine.
 
 ## 16. Worker configuration
 
