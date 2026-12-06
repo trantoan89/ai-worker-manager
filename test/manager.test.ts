@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
 import { afterEach, describe, test } from "node:test";
-import { answer, Harness, type ApiError, type FakeSession } from "./harness.ts";
+import { answer, Harness, type ApiError, type Behavior, type FakeSession } from "./harness.ts";
 import { accountWideError, type ManagerDeps } from "../src/manager.ts";
 import type { ScriptOptions } from "../src/power.ts";
 import type { Config } from "../src/config.ts";
@@ -212,6 +212,98 @@ describe("compaction", () => {
     await h.until(() => h.msg(c).status === "done", "three done");
     assert.equal(s.sent.at(-2), "/compact");
     assert.match(h.events("compact-start")[0].detail!, /T2 \(80000\), cache warm/);
+  });
+
+  describe("idle compaction (the last CACHE_MARGIN before the cache expires)", () => {
+    // Window: 100-400 ms after the last API call. The first turn grows the context to 41K, over T1.
+    const idle = (over: Partial<Config> = {}) => new Harness({ cacheTtlSec: 0.4, cacheMarginSec: 0.3, t1: 30_000, t2: 80_000, ...over });
+    const grow =
+      (onCompact: (s: FakeSession) => void = (s) => s.compact(10_000)): Behavior =>
+      (s, text) => {
+        if (text === "/compact") return onCompact(s);
+        s.turn({ during: () => s.sent.length === 1 && s.apiCall(40_000) });
+      };
+
+    test("an idle worker over T1 is compacted when its cache is about to expire, then closed", async () => {
+      h = idle();
+      h.behaviors.set("alice", grow());
+      h.start();
+      const a = h.send("alice", "hi");
+      await h.until(() => h.msg(a).status === "done", "done");
+      await sleep(30);
+      assert.equal(h.session("alice").sent.length, 1, "no compaction while the cache is warm");
+      await h.until(() => h.worker("alice").state === "CLOSED", "closed");
+      const s = h.session("alice");
+      assert.deepEqual(s.sent.slice(1), ["/compact"]);
+      assert.match(h.events("compact-start", "alice")[0].detail!, /41000 tokens >= T1 \(30000\), idle, cache expires in \d+ s/);
+      assert.match(h.events("close", "alice")[0].detail!, /compacted while idle/);
+      assert.equal(h.worker("alice").context_tokens, 10_000);
+    });
+
+    test("an idle worker under T1 is not compacted and closes as usual", async () => {
+      h = idle().start();
+      const a = h.send("alice", "hi");
+      await h.until(() => h.msg(a).status === "done", "done");
+      await h.until(() => h.worker("alice").state === "CLOSED", "closed");
+      assert.ok(!h.session("alice").sent.includes("/compact"));
+      assert.match(h.events("close", "alice")[0].detail!, /idle past cache lifetime/);
+    });
+
+    test("mail arriving during the compaction is delivered on the compacted context, and the worker stays open", async () => {
+      h = idle();
+      h.behaviors.set("alice", grow((s) => void setTimeout(() => s.compact(10_000), 100)));
+      h.start();
+      const a = h.send("alice", "one");
+      await h.until(() => h.msg(a).status === "done", "one done");
+      await h.until(() => h.worker("alice").state === "COMPACTING", "compacting");
+      const b = h.send("alice", "two");
+      await h.until(() => h.msg(b).status === "done", "two done");
+      const s = h.session("alice");
+      assert.equal(s.sent.length, 3);
+      assert.equal(s.sent[1], "/compact");
+      assert.ok(s.sent[2].includes(b));
+      assert.equal(h.events("compact-start").length, 1, "the delivery did not compact again");
+      assert.equal(h.events("close", "alice").length, 0);
+      assert.equal(h.sessionsOf("alice").length, 1);
+    });
+
+    test("not while deliveries are paused (daily budget reached)", async () => {
+      h = idle({ dailyBudgetUsd: 0.25 });
+      h.behaviors.set("alice", grow());
+      h.start();
+      const a = h.send("alice", "hi");
+      await h.until(() => h.msg(a).status === "done", "done");
+      await h.until(() => h.worker("alice").state === "CLOSED", "closed");
+      assert.ok(!h.session("alice").sent.includes("/compact"));
+      assert.match(h.events("close", "alice")[0].detail!, /idle past cache lifetime/);
+    });
+
+    test("a failed idle compaction closes the worker and is not retried", async () => {
+      h = idle();
+      h.behaviors.set("alice", grow((s) => s.turn({ subtype: "error_during_execution" })));
+      h.start();
+      const a = h.send("alice", "hi");
+      await h.until(() => h.msg(a).status === "done", "done");
+      await h.until(() => h.worker("alice").state === "CLOSED", "closed");
+      await sleep(50);
+      assert.equal(h.session("alice").sent.filter((t) => t === "/compact").length, 1);
+      assert.equal(h.events("compact-failed", "alice").length, 1);
+      assert.match(h.events("close", "alice")[0].detail!, /idle compaction failed/);
+    });
+
+    test("a worker with background tasks is compacted but kept open, its tasks running", async () => {
+      h = idle();
+      h.behaviors.set("alice", grow());
+      h.start();
+      const a = h.send("alice", "start a job");
+      await h.until(() => h.msg(a).status === "done", "done");
+      const s = h.session("alice");
+      s.setBackground([{ task_id: "t1", description: "build" }]);
+      await h.until(() => h.events("compact-done", "alice").length === 1, "compacted");
+      await h.until(() => h.worker("alice").state === "IDLE", "idle again");
+      assert.ok(!s.closed);
+      assert.deepEqual(s.stoppedTasks, []);
+    });
   });
 
   test("an auto-compaction is logged as a warning event", async () => {

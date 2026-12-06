@@ -26,7 +26,7 @@ AI Worker Manager runs a team of AI workers (Claude sessions) under these limits
 |---|---|---|
 | `M` | 3 | Maximum number of **open** sessions (busy or idle). |
 | `C` | 5 min | Prompt-cache lifetime. |
-| `CACHE_MARGIN` | 30 s | Safety margin so decisions are not made right at the cache-expiry boundary. |
+| `CACHE_MARGIN` | 30 s | Safety margin so decisions are not made right at the cache-expiry boundary. Also the window in which an idle worker over `T1` is compacted before closing (§7). Must be below `C`. |
 | `W` | model's window | Context window of the model in use. |
 | `T1` | 253K | Compaction threshold when the cache is cold. |
 | `T2` | 393K | Compaction threshold when the cache is warm. |
@@ -104,6 +104,9 @@ Use one SQLite database (`awm.db`) for workers and messages. Transactions give a
 
  IDLE/STARTING ──needCompact──► COMPACTING ──► (then BUSY via deliver)
 
+ IDLE ──idleCompact──► COMPACTING ──► CLOSING ──► CLOSED
+                                  └─► IDLE  (mail arrived meanwhile, or bg job running)
+
  IDLE/CLOSED ──awm attach──► (close SDK session) ──► ATTACHED ──awm detach──► CLOSED
 ```
 
@@ -131,6 +134,11 @@ One loop, driven by events. It wakes on:
 ```
 cacheWarm(w)   = now - w.last_api_time < C - CACHE_MARGIN
 needCompact(w) = w.context_tokens >= (cacheWarm(w) ? T2 : T1)
+idleCompact(w) = state == IDLE and not hasMail(w)
+                 and C - CACHE_MARGIN <= now - w.last_api_time <= C
+                 and w.context_tokens >= T1
+                 and deliveries may start (no budget, outage or power-off pause)
+                 and not tried yet for this idle period
 hasMail(w)     = exists message to w with status = queued
 openCount      = count of workers with state != CLOSED
 
@@ -152,7 +160,11 @@ on wake:
           else:
               break                     # no slot; wait for next event (step 3 frees one)
 
-  # 3. Close idle workers
+  # 3. Close idle workers (compacting first if the cache is about to expire, §7)
+  for w in workers where idleCompact(w):
+      compact(w)                       # in the background, like deliver
+      if hasMail(w) or running bg shell:  w.state = IDLE
+      else:                               close(w)   # also when the compaction failed
   for w in workers where state == IDLE and not hasMail(w)
                      and now - w.last_api_time > C:
       if no running bg shell
@@ -228,7 +240,15 @@ You have 2 new messages.
   - Any compaction with `trigger = auto` means `T2` or `autoCompactWindow` needs tuning. Log it.
 - **Notes file:** each worker keeps `notes_path` up to date with goals, decisions, current state and open items. This keeps the important details that compaction loses.
 - **Alternative** (config `compact_mode = fresh`): above the threshold, start a **new session** and seed it with the notes file instead of compacting. This is cheaper and more predictable, but the worker must keep its notes in good shape.
-- The manager checks thresholds only before delivery. Growth during a turn is handled by the session's own auto-compaction, which is why `T2` must sit below it.
+- The manager checks thresholds before delivery and once more when an idle worker's cache is about to expire (below). Growth during a turn is handled by the session's own auto-compaction, which is why `T2` must sit below it.
+- **Idle compaction.** An idle worker with no mail whose context is at or over `T1` is compacted in the last `CACHE_MARGIN` before its cache expires (`now - last_api_time` between `C - CACHE_MARGIN` and `C`), and then closed (`Manager.compactIdle`).
+  - Why: once the cache expires, its next delivery would compact anyway, with the context read at the cache-write price. Just before expiry, the same compaction reads it at the cache-read price. Waiting until the cache stops counting as warm keeps the `T2` allowance for mail that arrives in time.
+  - Cost: it is wasted only when the worker never gets mail again (the context read at cache-read price plus the summary's output). Mail days later still benefits, because the session resumes already compacted.
+  - The worker closes right after: keeping the slot for a small compacted context's cache is not worth delaying a waiting worker by another `C`. Exceptions: mail arrived during the compaction (delivered next, on the warm compacted context), or a background shell runs (closing would stop it; it closes on the normal schedule).
+  - A failed or timed-out idle compaction logs `compact-failed` and closes the worker too (unless a background shell runs); it is tried once per idle period.
+  - It starts only when a delivery could (not during a daily-budget, outage or power-off pause), never for an `ATTACHED` worker or one with a pending attach request. An attach request made during it waits until it ends.
+  - A human who attaches later sees the compacted conversation.
+  - It assumes `/compact` reuses the main thread's cache prefix, which the `T1`/`T2` reasoning above assumes too. The `usage` row of a warm compaction (`kind = compact`) shows it: `cache_read_tokens` should be close to the context size.
 
 ## 8. Closing and background work
 
@@ -471,7 +491,7 @@ Notes:
 
 - **Done** means: every configured worker is `CLOSED` with no attach/detach request, no session is open, and no queued message is addressed to a worker or a pool. Mail for `human` does not count; it stays in `awm inbox`. So an `ATTACHED` worker, mail held back by the daily budget or an API outage, or mail waiting for a worker's open backoff all keep the computer on.
 - **Armed first.** The daemon powers off only when the team becomes done after it saw the team not done while the mode was on (`Manager.shutdownArmed`, in memory). Turning the mode on while everything is already closed, and a daemon start (startup marks every worker `CLOSED`), therefore never power off by themselves; the next work that finishes does.
-- Workers close on the normal schedule (idle past the cache lifetime, §8), so the power-off comes about `cacheTtlSec` after the last turn.
+- Workers close on the normal schedule (idle past the cache lifetime, §8; a worker over `T1` is compacted and closed slightly earlier, §7), so the power-off comes about `cacheTtlSec` after the last turn.
 - **One-shot.** When it fires, the daemon clears the mode, logs a `shutdown-computer` event, runs the shutdown script if one is configured, and then runs `shutdown.exe /s /t 60` (other platforms: `shutdown -h +1`, which usually needs root). The human gets a `system` message (and a toast) saying how to cancel: `shutdown /a` (`shutdown -c`). If the command fails, the daemon logs `shutdown-failed` and tells the human; the mode stays off.
 - **Shutdown script** (`shutdownScript`, optional; `src/power.ts` `runScript`): a command line run through the shell (`cmd.exe` on Windows, `/bin/sh` elsewhere) from the config file's directory, with the daemon's environment plus `AWM_CONFIG`, so it can call `awm` (for example `awm send --to human ...`). Use it for a backup, a `git push`, or a final report.
   - After `shutdownScriptTimeoutSec` (default 30) the script and every process it started are killed (`taskkill /t /f`; elsewhere the script's process group).

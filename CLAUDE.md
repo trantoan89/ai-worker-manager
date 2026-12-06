@@ -61,7 +61,7 @@ The daemon writes `meta.heartbeat` every tick. The CLI treats a heartbeat older 
 2. Handle stuck turns, then work out how many deliveries may start: none when today's spend has reached `dailyBudgetUsd`, during an API outage pause, or while shutdown mode is powering off, one at a time while probing after the pause, otherwise any number. If any may start, give each message sent to a pool to one member (`assignPoolMail`: thread affinity, then a free member, else it waits in the pool; DESIGN.md §6).
 3. Deliver to open `IDLE` workers that have mail.
 4. Open `CLOSED` workers that have mail, oldest waiting message first. When `M` is reached and `preempt` is on (default off), close the least-recently-used idle worker ("preempted for <name>"); otherwise wait for step 5 to free a slot.
-5. Close idle workers whose last API call is older than the cache TTL. A worker with live background tasks is held open for up to `bgHoldMaxSec`.
+5. Close idle workers whose last API call is older than the cache TTL. A worker with live background tasks is held open for up to `bgHoldMaxSec`. In the last `cacheMarginSec` before that, an idle worker at or over T1 is compacted while its cache is still warm and then closed (`compactIdle`; it stays open if mail arrived meanwhile or background tasks run). This only happens when deliveries may start, and once per idle period (DESIGN.md §7).
 6. Shutdown mode (`checkShutdownMode`): if it is on and the team has gone from busy to done (all workers `CLOSED`, no worker/pool mail), clear the mode and start `powerOffComputer` outside the tick: the optional `shutdownScript` (`src/power.ts`, 30 s timeout), then the OS shutdown command. New turns stay paused until the countdown is over (DESIGN.md §15.5).
 
 `deliver()` claims the batch (`inFlight` plus DB `in_flight`) **synchronously, before its first `await`**. That is what stops a concurrent tick from delivering the same batch twice.
@@ -69,7 +69,7 @@ The daemon writes `meta.heartbeat` every tick. The CLI treats a heartbeat older 
 **Turn tracking** (`src/session.ts`):
 - Each turn starts with a `system/init` stream message and ends with a `result`.
 - An `init` arriving while the worker is `IDLE` with nothing in flight is a **self-started turn**: a background shell finished and woke the session. Mark the worker `BUSY`.
-- Compaction is sent as a `/compact` prompt. While `live.compacting` is true, `onResult` only records its cost, because `deliver()` awaits the result via `nextResult()`.
+- Compaction is sent as a `/compact` prompt. While `live.compacting` is true, `onResult` only records its cost, because `deliver()` or `compactIdle()` awaits the result via `nextResult()` (shared in `Manager.compact`).
 - Account-wide API failures (`accountWideError`: rate limit, auth, overloaded, unreachable) pause all deliveries instead of using up the messages' retries (`enterOutage`/`endOutage`, DESIGN.md §13). The error label comes from the turn's synthetic assistant message and reaches `onResult` as `apiError`.
 - Cost: every result adds a `usage` row (`Manager.recordUsage`) with the turn's kind; the context size at the turn's end is filled in a moment later (`setUsageContext`) and is what `awm context` (`src/context-report.ts`) reports. `total_cost_usd` is a running total per session that continues across resume, so the turn's cost is the increase over `live.costBase`, which starts from `workers.session_cost` on resume.
 

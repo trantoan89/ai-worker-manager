@@ -169,6 +169,10 @@ export function loadConfig(file = configPath()): Config {
   if (!(typeof c.shutdownScriptTimeoutSec === "number" && c.shutdownScriptTimeoutSec > 0)) {
     throw new Error(`shutdownScriptTimeoutSec must be a positive number, got ${JSON.stringify(c.shutdownScriptTimeoutSec)}`);
   }
+  if (!(c.cacheTtlSec > 0)) throw new Error(`cacheTtlSec must be a positive number, got ${JSON.stringify(c.cacheTtlSec)}`);
+  if (!(c.cacheMarginSec >= 0 && c.cacheMarginSec < c.cacheTtlSec)) {
+    throw new Error(`cacheMarginSec (${JSON.stringify(c.cacheMarginSec)}) must be >= 0 and < cacheTtlSec (${c.cacheTtlSec})`);
+  }
   if (!(c.t1 < c.t2)) throw new Error(`t1 (${c.t1}) must be < t2 (${c.t2})`);
   const autoAt = c.autoCompactWindow - AUTO_COMPACT_BUFFER;
   if (autoAt < c.t2 + c.turnHeadroom) {

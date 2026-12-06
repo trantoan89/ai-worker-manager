@@ -116,6 +116,8 @@ interface Live {
   apiTokens?: number;
   /** The SDK auto-compacted during the current turn (recorded as the turn's kind). */
   autoCompacted?: boolean;
+  /** last_api_time of the idle period an idle compaction was tried for: one try per idle period. */
+  idleCompactFor?: number;
 }
 
 /** The scheduler daemon (DESIGN.md §5–§8). */
@@ -275,12 +277,20 @@ export class Manager {
       if (this.open(w.name)) void this.deliver(w.name);
     }
 
-    // 3. Close idle workers past the cache lifetime.
+    // 3. Close idle workers past the cache lifetime. In the last CACHE_MARGIN before
+    //    that, a worker at or over T1 is compacted while its cache is still warm, then closed.
     for (const [name, live] of this.live) {
       const r = store.worker(name);
       if (!r || r.state !== "IDLE" || oldest.has(name) || live.inFlight || live.closing || live.compacting) continue;
       const lastApi = live.session.lastApiTime ?? r.last_api_time ?? r.idle_since ?? now;
-      if (now - lastApi <= cfg.cacheTtlSec * 1000) continue;
+      if (now - lastApi <= cfg.cacheTtlSec * 1000) {
+        const cooling = now - lastApi >= (cfg.cacheTtlSec - cfg.cacheMarginSec) * 1000;
+        // slots is Infinity only when no pause or outage holds back new API calls.
+        if (cooling && slots === Infinity && !r.request && (r.context_tokens ?? 0) >= cfg.t1 && live.idleCompactFor !== lastApi && this.ready(live, now)) {
+          void this.compactIdle(name, lastApi);
+        }
+        continue;
+      }
       const bg = live.session.bgTasks.length;
       if (bg && now - (r.idle_since ?? now) <= cfg.bgHoldMaxSec * 1000) continue;
       await this.closeWorker(name, bg ? `idle, ${bg} background task(s) held past BG_HOLD_MAX` : "idle past cache lifetime");
@@ -607,16 +617,8 @@ export class Manager {
 
       if (tokens >= limit) {
         live.compacting = true;
-        this.store.updateWorker(name, { state: "COMPACTING" });
-        this.info(name, "compact-start", `${tokens} tokens >= ${warm ? "T2" : "T1"} (${limit}), cache ${warm ? "warm" : "cold"}`);
-        s.send("/compact");
-        const cr = await s.nextResult(this.deps.compactTimeoutMs);
-        live.compacting = false;
-        if (!cr || s.ended || live.closing) throw new Error("compaction did not finish");
-        if (cr.is_error) throw new Error(`compaction failed: ${"result" in cr ? cr.result : cr.subtype}`);
-        const after = await s.contextTokens();
-        this.store.updateWorker(name, { state: "BUSY", context_tokens: after ?? null, last_api_time: s.lastApiTime ?? null });
-        this.info(name, "compact-done", `${tokens} -> ${after ?? "?"} tokens`);
+        await this.compact(name, live, tokens, `${warm ? "T2" : "T1"} (${limit}), cache ${warm ? "warm" : "cold"}`);
+        this.store.updateWorker(name, { state: "BUSY" });
       }
 
       if (s.ended || live.closing) throw new Error("session ended before delivery");
@@ -629,6 +631,68 @@ export class Manager {
       if (!s.ended && !live.closing) this.store.updateWorker(name, { state: "IDLE", idle_since: Date.now(), turn_started_at: null });
       this.kick();
     }
+  }
+
+  /**
+   * Sends /compact and waits for its result. The caller sets `live.compacting`
+   * synchronously, before its first await. Throws if the compaction did not
+   * finish or failed.
+   */
+  private async compact(name: string, live: Live, tokens: number, why: string) {
+    const s = live.session;
+    this.store.updateWorker(name, { state: "COMPACTING" });
+    this.info(name, "compact-start", `${tokens} tokens >= ${why}`);
+    s.send("/compact");
+    const cr = await s.nextResult(this.deps.compactTimeoutMs);
+    live.compacting = false;
+    if (!cr || s.ended || live.closing) throw new Error("compaction did not finish");
+    if (cr.is_error) throw new Error(`compaction failed: ${"result" in cr ? cr.result : cr.subtype}`);
+    const after = await s.contextTokens();
+    this.store.updateWorker(name, { context_tokens: after ?? null, last_api_time: s.lastApiTime ?? null });
+    this.info(name, "compact-done", `${tokens} -> ${after ?? "?"} tokens`);
+  }
+
+  /**
+   * Idle compaction (DESIGN.md §7): an idle worker at or over T1 whose cache is
+   * about to expire is compacted now, while reading its context is still cheap,
+   * instead of cold at its next delivery. Then it is closed: holding the slot
+   * for the small compacted context's cache is not worth it. It stays open when
+   * mail arrived meanwhile (delivered next, warm) or background tasks run
+   * (closing would stop them; step 3 closes it as usual).
+   */
+  private async compactIdle(name: string, lastApi: number) {
+    const live = this.live.get(name);
+    if (!live) return;
+    const s = live.session;
+    // Claim synchronously, before the first await.
+    live.compacting = true;
+    live.idleCompactFor = lastApi;
+    this.store.updateWorker(name, { state: "COMPACTING" });
+    let reason = "compacted while idle, before the cache expired";
+    try {
+      const tokens = (await s.contextTokens()) ?? this.store.worker(name)?.context_tokens ?? 0;
+      if (tokens < this.cfg.t1) {
+        // The stored size was stale; nothing to do.
+        live.compacting = false;
+        this.store.updateWorker(name, { context_tokens: tokens });
+        if (this.store.worker(name)?.state === "COMPACTING") this.store.updateWorker(name, { state: "IDLE" });
+        return;
+      }
+      const left = Math.max(0, Math.round((lastApi + this.cfg.cacheTtlSec * 1000 - Date.now()) / 1000));
+      await this.compact(name, live, tokens, `T1 (${this.cfg.t1}), idle, cache expires in ${left} s`);
+    } catch (e) {
+      live.compacting = false;
+      reason = "idle compaction failed";
+      this.info(name, "compact-failed", String((e as Error)?.message ?? e));
+    }
+    if (this.live.get(name) !== live || live.closing || s.ended) return;
+    const failed = reason === "idle compaction failed";
+    // After a success, fresh mail is delivered on the warm compacted context; after a
+    // failure the session's state is unknown, so close it anyway (the mail reopens it).
+    const keepOpen = s.bgTasks.length > 0 || (!failed && this.store.oldestQueued().has(name));
+    if (keepOpen) this.store.updateWorker(name, { state: "IDLE" });
+    else await this.closeWorker(name, reason);
+    this.kick();
   }
 
   /** Complete or requeue the in-flight batch of an open worker. */
