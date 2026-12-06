@@ -31,6 +31,7 @@ AI Worker Manager runs a team of AI workers (Claude sessions) under these limits
 | `T1` | 253K | Compaction threshold when the cache is cold. |
 | `T2` | 393K | Compaction threshold when the cache is warm. |
 | `BG_HOLD_MAX` | 30 min | Longest time an idle worker is kept open because one of its in-session background shells is still running. |
+| `PREEMPT` | off | Close the least-recently-used idle worker at once when all `M` slots are taken and a closed worker has mail (`preempt`, §6). |
 | `MAX_HOPS` | 20 | Message budget per thread before the thread is escalated to the human. |
 | `BUSY_TIMEOUT` | 60 min | A turn running longer than this is treated as stuck. |
 | `MAX_RETRIES` | 3 | Delivery attempts before a message is marked failed. |
@@ -144,12 +145,12 @@ on wake:
       if openCount < M:
           open(w); deliver(w)
       else:
-          v = the IDLE worker with longest idle time where
+          v = (PREEMPT only) the IDLE worker with longest idle time where
                 not hasMail(v) and no running bg shell
           if v exists:
-              close(v); open(w); deliver(w)
+              close(v, "preempted for w"); open(w); deliver(w)
           else:
-              break                     # no slot; wait for next event
+              break                     # no slot; wait for next event (step 3 frees one)
 
   # 3. Close idle workers
   for w in workers where state == IDLE and not hasMail(w)
@@ -167,7 +168,7 @@ on wake:
 ### Fairness
 
 - Closed workers are served in order of their **oldest waiting message**.
-- When slots are full, the idle worker unused the longest is closed to make room (step 2).
+- **Preemption** (`preempt`, off by default). When slots are full and a closed worker has mail, the idle worker unused the longest is closed to make room (step 2). Only a worker that is idle, has no mail and no running background shell is closed; busy, compacting and attached workers never are. The price is that the evicted worker's next turn starts with a cold cache. With `preempt` off, the waiting worker instead waits until step 3 closes an idle worker past the cache lifetime (up to `C`), and pool assignment (§6, below) does not count idle workers as free slots.
 - Optional for later: a worker that has taken N turns in a row gives up its slot when others are waiting.
 
 ### Worker pools

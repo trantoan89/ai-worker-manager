@@ -64,6 +64,13 @@ export interface Config {
   /** Room one turn may grow past T2 before auto-compaction fires. */
   turnHeadroom: number;
   bgHoldMaxSec: number;
+  /**
+   * Preemption (DESIGN.md §6): when all M slots are taken and a closed worker has
+   * mail, close the least-recently-used idle worker at once instead of waiting
+   * for it to pass the cache lifetime. Off by default: the evicted worker's next
+   * turn then starts with a cold cache.
+   */
+  preempt: boolean;
   maxHops: number;
   busyTimeoutSec: number;
   maxRetries: number;
@@ -100,6 +107,7 @@ const DEFAULTS = {
   autoCompactWindow: 500_000,
   turnHeadroom: 50_000,
   bgHoldMaxSec: 1800,
+  preempt: false,
   maxHops: 20,
   busyTimeoutSec: 3600,
   maxRetries: 3,
@@ -148,6 +156,7 @@ export function loadConfig(file = configPath()): Config {
     if (names.has(pool)) throw new Error(`pool name "${pool}" is also a worker name`);
   }
 
+  if (typeof c.preempt !== "boolean") throw new Error(`preempt must be true or false, got ${JSON.stringify(c.preempt)}`);
   if (typeof c.notify !== "boolean") throw new Error(`notify must be true or false, got ${JSON.stringify(c.notify)}`);
   if (c.dailyBudgetUsd !== undefined && c.dailyBudgetUsd !== null && !(typeof c.dailyBudgetUsd === "number" && c.dailyBudgetUsd > 0)) {
     throw new Error(`dailyBudgetUsd must be a positive number, got ${JSON.stringify(c.dailyBudgetUsd)}`);

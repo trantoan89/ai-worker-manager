@@ -231,6 +231,7 @@ export class Harness {
       autoCompactWindow: 500_000,
       turnHeadroom: 50_000,
       bgHoldMaxSec: 60,
+      preempt: false,
       maxHops: 20,
       busyTimeoutSec: 60,
       maxRetries: 3,

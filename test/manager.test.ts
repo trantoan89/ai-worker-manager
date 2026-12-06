@@ -87,7 +87,7 @@ describe("delivery", () => {
 
 describe("slots and preemption", () => {
   test("M=1: the idle worker is closed to make room, and resumed later", async () => {
-    h = new Harness({ maxOpen: 1 }).start();
+    h = new Harness({ maxOpen: 1, preempt: true }).start();
     const a1 = h.send("alice", "one");
     await h.until(() => h.msg(a1).status === "done", "alice done");
     const first = h.session("alice");
@@ -101,7 +101,7 @@ describe("slots and preemption", () => {
   });
 
   test("closed workers are opened oldest-waiting-message first", async () => {
-    h = new Harness({ maxOpen: 1 }, ["alice", "bob", "carol"]);
+    h = new Harness({ maxOpen: 1, preempt: true }, ["alice", "bob", "carol"]);
     h.behaviors.set("alice", (s) => s.turn({ delayMs: 100 }));
     h.start();
     h.send("alice", "busy work");
@@ -115,8 +115,23 @@ describe("slots and preemption", () => {
     assert.equal(h.msg(b).status, "done");
   });
 
+  test("preempt off (the default): a full house waits for the idle worker to pass the cache lifetime", async () => {
+    h = new Harness({ maxOpen: 1, cacheTtlSec: 0.4 }).start();
+    const a = h.send("alice", "one");
+    await h.until(() => h.msg(a).status === "done", "alice done");
+    const first = h.session("alice");
+    const b = h.send("bob", "two");
+    await sleep(150);
+    assert.equal(h.msg(b).status, "queued", "bob waits: alice is idle but her cache is still warm");
+    assert.ok(!first.closed, "alice not closed early");
+    await h.until(() => h.msg(b).status === "done", "bob done after alice's idle close");
+    assert.ok(first.closed, "alice closed");
+    assert.match(h.events("close", "alice")[0].detail!, /idle past cache lifetime/);
+    assert.equal(h.events("close", "alice").filter((e) => /preempted/.test(e.detail ?? "")).length, 0);
+  });
+
   test("a worker with running background tasks is not preempted", async () => {
-    h = new Harness({ maxOpen: 1 }).start();
+    h = new Harness({ maxOpen: 1, preempt: true }).start();
     const a = h.send("alice", "start a job");
     await h.until(() => h.msg(a).status === "done", "alice done");
     h.session("alice").setBackground([{ task_id: "t1", description: "build" }]);
@@ -428,7 +443,7 @@ describe("cost tracking", () => {
   });
 
   test("a resumed session continues its total without double counting", async () => {
-    h = new Harness({ maxOpen: 1 }).start();
+    h = new Harness({ maxOpen: 1, preempt: true }).start();
     const a1 = h.send("alice", "one");
     await h.until(() => h.msg(a1).status === "done", "alice done");
     const b = h.send("bob", "two");

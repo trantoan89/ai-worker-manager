@@ -10,6 +10,7 @@
   "autoCompactWindow": 500000,
   "turnHeadroom": 50000,
   "bgHoldMaxSec": 1800,
+  "preempt": false,
   "maxHops": 20,
   "busyTimeoutSec": 3600,
   "maxRetries": 3,

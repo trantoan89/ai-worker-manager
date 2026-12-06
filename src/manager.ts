@@ -452,8 +452,9 @@ export class Manager {
     return !live.session.bgTasks.length;
   }
 
-  /** The idle worker unused the longest, with no mail and no background tasks. */
+  /** The idle worker unused the longest, with no mail and no background tasks. None when preemption is off. */
   private pickVictim(oldest: Map<string, number>): string | undefined {
+    if (!this.cfg.preempt) return undefined;
     let best: { name: string; t: number } | undefined;
     for (const [name, live] of this.live) {
       if (!this.isVictim(name, oldest)) continue;
@@ -531,10 +532,10 @@ export class Manager {
     return undefined;
   }
 
-  /** Sessions that could still be opened: free slots plus closable idle workers, minus closed workers already waiting. */
+  /** Sessions that could still be opened: free slots plus (with `preempt`) closable idle workers, minus closed workers already waiting. */
   private spareSlots(): number {
     const oldest = this.store.oldestQueued();
-    const victims = [...this.live.keys()].filter((n) => this.isVictim(n, oldest)).length;
+    const victims = this.cfg.preempt ? [...this.live.keys()].filter((n) => this.isVictim(n, oldest)).length : 0;
     const configured = new Set(this.cfg.workers.map((w) => w.name));
     const waiting = this.store.workers().filter((r) => configured.has(r.name) && r.state === "CLOSED" && oldest.has(r.name)).length;
     return this.cfg.maxOpen - this.openCount() + victims - waiting;

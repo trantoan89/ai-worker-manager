@@ -11,6 +11,7 @@
   "autoCompactWindow": 400000,
   "turnHeadroom": 50000,
   "bgHoldMaxSec": 120,
+  "preempt": true,
   "busyTimeoutSec": 600,
   "workers": [
     {

@@ -60,7 +60,7 @@ The daemon writes `meta.heartbeat` every tick. The CLI treats a heartbeat older 
 1. Handle attach/detach requests.
 2. Handle stuck turns, then work out how many deliveries may start: none when today's spend has reached `dailyBudgetUsd`, during an API outage pause, or while shutdown mode is powering off, one at a time while probing after the pause, otherwise any number. If any may start, give each message sent to a pool to one member (`assignPoolMail`: thread affinity, then a free member, else it waits in the pool; DESIGN.md §6).
 3. Deliver to open `IDLE` workers that have mail.
-4. Open `CLOSED` workers that have mail, oldest waiting message first, closing the least-recently-used idle worker when `M` is reached.
+4. Open `CLOSED` workers that have mail, oldest waiting message first. When `M` is reached and `preempt` is on (default off), close the least-recently-used idle worker ("preempted for <name>"); otherwise wait for step 5 to free a slot.
 5. Close idle workers whose last API call is older than the cache TTL. A worker with live background tasks is held open for up to `bgHoldMaxSec`.
 6. Shutdown mode (`checkShutdownMode`): if it is on and the team has gone from busy to done (all workers `CLOSED`, no worker/pool mail), clear the mode and start `powerOffComputer` outside the tick: the optional `shutdownScript` (`src/power.ts`, 30 s timeout), then the OS shutdown command. New turns stay paused until the countdown is over (DESIGN.md §15.5).
 
