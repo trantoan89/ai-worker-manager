@@ -112,6 +112,8 @@ interface Live {
   costBase: number;
   /** Set by onResult when the last turn failed account-wide; deliver() reads it for a failed /compact. */
   lastOutage: string | null;
+  /** Context size last written by onApiCall; the blocks of one response repeat it, so they skip the write. */
+  apiTokens?: number;
 }
 
 /** The scheduler daemon (DESIGN.md §5–§8). */
@@ -738,8 +740,20 @@ export class Manager {
         this.rateLimitResetsAt = resetsAt < 1e12 ? resetsAt * 1000 : resetsAt; // seconds or ms
         this.info(name, "rate-limit", `rejected until ${new Date(this.rateLimitResetsAt).toLocaleString()}`);
       },
-      onCompact: (trigger: "manual" | "auto", preTokens: number) => {
-        this.info(name, trigger === "auto" ? "auto-compact" : "compact-boundary", `trigger=${trigger} pre=${preTokens}`);
+      onApiCall: (tokens: number | undefined) => {
+        const live = this.live.get(name);
+        if (!live || live.closing || tokens === undefined || tokens === live.apiTokens) return;
+        live.apiTokens = tokens;
+        this.store.updateWorker(name, { context_tokens: tokens, last_api_time: live.session.lastApiTime ?? Date.now() });
+      },
+      onCompact: (trigger: "manual" | "auto", preTokens: number, postTokens?: number) => {
+        const post = postTokens === undefined ? "" : ` post=${postTokens}`;
+        this.info(name, trigger === "auto" ? "auto-compact" : "compact-boundary", `trigger=${trigger} pre=${preTokens}${post}`);
+        const live = this.live.get(name);
+        if (live && !live.closing && postTokens !== undefined) {
+          live.apiTokens = postTokens;
+          this.store.updateWorker(name, { context_tokens: postTokens });
+        }
       },
       onBackgroundTasks: (count: number) => {
         this.store.updateWorker(name, { bg_tasks: count });

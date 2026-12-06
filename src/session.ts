@@ -45,7 +45,14 @@ export interface SessionHooks {
   onResult(r: SDKResultMessage, apiError?: SDKAssistantMessageError): void;
   /** A rate_limit_event (plan limits; only sent for claude.ai sign-ins). */
   onRateLimit?(status: string, resetsAt: number | undefined): void;
-  onCompact(trigger: "manual" | "auto", preTokens: number): void;
+  /**
+   * A main-thread API response arrived mid-turn, with its context size
+   * (input + cache writes + cache reads + output), so `awm status` is live
+   * during long turns instead of showing the size from before the turn.
+   */
+  onApiCall(tokens: number | undefined): void;
+  /** `postTokens`: the context size after compacting, when the SDK reports it. */
+  onCompact(trigger: "manual" | "auto", preTokens: number, postTokens?: number): void;
   onBackgroundTasks(count: number): void;
   /** The stream ended. `closing` is true when close() was called. */
   onEnded(closing: boolean, error: unknown): void;
@@ -113,19 +120,23 @@ export class WorkerSession implements SessionLike {
             this.bgTasks = m.tasks.filter((t) => !t.ambient).map((t) => ({ task_id: t.task_id, description: t.description }));
             this.hooks.onBackgroundTasks(this.bgTasks.length);
           } else if (m.subtype === "compact_boundary") {
-            this.hooks.onCompact(m.compact_metadata.trigger, m.compact_metadata.pre_tokens);
+            const post = m.compact_metadata.post_tokens;
+            if (post !== undefined) this.lastUsageTokens = post;
+            this.hooks.onCompact(m.compact_metadata.trigger, m.compact_metadata.pre_tokens, post);
           }
         } else if (m.type === "rate_limit_event") {
           this.hooks.onRateLimit?.(m.rate_limit_info.status, m.rate_limit_info.resetsAt);
         } else if (m.type === "assistant") {
           if (m.error) this.turnApiError = m.error;
-          if (m.message.model !== "<synthetic>") {
+          // Subagent answers (parent_tool_use_id set) have their own context and do not warm this one's cache.
+          if (m.message.model !== "<synthetic>" && m.parent_tool_use_id === null) {
             this.lastApiTime = Date.now();
             const u = m.message.usage;
             if (u) {
               this.lastUsageTokens =
                 (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.output_tokens ?? 0);
             }
+            this.hooks.onApiCall(this.lastUsageTokens);
           }
         } else if (m.type === "result") {
           this.sessionId = m.session_id;

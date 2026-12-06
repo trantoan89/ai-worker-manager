@@ -124,9 +124,16 @@ export class FakeSession implements SessionLike {
     }, opts.delayMs ?? 5);
   }
 
+  /** A main-thread API response mid-turn: the context is now `tokens`. */
+  apiCall(tokens: number) {
+    this.tokens = tokens;
+    this.lastApiTime = Date.now();
+    this.hooks.onApiCall(tokens);
+  }
+
   compact(to: number) {
     this.hooks.onTurnStart();
-    this.hooks.onCompact("manual", this.tokens);
+    this.hooks.onCompact("manual", this.tokens, to);
     this.tokens = to;
     this.lastApiTime = Date.now();
     this.result("success");

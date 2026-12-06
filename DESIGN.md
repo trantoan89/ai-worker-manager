@@ -63,8 +63,8 @@ Validation at startup:
 | `notes_path` | Persistent notes/handoff file the worker maintains (§7). |
 | `session_id` | Used to resume the session after it has been closed. |
 | `state` | `CLOSED`, `STARTING`, `IDLE`, `BUSY`, `COMPACTING`, `CLOSING` or `ATTACHED` (§5). |
-| `last_api_time` | Updated after every model response. |
-| `context_tokens` | Updated after every model response. |
+| `last_api_time` | Updated after every main-thread model response, mid-turn too. Subagent responses don't count: they don't warm this session's cache. |
+| `context_tokens` | Updated after every main-thread model response (input + cache writes + cache reads + output, the way Claude Code counts it). At the end of each turn and before each delivery, `getContextUsage()` replaces it. |
 | `idle_since` | When the current `IDLE` period started. |
 | `turn_started_at` | Used for `BUSY_TIMEOUT`. |
 
@@ -419,7 +419,7 @@ Language: **TypeScript** (recommended; see §15.3).
 | Detect a turn the worker started by itself | an `init` message while the worker is `IDLE` and has nothing in flight | same stream messages |
 | Get the `session_id` to store | result message `session_id` | `ResultMessage.session_id` |
 | Context tokens (for `T1`/`T2`) | `query.getContextUsage()` | `await client.get_context_usage()` |
-| `last_api_time` | timestamp of the last assistant message | same |
+| `last_api_time` | timestamp of the last assistant message with `parent_tool_use_id === null` | same |
 | Compact | send `"/compact"` as a prompt | same |
 | Notice auto-compaction | `compact_boundary` system message, `PreCompact`/`PostCompact` hooks | `compact_boundary`, `PreCompact` |
 | Abort a stuck turn | `query.interrupt()`, then drain to the result | `await client.interrupt()` |

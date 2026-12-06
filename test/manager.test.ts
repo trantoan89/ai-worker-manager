@@ -52,6 +52,18 @@ describe("delivery", () => {
     assert.ok(s.sent[1].includes(b));
   });
 
+  test("context size and last API time are written mid-turn, not only when the turn ends", async () => {
+    h = new Harness();
+    h.behaviors.set("alice", (s) => s.turn({ delayMs: 300, during: () => s.apiCall(35_000) }));
+    h.start();
+    const a = h.send("alice", "hello");
+    await h.until(() => h.worker("alice").context_tokens === 35_000, "mid-turn context written");
+    assert.equal(h.worker("alice").state, "BUSY");
+    assert.equal(h.worker("alice").last_api_time, h.session("alice").lastApiTime);
+    await h.until(() => h.msg(a).status === "done", "done");
+    await h.until(() => h.worker("alice").context_tokens === 36_000, "turn-end context written");
+  });
+
   test("a worker's send_message reaches the other worker, and replies keep the thread", async () => {
     h = new Harness();
     h.behaviors.set("alice", (s, text) => {
