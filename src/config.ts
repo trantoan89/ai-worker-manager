@@ -133,7 +133,8 @@ export interface Config {
   peers: Record<string, PeerConfig>;
 }
 
-const DEFAULTS = {
+/** Defaults for the top-level config keys (also shown by `awm help config`). */
+export const DEFAULTS = {
   dataDir: ".awm",
   model: "claude-opus-5-5",
   effort: "high" as Effort,

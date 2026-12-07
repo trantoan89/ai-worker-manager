@@ -1,0 +1,388 @@
+/**
+ * `awm help`, `awm --help`, `awm help <command|topic>` and `awm <command> --help`
+ * (DESIGN.md §15.2). Works without a config file: the config is only read to
+ * show where it is and which values differ from the defaults.
+ */
+import os from "node:os";
+import path from "node:path";
+import { configPath, DEFAULT_ALLOWED_TOOLS, DEFAULTS, loadConfig, ROOT, type Config } from "./config.ts";
+import { paint } from "./format.ts";
+
+type Row = [term: string, text: string];
+
+interface Command {
+  name: string;
+  group: string;
+  usage: string;
+  summary: string;
+  /** Longer description, shown by `awm help <command>`. */
+  about?: string[];
+  args?: Row[];
+  notes?: string[];
+}
+
+const WHEN = "30m, 6h, 2d, 1w (ago), today, 14:00, 2026-12-05 or 2026-12-05T14:00";
+
+export const COMMANDS: Command[] = [
+  {
+    name: "start",
+    group: "Daemon",
+    usage: "awm start",
+    summary: "Run the scheduler daemon in the foreground",
+    about: [
+      "Runs the manager: opens worker sessions (at most maxOpen), delivers mail, compacts and closes",
+      "idle sessions. Messages to the human are printed here (and shown as a toast with notify).",
+      "Only one daemon per dataDir. Stop it with Ctrl+C or `awm stop`; running turns finish first.",
+    ],
+    notes: ["Makes real API calls. Pick the config with AWM_CONFIG (see `awm help env`)."],
+  },
+  {
+    name: "supervise",
+    group: "Daemon",
+    usage: "awm supervise",
+    summary: "Run the daemon, restart it after a crash, log to <dataDir>/logs/awm.log",
+    about: [
+      "Runs `awm start` as a child and appends its output to <dataDir>/logs/awm.log",
+      "(rotated at 10 MB, 5 old files kept). After a crash it restarts the daemon after 10 s,",
+      "doubling up to 5 min for crashes in a row. A clean exit (`awm stop`, Ctrl+C) ends it.",
+    ],
+    notes: [
+      "To start it at logon/boot: scripts/autostart.ps1 install (Windows), scripts/autostart.sh enable (Linux).",
+    ],
+  },
+  {
+    name: "stop",
+    group: "Daemon",
+    usage: "awm stop",
+    summary: "Ask the running daemon to stop (running turns finish first)",
+  },
+  {
+    name: "status",
+    group: "Daemon",
+    usage: "awm status",
+    summary: "Daemon, workers, inboxes, context, cache, spend, peers",
+    about: [
+      "One row per worker: STATE, INBOX (queued messages), CONTEXT (colored against T2 while the",
+      "cache is warm, else T1), LAST API call, CACHE warm/cold, BG (background tasks), TODAY's spend",
+      "and SESSION id. Then pool mail, spend against dailyBudgetUsd, shutdown mode, peers, and API outages.",
+    ],
+  },
+  {
+    name: "send",
+    group: "Messages",
+    usage: "awm send --to <name> [--reply-to <id>] [--from <name>] <text...>",
+    summary: "Send a message to a worker, pool, human or <peer>/<worker>",
+    args: [
+      ["--to <name>", "Required. A worker, a pool (a free member gets it), human, or <peer>/<worker>."],
+      ["--reply-to <id>", "Answer message <id>: the reply joins its thread (for a pool, the member on it)."],
+      ["--from <name>", "Sender. Default: $AWM_WORKER (set in every worker's environment), else human."],
+      ["<text...>", 'The message. "-", or no text with piped input, reads it from stdin.'],
+    ],
+    notes: [
+      "Workers use their send_message tool; this is for you and for jobs a worker started in the background.",
+      "A thread longer than maxHops messages is stopped and escalated to the human.",
+    ],
+  },
+  {
+    name: "inbox",
+    group: "Messages",
+    usage: "awm inbox [--peek]",
+    summary: "Show messages for the human and mark them read",
+    args: [["--peek", "Show them without marking them read."]],
+  },
+  {
+    name: "log",
+    group: "Messages",
+    usage: "awm log [<worker|pool|human|peer/worker>] [--thread <id>] [-n <count>]",
+    summary: "Message history, newest last",
+    args: [
+      ["<name>", "Only messages from or to this address. Default: all."],
+      ["--thread <id>", "Only this thread (the thread= value shown on each message)."],
+      ["-n <count>", "How many messages. Default: 30."],
+    ],
+  },
+  {
+    name: "cost",
+    group: "Reports",
+    usage: "awm cost [-d <days>]",
+    summary: "Spend, turns and output tokens per day and worker",
+    args: [["-d, --days <days>", "How many days back, today included. Default: 7."]],
+  },
+  {
+    name: "context",
+    group: "Reports",
+    usage: "awm context [<worker|pool>...] [--since <when>] [--until <when>] [-s]",
+    summary: "Context size at the end of each turn",
+    args: [
+      ["<worker|pool>...", "Only these workers (a pool means all its members). Default: all."],
+      ["--since <when>", "Start of the period. Default: 24h."],
+      ["--until <when>", "End of the period. Default: now."],
+      ["-s, --summary", "One summary row per worker instead of every turn."],
+    ],
+    notes: [`<when>: ${WHEN}.`, "Sizes are colored against T1/T2; see `awm help config`."],
+  },
+  {
+    name: "events",
+    group: "Reports",
+    usage: "awm events [<worker>] [-n <count>]",
+    summary: "Manager event log: open, close, deliver, compact, failures",
+    args: [
+      ["<worker>", "Only this worker's events. Default: all."],
+      ["-n <count>", "How many events. Default: 40."],
+    ],
+  },
+  {
+    name: "attach",
+    group: "Sessions",
+    usage: "awm attach <worker> [--interrupt]",
+    summary: "Take over a worker's session in Claude Code",
+    about: [
+      "Waits (up to 30 min) for the worker's turn to end and its session to close, then prints",
+      "the `claude --resume` command to run. The manager keeps its mail queued until you detach.",
+      "Without a daemon, a CLOSED worker is attached at once.",
+    ],
+    args: [["--interrupt", "Interrupt the running turn instead of waiting for it."]],
+  },
+  {
+    name: "detach",
+    group: "Sessions",
+    usage: "awm detach <worker>",
+    summary: "Give an attached worker back to the manager",
+    notes: ["Exit Claude Code first; the manager resumes the same session when the worker gets mail."],
+  },
+  {
+    name: "adopt",
+    group: "Sessions",
+    usage: "awm adopt <worker> <session-id> [--force]",
+    summary: "Make an existing Claude Code session the worker's session",
+    about: [
+      "The daemon must be stopped. The worker's workdir must be the directory the session was",
+      "started in. The session's earlier spend is read from its transcript and not counted again.",
+    ],
+    args: [["--force", "Replace the session the worker already has."]],
+  },
+  {
+    name: "shutdown-mode",
+    group: "Machine",
+    usage: "awm shutdown-mode [on|off]",
+    summary: "Turn the computer off once the workers are done (one-shot)",
+    about: [
+      "When the team goes from busy to done (all workers closed, no mail waiting), the daemon runs",
+      "shutdownScript if set, then shuts the computer down after a 60 s countdown and turns the",
+      "mode off. With no argument it prints the current setting.",
+    ],
+    notes: ["Cancel a countdown with `shutdown /a` (Windows) or `sudo shutdown -c` (Linux)."],
+  },
+  {
+    name: "sync",
+    group: "Machine",
+    usage: "awm sync [<peer>...]",
+    summary: "Run one relay round with peer machines now",
+    args: [["<peer>...", 'Peers to sync. Default: every peer without "passive": true.']],
+    notes: ["Shows what was sent and received and whom you may message there (DESIGN.md §17)."],
+  },
+  {
+    name: "relay",
+    group: "Machine",
+    usage: "awm relay --peer <name>",
+    summary: "(run by a peer over ssh) answer one relay round on stdin/stdout",
+    args: [["--peer <name>", "Required. The calling machine's name in this config's peers."]],
+    notes: ["Not for interactive use: it reads a JSON request on stdin and writes one JSON line."],
+  },
+];
+
+const TOPICS: Record<string, string> = {
+  env: "environment variables awm reads",
+  config: "config file keys, defaults and your values",
+};
+
+// --------------------------------------------------------------- formatting
+
+const bold = (s: string) => paint("bold", s);
+const gray = (s: string) => paint("gray", s);
+
+/** Two columns; a term wider than `max` puts its text on the next line. */
+function rows(items: Row[], indent = 2, max = 22): string[] {
+  const width = Math.min(max, Math.max(...items.map(([t]) => t.length)));
+  const pad = " ".repeat(indent);
+  const out: string[] = [];
+  for (const [term, text] of items) {
+    const lines = text.split("\n");
+    if (term.length > width) {
+      out.push(pad + term);
+      for (const l of lines) out.push(pad + " ".repeat(width + 2) + l);
+    } else {
+      out.push(pad + term.padEnd(width + 2) + lines[0]);
+      for (const l of lines.slice(1)) out.push(pad + " ".repeat(width + 2) + l);
+    }
+  }
+  return out;
+}
+
+const home = (p: string) => (p.startsWith(os.homedir()) ? `~${p.slice(os.homedir().length)}` : p);
+
+/** The config, or why it could not be read. */
+function tryConfig(): { cfg?: Config; error?: string } {
+  try {
+    return { cfg: loadConfig() };
+  } catch (e) {
+    return { error: (e as Error).message };
+  }
+}
+
+// --------------------------------------------------------------- sections
+
+function envLines(): string[] {
+  const cur = (name: string) => {
+    const v = process.env[name];
+    return v === undefined ? gray("unset") : v === "" ? gray('""') : v;
+  };
+  return [
+    bold("Environment"),
+    ...rows(
+      [
+        ["AWM_CONFIG", `Config file to use. Default: ${path.join(ROOT, "awm.config.json")}\nnow: ${cur("AWM_CONFIG")}`],
+        [
+          "AWM_WORKER",
+          "Sender for `awm send` without --from. awm sets it (and AWM_CONFIG) in each worker's\n" +
+            `environment, so a worker's jobs report back as that worker. Unset = human. now: ${cur("AWM_WORKER")}`,
+        ],
+        [
+          "CLAUDE_CONFIG_DIR",
+          "Claude Code config dir (login, transcripts) for workers when the config has no\n" +
+            `claudeConfigDir. Default: ~/.claude. now: ${cur("CLAUDE_CONFIG_DIR")}`,
+        ],
+        [
+          "ANTHROPIC_*",
+          "Passed on to workers, like the rest of the environment. ANTHROPIC_API_KEY/AUTH_TOKEN are\n" +
+            "blanked when ANTHROPIC_BASE_URL is copied from ~/.claude/settings.json\n" +
+            "(inheritAuthFromUserSettings). CLAUDECODE and CLAUDE_CODE_* are never passed on.",
+        ],
+        ["NO_COLOR", "Set to turn colors off. FORCE_COLOR=1 forces them on when piped."],
+      ],
+      2,
+      18,
+    ),
+  ];
+}
+
+/** [key, default, meaning]; the default is shown as given. */
+const CONFIG_KEYS: [keyof typeof DEFAULTS | "dailyBudgetUsd" | "shutdownScript" | "claudeConfigDir" | "machine", string][] = [
+  ["dataDir", "Database, notes and logs, relative to the config file"],
+  ["model", "Model for workers without their own `model`"],
+  ["effort", "low | medium | high | xhigh | max, for workers without their own `effort`"],
+  ["maxOpen", "M: most sessions open at once (busy, idle or attached)"],
+  ["cacheTtlSec", "Prompt cache lifetime: idle sessions close after it (300 = the 5 min cache)"],
+  ["cacheMarginSec", "Seconds before the TTL in which an idle worker over T1 is compacted, then closed"],
+  ["t1", "Compact before a turn above this many context tokens when the cache is cold"],
+  ["t2", "... and above this when the cache is warm (must be > t1)"],
+  ["autoCompactWindow", "SDK auto-compaction window; it fires ~33K below. Must be >= t2 + turnHeadroom + 33K"],
+  ["turnHeadroom", "Tokens one turn may add past t2 before auto-compaction"],
+  ["bgHoldMaxSec", "Keep an idle worker with running background tasks open up to this long"],
+  ["preempt", "At maxOpen, close the least-recently-used idle worker (context < t1) for one with mail"],
+  ["maxHops", "Messages per thread before it is stopped and escalated to the human"],
+  ["busyTimeoutSec", "A turn running longer is interrupted and the human told"],
+  ["maxRetries", "Delivery attempts per message (and failed starts per worker) before giving up"],
+  ["notify", "Windows toast + beep for each message to the human"],
+  ["dailyBudgetUsd", "Stop starting turns once today's spend (all workers) reaches this. Unset = no limit"],
+  ["shutdownScript", "Command line run before shutdown-mode powers off. Unset = none"],
+  ["shutdownScriptTimeoutSec", "The shutdown script is killed after this many seconds"],
+  ["claudeConfigDir", "CLAUDE_CONFIG_DIR for workers. Unset = $CLAUDE_CONFIG_DIR, else ~/.claude"],
+  ["inheritAuthFromUserSettings", "Copy apiKeyHelper and env.ANTHROPIC_BASE_URL from ~/.claude/settings.json"],
+  ["env", "Extra environment variables for every worker"],
+  ["settings", "Extra Claude Code settings for every worker"],
+  ["machine", "This computer's name on peer machines (DESIGN.md §17). Unset = none"],
+  ["peers", "Other machines' awm teams, by name (DESIGN.md §17)"],
+  ["workers", "Required: the workers, see below"],
+];
+
+const WORKER_KEYS: Row[] = [
+  ["name", "Required. The worker's address: letters, digits, - and _; not human or system."],
+  ["role", "Required. What it does: in its system prompt and in the other workers' directory."],
+  ["workdir", "Required. Its working directory, relative to the config file."],
+  ["model, effort", "Override the top-level model / effort."],
+  ["instructions", "Extra role instructions appended to the system prompt."],
+  ["allowedTools", `Tools it may use; anything else is denied. Default: ${DEFAULT_ALLOWED_TOOLS.join(", ")}.`],
+  ["disallowedTools", 'Denied even if allowed, e.g. "Bash(git push:*)".'],
+  ["mcpServers", "Extra MCP servers, as in .mcp.json; their tools are allowed."],
+  ["notes", "Its notes/handoff file. Default: <dataDir>/notes/<name>.md."],
+  ["count", "Make a pool: workers <name>-1..<name>-N; put {name} in workdir."],
+  ["sharedWorkdir", "With count: let the members share one workdir."],
+];
+
+const show = (v: unknown) => (v === undefined ? "unset" : JSON.stringify(v));
+
+function configLines(full: boolean): string[] {
+  const file = configPath();
+  const { cfg, error } = tryConfig();
+  const out = [bold("Config file") + gray(" (JSON; relative paths are relative to its directory)")];
+  out.push(`  ${home(file)}  ${cfg ? paint("green", "found") : paint("red", error?.startsWith("config not found") ? "not found" : "invalid")}`);
+  if (error?.startsWith("config not found")) {
+    out.push(`  Copy ${home(path.join(ROOT, "awm.config.example.json"))} there, or point AWM_CONFIG at your config.`);
+  } else if (!cfg) {
+    out.push(paint("red", `  ${error}`));
+  } else {
+    out.push(gray(`  ${cfg.workers.length} worker(s): ${cfg.workers.map((w) => w.name).join(", ")}; data in ${home(cfg.dataDir)}`));
+  }
+  if (!full) {
+    out.push("  You must set `workers`, each with name, role and workdir; the rest has defaults.");
+    out.push("  See `awm help config` for every key, its default and your value.");
+    return out;
+  }
+  out.push("", bold("Top-level keys") + gray(cfg ? "  (yours: values in your config that differ from the default)" : ""));
+  const table: Row[] = [];
+  for (const [key, meaning] of CONFIG_KEYS) {
+    const def = key === "workers" ? "none" : show((DEFAULTS as Record<string, unknown>)[key]);
+    let line = `${meaning}\n${gray(`default: ${def}`)}`;
+    if (cfg && key !== "workers" && key !== "dataDir" && key !== "claudeConfigDir" && key !== "peers") {
+      const mine = (cfg as unknown as Record<string, unknown>)[key];
+      if (show(mine) !== def) line += `   yours: ${paint("cyan", show(mine))}`;
+    } else if (cfg && key === "dataDir") {
+      line += `   yours: ${paint("cyan", home(cfg.dataDir))}`;
+    } else if (cfg && key === "claudeConfigDir" && cfg.claudeConfigDir) {
+      line += `   yours: ${paint("cyan", home(cfg.claudeConfigDir))}`;
+    } else if (cfg && key === "peers" && Object.keys(cfg.peers).length) {
+      line += `   yours: ${paint("cyan", Object.keys(cfg.peers).join(", "))}`;
+    }
+    table.push([key, line]);
+  }
+  out.push(...rows(table, 2, 28));
+  out.push("", bold("Worker keys") + gray(" (each entry of `workers`)"), ...rows(WORKER_KEYS, 2, 16));
+  return out;
+}
+
+function overview(): string[] {
+  const out = [
+    `${bold("awm")} - AI Worker Manager: a team of Claude Agent SDK workers that talk through inboxes.`,
+    "",
+    `${bold("Usage")}  awm <command> [options]`,
+    `       awm help <command>     options, defaults and details (same as awm <command> --help)`,
+    `       awm help env|config    environment variables / every config key with its default`,
+  ];
+  for (const group of [...new Set(COMMANDS.map((c) => c.group))]) {
+    out.push("", bold(group), ...rows(COMMANDS.filter((c) => c.group === group).map((c) => [c.name, c.summary]), 2, 14));
+  }
+  out.push("", ...envLines(), "", ...configLines(false));
+  out.push("", gray("Getting started: copy awm.config.example.json to awm.config.json, edit the workers, run `awm start`,"));
+  out.push(gray("then `awm send --to <worker> \"...\"` and read replies with `awm inbox`. More in README.md and DESIGN.md."));
+  return out;
+}
+
+function commandLines(c: Command): string[] {
+  const out = [`${bold("Usage")}  ${c.usage}`, "", c.summary + "."];
+  if (c.about) out.push("", ...c.about);
+  if (c.args) out.push("", bold("Arguments"), ...rows(c.args));
+  if (c.notes) out.push("", ...c.notes);
+  return out;
+}
+
+/** Help for `topic` (a command, "env", "config"), or the overview; null if `topic` is unknown. */
+export function helpText(topic?: string): string | null {
+  if (!topic) return overview().join("\n");
+  if (topic === "env") return envLines().join("\n");
+  if (topic === "config") return configLines(true).join("\n");
+  const c = COMMANDS.find((x) => x.name === topic);
+  return c ? commandLines(c).join("\n") : null;
+}
+
+export const HELP_TOPICS = [...COMMANDS.map((c) => c.name), ...Object.keys(TOPICS)];

@@ -1,25 +1,7 @@
 #!/usr/bin/env node
 /**
- * awm — AI Worker Manager CLI (DESIGN.md §15.2).
- *
- *   awm start                         run the scheduler daemon (foreground)
- *   awm stop                          ask the daemon to stop
- *   awm supervise                     run the daemon, restart it after a crash, log to <dataDir>/logs/awm.log
- *   awm send --to <name> [--reply-to <id>] <text...>   (text "-" = read stdin)
- *   awm status
- *   awm cost [-d <days>]              spend per day and worker (default 7 days)
- *   awm context [<worker or pool>...] [--since <when>] [--until <when>] [--summary]
- *                                     context size at the end of each turn (default: the last 24h);
- *                                     <when>: 30m, 6h, 2d, 1w, today, 14:00, 2026-12-05 or 2026-12-05T14:00
- *   awm inbox [--peek]                messages for the human (marks them read)
- *   awm log [<worker or pool>] [--thread <id>] [-n <count>]
- *   awm events [<worker>] [-n <count>]
- *   awm attach <worker> [--interrupt] take over a worker's session in the CLI
- *   awm detach <worker>               give it back to the manager
- *   awm adopt <worker> <session-id> [--force]   make an existing Claude Code session the worker's session
- *   awm shutdown-mode [on|off]        turn the computer off once all workers are closed (one-shot)
- *   awm sync [<peer>...]              one relay round with each peer machine this one connects to, now
- *   awm relay --peer <name>           (run by the peer over ssh) one relay round: JSON request on stdin, reply on stdout
+ * awm — AI Worker Manager CLI (DESIGN.md §15.2). The commands, their options
+ * and the help text are in src/help.ts (`awm help`).
  */
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -30,6 +12,7 @@ import { adoptSession } from "./adopt.ts";
 import { CLI_PATH, loadConfig, parsePeerAddress, pools, type Config } from "./config.ts";
 import { contextReport, parseWhen } from "./context-report.ts";
 import { ktok, paint, tableLines, usd, type Cell, type Style } from "./format.ts";
+import { COMMANDS, HELP_TOPICS, helpText } from "./help.ts";
 import { Manager } from "./manager.ts";
 import { relayRound, remoteCommand, serveRelay, sshTransport } from "./peers.ts";
 import { shutdownCommand, SHUTDOWN_DELAY_SEC } from "./power.ts";
@@ -39,11 +22,18 @@ import { startOfToday, Store, type MessageRow, type WorkerRow } from "./store.ts
 
 const HEARTBEAT_STALE_MS = 5_000;
 
-function usage(): never {
-  const src = fs.readFileSync(new URL(import.meta.url), "utf8");
-  console.log(src.split("*/")[0].replace(/^#!.*\n\/\*\*\n?/, "").replace(/^ \* ?/gm, ""));
-  process.exit(1);
+/** Prints help for `topic` (or the overview) and exits: 0 when asked for, 1 after a usage error. */
+function help(topic?: string, code = 0): never {
+  const text = helpText(topic);
+  if (text === null) {
+    console.error(`awm: no help for "${topic}". Topics: ${HELP_TOPICS.join(", ")}`);
+    process.exit(1);
+  }
+  console.log(text);
+  process.exit(code);
 }
+
+const isHelpFlag = (a: string) => a === "--help" || a === "-h";
 
 function fail(msg: string): never {
   console.error(`awm: ${msg}`);
@@ -123,8 +113,22 @@ function attachInstructions(cfg: Config, w: WorkerRow) {
 
 async function main() {
   const [cmd, ...args] = process.argv.slice(2);
-  if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") usage();
-  const cfg = loadConfig();
+  if (!cmd) help(undefined, 1);
+  if (cmd === "help") help(args[0]);
+  if (isHelpFlag(cmd)) help();
+  if (!COMMANDS.some((c) => c.name === cmd)) {
+    console.error(`awm: unknown command "${cmd}". Run \`awm help\` for the list.`);
+    process.exit(1);
+  }
+  // After "--" everything is text (awm send --to x -- -h).
+  const end = args.indexOf("--");
+  if ((end < 0 ? args : args.slice(0, end)).some(isHelpFlag)) help(cmd);
+  let cfg: Config;
+  try {
+    cfg = loadConfig();
+  } catch (e) {
+    fail(`${(e as Error).message}\n     See: awm help config`);
+  }
   const store = new Store(cfg.dbPath);
   for (const w of cfg.workers) store.upsertWorker(w.name, w.role);
   const workerNames = new Set(cfg.workers.map((w) => w.name));
@@ -465,8 +469,16 @@ total: ${usd(total)}`);
     }
 
     default:
-      usage();
+      help(undefined, 1);
   }
 }
 
-await main();
+try {
+  await main();
+} catch (e) {
+  // A bad option: one line and a pointer to the command's help, not a stack trace.
+  const err = e as Error & { code?: string };
+  const cmd = process.argv[2];
+  if (err.code?.startsWith("ERR_PARSE_ARGS")) fail(`${cmd}: ${err.message}. See: awm help ${cmd}`);
+  throw e;
+}

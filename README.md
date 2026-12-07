@@ -36,6 +36,7 @@ Add `bin/` to your PATH, or call `bin/awm` (bash) or `bin\awm.cmd` (cmd/PowerShe
 
 | Command | What it does |
 |---|---|
+| `awm help [<command>\|env\|config]` | Commands, options and their defaults; environment variables; every config key with its default and your value. `awm <command> --help` works too. |
 | `awm start` | Run the scheduler daemon in the foreground. Stop it with Ctrl+C or `awm stop`. |
 | `awm send --to <worker> "text"` | Send a message as the human (`--reply-to <id>` to answer one). |
 | `awm status` | Each worker's state, inbox size, context size, cache warmth, background tasks and today's spend. |

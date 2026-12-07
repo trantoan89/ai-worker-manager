@@ -38,6 +38,7 @@ bin/awm supervise                         # daemon with crash restarts + rotatin
 
 - Relative imports must include the `.ts` extension (`./store.ts`), because Node runs the files unbundled.
 - `erasableSyntaxOnly` is on, so these are not allowed: enums, namespaces, and constructor parameter properties. Assign fields in the constructor body instead.
+- A new CLI command, option, config key or env var also goes in `src/help.ts` (`awm help`), which holds the help text and the config key descriptions.
 - Check SDK APIs against `node_modules/@anthropic-ai/claude-agent-sdk/sdk.d.ts`. Don't trust memory or the docs; several documented assumptions turned out wrong (see below).
 
 ## Architecture

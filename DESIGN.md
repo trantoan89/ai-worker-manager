@@ -464,7 +464,9 @@ Notes:
 
 ### 15.2 Manager CLI
 
-`awm start`, `awm supervise`, `awm stop`, `awm send`, `awm status`, `awm cost`, `awm context`, `awm inbox`, `awm log`, `awm events`, `awm attach`, `awm detach`, `awm adopt` (§11), `awm shutdown-mode` (§15.5).
+`awm start`, `awm supervise`, `awm stop`, `awm send`, `awm status`, `awm cost`, `awm context`, `awm inbox`, `awm log`, `awm events`, `awm attach`, `awm detach`, `awm adopt` (§11), `awm shutdown-mode` (§15.5), `awm sync`/`awm relay` (§17).
+
+`awm help` (`src/help.ts`) lists the commands, the environment variables and the config keys with their defaults; it works without a config. `awm help <command>` (or `awm <command> --help`) shows a command's options and defaults, `awm help config` every config key with its default and the value in the current config.
 
 ### 15.3 Why TypeScript
 
