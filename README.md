@@ -63,6 +63,19 @@ powershell -ExecutionPolicy Bypass -File scripts\autostart.ps1 uninstall        
 
 Options: `-Config <file>` (default: `AWM_CONFIG`, else `awm.config.json`) and `-TaskName <name>` (one task per config). Stop the daemon with `awm stop`; it starts again at the next logon or with `Start-ScheduledTask -TaskName "AI Worker Manager"`. Don't end it from Task Scheduler: that leaves the node processes running.
 
+### Running unattended (Linux)
+
+`scripts/autostart.sh` installs a systemd user service (`~/.config/systemd/user/awm.service`) that runs `awm supervise`. It also turns on lingering for your user, so the service starts at boot and keeps running after you log out or close your SSH session. Use `--no-linger` to run it only while you are logged in. Node 22.18 or later works; 24 is recommended.
+
+```sh
+scripts/autostart.sh enable --dry-run   # show the unit that would be written
+scripts/autostart.sh enable --now       # install, enable and start (restart if running)
+scripts/autostart.sh status
+scripts/autostart.sh disable            # graceful stop, then remove the unit (lingering is left on)
+```
+
+Options: `--config <file>` (default: `AWM_CONFIG`, else `awm.config.json`) and `--name <unit>` (one unit per config). `awm stop` and `systemctl --user stop awm` both stop gracefully, letting running turns finish. After `awm stop` the service stays stopped until the next boot or `systemctl --user start awm`. The daemon's log is `<dataDir>/logs/awm.log`; supervisor errors go to `journalctl --user -u awm`. Desktop notifications are Windows-only. Shutdown mode runs `shutdown -h +1`, which usually needs root.
+
 Workers send messages with their `send_message` tool. Detached jobs started by a worker report back with `awm send --to <worker> "..."`. The sender is taken from the worker's environment.
 
 ## Development

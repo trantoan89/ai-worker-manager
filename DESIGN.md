@@ -484,6 +484,13 @@ Notes:
   - one instance at a time.
   `install -DryRun` prints the task without registering it. `uninstall` runs `awm stop` first.
 - Stop the daemon with `awm stop`, not by ending the task. Ending the task kills only the PowerShell window, and the node processes keep running. Logging off kills the daemon and its sessions; on the next logon, startup recovery (§13) resets the workers and requeues in-flight messages.
+- On Linux, `scripts/autostart.sh enable|disable|status` installs a systemd user service (`~/.config/systemd/user/<name>.service`) that runs `awm supervise`:
+  - `enable` turns on lingering (`loginctl enable-linger`) unless given `--no-linger`, so the service starts at boot and survives logout and the end of SSH sessions;
+  - `PATH` and the absolute `node` path are captured at `enable` time, because a user service gets only a minimal environment, and workers' Bash needs the human's tools;
+  - `ExecStop` runs `awm stop` and waits for the supervisor (`$MAINPID`) to exit, with `TimeoutStopSec=120`. A plain SIGTERM goes to the whole cgroup, so it would also kill the workers' `claude` processes mid-turn. On SIGTERM `supervise` only stops restarting; it does not stop the daemon;
+  - `Restart=on-failure` covers the supervisor itself crashing. After `awm stop` it exits 0, so systemd does not restart it;
+  - the daemon's output is already in `awm.log`, so stdout goes to `/dev/null`, and stderr goes to the journal.
+  `enable --dry-run` prints the unit without writing it. `disable` stops the daemon gracefully and leaves lingering as it was.
 
 ### 15.5 Shutdown mode
 
