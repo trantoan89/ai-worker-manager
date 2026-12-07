@@ -527,15 +527,19 @@ export class Manager {
     return this.live.size + attached;
   }
 
-  /** An open worker that may be closed to make room: idle, no mail, no background tasks. */
+  /**
+   * An open worker that may be closed to make room: idle, no mail, no background
+   * tasks, context below T1. A worker at or over T1 would need a cold compaction
+   * on resume; it is left for idle compaction (step 3) to compact while warm.
+   */
   private isVictim(name: string, oldest: Map<string, number>): boolean {
     const live = this.live.get(name);
     const r = this.store.worker(name);
     if (!live || r?.state !== "IDLE" || oldest.has(name) || live.inFlight || live.compacting || live.closing) return false;
-    return !live.session.bgTasks.length;
+    return !live.session.bgTasks.length && (r.context_tokens ?? 0) < this.cfg.t1;
   }
 
-  /** The idle worker unused the longest, with no mail and no background tasks. None when preemption is off. */
+  /** The idle worker unused the longest among the victims (`isVictim`). None when preemption is off. */
   private pickVictim(oldest: Map<string, number>): string | undefined {
     if (!this.cfg.preempt) return undefined;
     let best: { name: string; t: number } | undefined;

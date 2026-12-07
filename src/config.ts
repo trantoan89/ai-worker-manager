@@ -100,8 +100,9 @@ export interface Config {
   /**
    * Preemption (DESIGN.md §6): when all M slots are taken and a closed worker has
    * mail, close the least-recently-used idle worker at once instead of waiting
-   * for it to pass the cache lifetime. Off by default: the evicted worker's next
-   * turn then starts with a cold cache.
+   * for it to pass the cache lifetime. Only a worker with context below T1 is
+   * closed this way. Off by default: the evicted worker's next turn then starts
+   * with a cold cache.
    */
   preempt: boolean;
   maxHops: number;

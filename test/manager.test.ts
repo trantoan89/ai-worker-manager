@@ -144,6 +144,24 @@ describe("slots and preemption", () => {
     await h.until(() => h.msg(b).status === "done", "bob done after job ends");
   });
 
+  test("a worker at or over T1 is not preempted: it is compacted while warm, then closed", async () => {
+    h = new Harness({ maxOpen: 1, preempt: true, cacheTtlSec: 0.4, cacheMarginSec: 0.3, t1: 30_000, t2: 80_000 });
+    h.behaviors.set("alice", (s, text) => {
+      if (text === "/compact") return s.compact(10_000);
+      s.turn({ during: () => s.apiCall(40_000) });
+    });
+    h.start();
+    const a = h.send("alice", "one");
+    await h.until(() => h.msg(a).status === "done", "alice done");
+    const b = h.send("bob", "two");
+    await sleep(50);
+    assert.equal(h.msg(b).status, "queued", "bob waits: alice is over T1");
+    assert.ok(!h.session("alice").closed, "alice not preempted");
+    await h.until(() => h.msg(b).status === "done", "bob done after alice's idle compaction");
+    assert.deepEqual(h.session("alice").sent.slice(1), ["/compact"], "alice compacted before closing");
+    assert.ok(h.session("alice").closed, "alice closed");
+  });
+
   test("an attached worker holds a slot", async () => {
     h = new Harness({ maxOpen: 1 }).start();
     const a = h.send("alice", "hi");
