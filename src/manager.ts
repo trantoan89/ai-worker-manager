@@ -17,6 +17,7 @@ import { createNotifier, type Notifier } from "./notify.ts";
 import { systemPromptAppend } from "./prompt.ts";
 import { WorkerSession, type SessionFactory, type SessionHooks, type SessionLike } from "./session.ts";
 import { notesFileHook } from "./hooks.ts";
+import { relayRound, sshTransport, type RelayTransport } from "./peers.ts";
 import { runScript, SHUTDOWN_DELAY_SEC, shutdownCommand, shutdownComputer } from "./power.ts";
 import { newId, startOfToday, type MessageRow, type Store, type TurnKind, type WorkerRow } from "./store.ts";
 import { SEND_MESSAGE_TOOL, awmServer } from "./tools.ts";
@@ -43,6 +44,8 @@ export interface ManagerDeps {
   runScript: typeof runScript;
   /** After the shutdown command, deliveries stay paused this long; if the daemon is still alive then, it was cancelled. */
   powerOffWaitMs: number;
+  /** One relay round trip with a peer machine (DESIGN.md §17). Default: over ssh. */
+  relay: RelayTransport;
 }
 
 /**
@@ -86,7 +89,20 @@ const DEFAULT_DEPS: Omit<ManagerDeps, "notify"> = {
   shutdownComputer,
   runScript,
   powerOffWaitMs: (SHUTDOWN_DELAY_SEC + 30) * 1000,
+  relay: sshTransport,
 };
+
+/** Relay state of a peer this machine connects to (DESIGN.md §17). */
+interface PeerLink {
+  running: boolean;
+  /** Next regular round. */
+  dueAt: number;
+  /** Start of the last round: outbound mail newer than this goes out at once. */
+  lastStart: number;
+  /** Ids the last round fetched, acked in the next one. */
+  ack: string[];
+  failures: number;
+}
 
 /** A power-off under way (shutdown mode, DESIGN.md §15.5); mirrored in meta.power_off for `awm status`. */
 interface PowerOff {
@@ -149,6 +165,7 @@ export class Manager {
   private shutdownArmed = false;
   /** Shutdown mode fired: the script or the shutdown command runs, or the countdown is on. No new turns until `until`. */
   private powerOff: PowerOff | null = null;
+  private readonly links = new Map<string, PeerLink>();
   /** resetsAt of the last "rejected" rate_limit_event (claude.ai sign-ins only), in ms. */
   private rateLimitResetsAt: number | undefined;
 
@@ -228,6 +245,7 @@ export class Manager {
 
     this.printHumanMessages();
     await this.handleRequests();
+    this.relayPeers(now);
     await this.checkStuck(now);
     const paused = this.poweringOff(now) || this.budgetPaused(now);
     // How many deliveries may start this tick: none while paused, one at a time while probing an outage.
@@ -316,18 +334,73 @@ export class Manager {
     const names = new Set([...cfg.workers.map((w) => w.name), ...pools(cfg).keys()]);
     const rows = store.workers().filter((r) => names.has(r.name));
     const mail = [...store.queuedCounts().keys()].some((to) => names.has(to));
-    const done = !this.live.size && !mail && rows.every((r) => r.state === "CLOSED" && !r.request);
+    const done = !this.live.size && !mail && !this.outboundPending() && rows.every((r) => r.state === "CLOSED" && !r.request);
     if (!done) {
       this.shutdownArmed = true;
       return;
     }
     if (!this.shutdownArmed) return;
+    // A relay round under way may bring mail: wait for it. It is not work by itself (it runs every pollSec).
+    if ([...this.links.values()].some((l) => l.running)) return;
     this.shutdownArmed = false;
     store.setMeta("shutdown_mode", null);
     // No new turn starts from here on; the run happens outside the tick, so the heartbeat keeps going.
     this.setPowerOff({ until: Infinity, step: cfg.shutdownScript ? "script" : "command" });
     this.info(null, "shutdown-computer", `all workers closed, no mail waiting${cfg.shutdownScript ? "; running the shutdown script first" : ""}`);
     void this.powerOffComputer();
+  }
+
+  /**
+   * Mail for a peer machine this machine connects to, while that peer is
+   * reachable: it keeps shutdown mode waiting until it is sent. Mail for an
+   * unreachable peer, or for a passive peer (which fetches it itself) does not.
+   */
+  private outboundPending(): boolean {
+    return Object.entries(this.cfg.peers).some(
+      ([name, peer]) => !peer.passive && !this.links.get(name)?.failures && this.store.outboundCount(name) > 0,
+    );
+  }
+
+  // ------------------------------------------------------------ peer machines (DESIGN.md §17)
+
+  /** Starts a relay round with each peer this machine connects to, when due or when new mail for it waits. */
+  private relayPeers(now: number) {
+    for (const [name, peer] of Object.entries(this.cfg.peers)) {
+      if (peer.passive) continue;
+      let link = this.links.get(name);
+      if (!link) this.links.set(name, (link = { running: false, dueAt: 0, lastStart: 0, ack: [], failures: 0 }));
+      if (link.running) continue;
+      const fresh = !link.failures && this.store.outboundTo(name).some((m) => m.time >= link.lastStart);
+      if (now < link.dueAt && !fresh) continue;
+      void this.relayOnce(name, link);
+    }
+  }
+
+  private async relayOnce(name: string, link: PeerLink) {
+    const peer = this.cfg.peers[name];
+    link.running = true;
+    link.lastStart = Date.now();
+    try {
+      const r = await relayRound(this.store, this.cfg, name, this.deps.relay, link.ack);
+      if (link.failures) this.info(name, "relay-ok", `connected again after ${link.failures} failed round(s)`);
+      if (r.sent || r.refused || r.received) {
+        this.info(name, "relay", `sent ${r.sent}${r.refused ? `, refused by ${name} ${r.refused}` : ""}, received ${r.received}`);
+      }
+      link.failures = 0;
+      // Fetched messages are acked by the next round: run it now rather than a pollSec later.
+      link.dueAt = r.ack.length ? 0 : Date.now() + peer.pollSec * 1000;
+      link.ack = r.ack;
+    } catch (e) {
+      const err = String((e as Error)?.message ?? e).slice(0, 500);
+      link.failures++;
+      link.dueAt = Date.now() + peer.pollSec * 1000;
+      this.store.updatePeer(name, { last_error: err, last_error_time: Date.now(), failures: link.failures });
+      // Once per outage: a peer that is off for hours would otherwise log every round.
+      if (link.failures === 1) this.info(name, "relay-failed", `${err}; retrying every ${peer.pollSec} s`);
+    } finally {
+      link.running = false;
+      this.kick();
+    }
   }
 
   /** Runs the shutdown script (if any), then the shutdown command (DESIGN.md §15.5). */
@@ -916,7 +989,8 @@ export class Manager {
     clearInterval(this.timer);
     this.info(null, "stopping", "waiting for running turns");
     const until = Date.now() + this.deps.shutdownWaitMs;
-    while ([...this.live.values()].some((l) => l.inFlight || l.compacting) && Date.now() < until) await sleep(500);
+    const busy = () => [...this.live.values()].some((l) => l.inFlight || l.compacting) || [...this.links.values()].some((l) => l.running);
+    while (busy() && Date.now() < until) await sleep(Math.min(500, this.deps.tickMs * 5));
     for (const name of [...this.live.keys()]) await this.closeWorker(name, "shutdown");
     this.store.setMeta("stop", null);
     this.store.setMeta("daemon_pid", null);
@@ -964,7 +1038,11 @@ export class Manager {
       additionalDirectories: [path.dirname(w.notes!)],
       hooks: { PreToolUse: [notesFileHook(w.notes!)] },
       mcpServers: { ...w.mcpServers, [AWM_SERVER]: awmServer(this.store, cfg, w.name, () => this.kick()) },
-      systemPrompt: { type: "preset", preset: "claude_code", append: systemPromptAppend(cfg, w) },
+      systemPrompt: {
+        type: "preset",
+        preset: "claude_code",
+        append: systemPromptAppend(cfg, w, new Map(Object.keys(cfg.peers).map((p) => [p, this.store.peerDirectory(p)]))),
+      },
     };
   }
 

@@ -51,6 +51,8 @@ bin/awm supervise                         # daemon with crash restarts + rotatin
 | `stop` | sets `meta.stop` |
 | `shutdown-mode on\|off` | sets/clears `meta.shutdown_mode` (DESIGN.md §15.5) |
 | `adopt` | refuses while the daemon runs; sets the worker's `session_id` and `session_cost` |
+| `relay --peer <p>` | run by a peer machine over ssh: stores its pushed messages, returns ours (DESIGN.md §17) |
+| `sync [<p>]` | one relay round with a peer, like the daemon's |
 
 The daemon writes `meta.heartbeat` every tick. The CLI treats a heartbeat older than 5 s as "no daemon", and then makes the attach/detach state change itself.
 
@@ -83,6 +85,8 @@ The daemon writes `meta.heartbeat` every tick. The CLI treats a heartbeat older 
 - `workerEnv` sets `AWM_WORKER`, which `awm send` uses as the sender. That is how detached jobs report back as their worker.
 
 **Messaging.** The `send_message` tool (`src/tools.ts`) creates **one in-process MCP server per worker**, with the worker's name built into the handler. The SDK does not tell a tool handler which session called it. `src/messages.ts` holds the shared send rules (threads, hop budget with escalation to `human`, batch formatting), used by both the tool and the CLI. A worker entry with `count` is expanded by `expandPools` (src/config.ts) into members `<name>-1..N` with `pool` set; the pool name is an address, and `pools(cfg)` maps it to its members.
+
+**Peer machines** (`src/peers.ts`, DESIGN.md §17). A message to `<peer>/<worker>` is stored `outbound`. The daemon of the side that connects (`peers.<p>.ssh`) runs one round per `pollSec` (`Manager.relayPeers`): one ssh call with a JSON request on stdin (push, ack of the last fetch, directory) and a JSON reply on stdout. The passive side's `awm relay` answers it (`serveRelay`). Both sides store by message id, so a repeated round changes nothing. The receiver always writes the sender as `<peer>/<name>`. Tests link two `Harness`es with an in-process `ManagerDeps.relay`.
 
 ## Verified SDK behaviour
 

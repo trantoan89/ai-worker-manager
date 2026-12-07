@@ -1,9 +1,36 @@
-import { CLI_PATH, pools, type Config, type WorkerConfig } from "./config.ts";
+import { CLI_PATH, mayUsePeer, pools, type Config, type WorkerConfig } from "./config.ts";
+import type { DirEntry } from "./store.ts";
 
 const fwd = (p: string) => p.replaceAll("\\", "/");
 
+/**
+ * Workers on other machines that `w` may message (DESIGN.md §17), from each
+ * peer's directory as last reported (`dirs`). Empty when there are none.
+ */
+function peerSection(cfg: Config, w: WorkerConfig, dirs: Map<string, DirEntry[] | undefined>): string {
+  const lines: string[] = [];
+  for (const [p, peer] of Object.entries(cfg.peers ?? {})) {
+    if (!mayUsePeer(cfg, peer, w.name)) continue;
+    const dir = dirs.get(p);
+    if (dir?.length) lines.push(...dir.map((d) => `- ${p}/${d.name}: ${d.role}`));
+    else lines.push(`- ${p}/<worker>: workers on the machine "${p}" (their names are not known yet)`);
+    lines.push(
+      peer.passive
+        ? `  Messages to "${p}" wait until that machine connects to fetch them. It may be off for hours.`
+        : `  Messages to and from "${p}" are relayed about every ${peer.pollSec} s while both machines are on. It may be off for hours.`,
+    );
+  }
+  if (!lines.length) return "";
+  return `
+## Workers on other machines
+
+Address them as "<machine>/<worker>"; their messages to you come from that address. They run on their own machine: they cannot read your files, and you cannot read theirs, so put what they need in the message (or point to something both machines can reach, like a pushed git commit). A message from "<machine>/human" is from the human, written on that machine.
+${lines.join("\n")}
+`;
+}
+
 /** Appended to the Claude Code preset system prompt (DESIGN.md §9). Kept stable so it caches. */
-export function systemPromptAppend(cfg: Config, w: WorkerConfig): string {
+export function systemPromptAppend(cfg: Config, w: WorkerConfig, peerDirs = new Map<string, DirEntry[] | undefined>()): string {
   const poolLines = [...pools(cfg)].map(([pool, members]) => {
     const names = members.map((m) => m.name).join(", ");
     return (
@@ -34,7 +61,7 @@ ${poolNote}${w.instructions ? `\n${w.instructions}\n` : ""}
 
 ${team || "(no other workers)"}
 - human: the person overseeing this team. Message them for decisions, approvals, final results, or when you are blocked.
-
+${peerSection(cfg, w, peerDirs)}
 ## Messages
 
 - Work arrives as messages. Each starts with a header line:

@@ -18,6 +18,8 @@
  *   awm detach <worker>               give it back to the manager
  *   awm adopt <worker> <session-id> [--force]   make an existing Claude Code session the worker's session
  *   awm shutdown-mode [on|off]        turn the computer off once all workers are closed (one-shot)
+ *   awm sync [<peer>...]              one relay round with each peer machine this one connects to, now
+ *   awm relay --peer <name>           (run by the peer over ssh) one relay round: JSON request on stdin, reply on stdout
  */
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -25,10 +27,11 @@ import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { adoptSession } from "./adopt.ts";
-import { CLI_PATH, loadConfig, pools, type Config } from "./config.ts";
+import { CLI_PATH, loadConfig, parsePeerAddress, pools, type Config } from "./config.ts";
 import { contextReport, parseWhen } from "./context-report.ts";
 import { ktok, paint, tableLines, usd, type Cell, type Style } from "./format.ts";
 import { Manager } from "./manager.ts";
+import { relayRound, remoteCommand, serveRelay, sshTransport } from "./peers.ts";
 import { shutdownCommand, SHUTDOWN_DELAY_SEC } from "./power.ts";
 import { sendMessage } from "./messages.ts";
 import { supervise } from "./supervise.ts";
@@ -249,6 +252,18 @@ async function main() {
               : `the computer turns off at ${new Date(p.at ?? 0).toLocaleTimeString()} (cancel: ${shutdownCommand().cancel})`;
         console.log(paint(["red", "bold"], `SHUTTING DOWN: ${what}; no new turns start`));
       }
+      for (const [name, peer] of Object.entries(cfg.peers)) {
+        const p = store.peer(name);
+        const waiting = store.outboundCount(name);
+        const parts = [
+          peer.passive ? `last contact ${p?.last_ok ? `${ago(p.last_ok)} ago` : paint("yellow", "never")}` : `last relay ${p?.last_ok ? `${ago(p.last_ok)} ago` : paint("yellow", "never")}`,
+          waiting ? paint(["cyan", "bold"], `${waiting} message(s) waiting${peer.passive ? ` for ${name} to fetch them` : ""}`) : paint("gray", "nothing waiting"),
+        ];
+        if (!peer.passive && p?.last_error && p.failures) {
+          parts.push(paint("red", `${p.failures} failed round(s), last ${ago(p.last_error_time)} ago: ${p.last_error}`));
+        }
+        console.log(`peer ${paint("bold", name)} (${peer.passive ? "passive, it connects here" : `ssh ${peer.ssh}, every ${peer.pollSec} s`}): ${parts.join("; ")}`);
+      }
       const logFile = path.join(cfg.dataDir, "logs", "awm.log");
       if (fs.existsSync(logFile)) console.log(paint("gray", `log (awm supervise): ${logFile}`));
       const human = counts.get("human") ?? 0;
@@ -317,7 +332,9 @@ total: ${usd(total)}`);
         options: { thread: { type: "string" }, n: { type: "string", short: "n" } },
       });
       const worker = positionals[0];
-      if (worker && worker !== "human" && !pools(cfg).has(worker)) needWorker(worker);
+      const remote = worker ? parsePeerAddress(worker) : null;
+      if (remote && !cfg.peers[remote.peer]) fail(`unknown machine "${remote.peer}"`);
+      if (worker && !remote && worker !== "human" && !pools(cfg).has(worker)) needWorker(worker);
       for (const m of store.log({ worker, thread: values.thread, limit: Number(values.n ?? 30) })) printMessage(m);
       return;
     }
@@ -399,6 +416,50 @@ total: ${usd(total)}`);
         if (!daemonAlive(store)) console.log("No daemon is running: the mode takes effect when it starts.");
       } else if (arg === "off") {
         console.log(`If a shutdown is already counting down, cancel it with: ${shutdownCommand().cancel}`);
+      }
+      return;
+    }
+
+    case "relay": {
+      // The peer's end of a relay round (DESIGN.md §17). Only one JSON line goes to stdout.
+      const { values } = parseArgs({ args, options: { peer: { type: "string" } } });
+      try {
+        if (!values.peer) throw new Error("relay: --peer is required");
+        const reply = serveRelay(store, cfg, values.peer, JSON.parse(await readStdin()));
+        process.stdout.write(`${JSON.stringify(reply)}
+`);
+      } catch (e) {
+        const error = String((e as Error)?.message ?? e);
+        if (values.peer && cfg.peers[values.peer]) store.event(values.peer, "relay-in-failed", error);
+        process.stdout.write(`${JSON.stringify({ v: 1, error })}
+`);
+        process.exitCode = 1;
+      }
+      return;
+    }
+
+    case "sync": {
+      const active = Object.keys(cfg.peers).filter((p) => !cfg.peers[p].passive);
+      const targets = args.length ? args : active;
+      if (!targets.length) fail("sync: this machine connects to no peer (peers without \"passive\": true)");
+      for (const name of targets) {
+        if (!active.includes(name)) fail(`sync: "${name}" is not a peer this machine connects to (${active.join(", ") || "none"})`);
+      }
+      for (const name of targets) {
+        console.log(`${name}: ssh ${cfg.peers[name].ssh} ${remoteCommand(cfg.peers[name])}`);
+        try {
+          const r = await relayRound(store, cfg, name, sshTransport, []);
+          // A second round acks what the first fetched, so the peer stops offering it.
+          if (r.ack.length) await relayRound(store, cfg, name, sshTransport, r.ack);
+          const dir = store.peerDirectory(name) ?? [];
+          console.log(`  ok: sent ${r.sent}${r.refused ? `, refused ${r.refused}` : ""}, received ${r.received}`);
+          console.log(`  you may message: ${dir.map((d) => `${name}/${d.name}`).join(", ") || "(nobody: check peers.<this machine>.workers there)"}`);
+        } catch (e) {
+          const err = String((e as Error)?.message ?? e);
+          store.updatePeer(name, { last_error: err, last_error_time: Date.now(), failures: (store.peer(name)?.failures ?? 0) + 1 });
+          console.log(`  ${paint("red", "failed")}: ${err}`);
+          process.exitCode = 1;
+        }
       }
       return;
     }

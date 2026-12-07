@@ -49,6 +49,7 @@ Add `bin/` to your PATH, or call `bin/awm` (bash) or `bin\awm.cmd` (cmd/PowerShe
 | `awm adopt <worker> <session-id> [--force]` | Make a session you started in Claude Code the worker's session (daemon stopped). The worker's `workdir` must be the directory the session was started in. Its earlier spend is not counted. |
 | `awm supervise` | Run the daemon and restart it after a crash; output goes to `<dataDir>/logs/awm.log`. |
 | `awm shutdown-mode [on\|off]` | Shut the computer down (60 s countdown, cancel with `shutdown /a`) once the workers have finished and are all closed with no mail waiting. It fires once, then turns itself off. With no argument it prints the current setting. To run something first (backup, push, report), set `"shutdownScript"` in the config: a command line run from the config's directory, killed after `"shutdownScriptTimeoutSec"` (default 30); the computer shuts down even if it fails. |
+| `awm sync [<peer>]` | Run one relay round with a peer machine now (see below). Shows what was sent and received and whom you may message there. |
 
 ### Running unattended (Windows)
 
@@ -80,6 +81,49 @@ Shutdown mode on Linux runs `sudo -n /usr/sbin/shutdown -h +1` and cancels with 
 
 ```sh
 echo "$USER ALL=(root) NOPASSWD: /usr/sbin/shutdown -h +1, /usr/sbin/shutdown -c" | sudo tee /etc/sudoers.d/awm && sudo chmod 440 /etc/sudoers.d/awm && sudo visudo -c
+```
+
+### Teams on several machines
+
+Workers on different computers can message each other through a relay over SSH (DESIGN.md §17). Each computer runs its own daemon and config. One computer of each pair connects to the other (it needs SSH access to it); the other is passive. Only the workers you list for a peer can message it; address a worker there as `<machine>/<worker>`.
+
+On the computer that connects, here the PC:
+
+```json
+"machine": "pc",
+"peers": {
+  "desktop": {
+    "ssh": "ntt@192.168.1.21",
+    "identity": "C:/Users/me/.ssh/awm_relay",
+    "awmDir": "/data/ai_worker_manager",
+    "config": "/data/proj/awm.config.json",
+    "workers": ["planner"],
+    "pollSec": 45,
+    "forwardHuman": true
+  }
+}
+```
+
+On the passive computer, here the desktop:
+
+```json
+"machine": "desktop",
+"peers": { "pc": { "passive": true, "workers": ["planner"] } }
+```
+
+- `workers`: the local workers or pools allowed to message that machine and to be messaged by it. The others get "may not message".
+- `ssh`, `identity`, `sshArgs` (extra ssh arguments): how to connect. ssh runs with `BatchMode=yes`, so connect once by hand first to accept the host key.
+- `awmDir` and `config`: where awm and its config are on the other machine. The remote command is `AWM_CONFIG=<config> <awmDir>/bin/awm relay --peer <machine>`. `node` must be on the PATH of a non-interactive SSH session there. Otherwise set `"command"` to the whole remote command.
+- `machine`: this computer's name in the other configs (`as` overrides it for one peer).
+- `pollSec` (default 45) and `timeoutSec` (default 60): a round runs every `pollSec`, and at once when a message for the peer is queued.
+- `forwardHuman`: also bring the other machine's messages for the human into this machine's `awm inbox` (and toast). Answer them with `awm send --to desktop/planner --reply-to <id> "..."`.
+
+Then run `awm sync desktop` on the PC to check the link. Workers see the remote workers and their roles in their system prompt after the first successful round. Any machine may be off at any time. The other machines keep exchanging messages, because nothing passes through a third machine. So link directly every pair of machines whose workers must keep talking while another one is off: a machine can have several peers, connecting to some and passive for others. A machine that is off or asleep only delays delivery: messages wait as `outbound` and go in the next round that works. `awm status` shows each peer's last round, the waiting messages and the last error.
+
+To limit the relay key to the relay, give it a forced command in the passive machine's `~/.ssh/authorized_keys`:
+
+```
+command="AWM_CONFIG=/data/proj/awm.config.json /data/ai_worker_manager/bin/awm relay --peer pc",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty ssh-ed25519 AAAA... awm-relay
 ```
 
 Workers send messages with their `send_message` tool. Detached jobs started by a worker report back with `awm send --to <worker> "..."`. The sender is taken from the worker's environment.

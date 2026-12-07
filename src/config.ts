@@ -9,6 +9,8 @@ export const CLI_PATH = path.join(ROOT, "src", "cli.ts");
 /** Tokens between autoCompactWindow and the point where auto-compaction fires (measured, DESIGN.md §16.4). */
 export const AUTO_COMPACT_BUFFER = 33_000;
 export const RESERVED_NAMES = new Set(["human", "system"]);
+/** Worker, pool and peer names. */
+export const NAME_RE = /^[a-z][a-z0-9_-]*$/i;
 export const DEFAULT_ALLOWED_TOOLS = ["Read", "Edit", "Write", "Glob", "Grep", "Bash"];
 /** Name of the in-process MCP server that gives every worker its send_message tool. */
 export const AWM_SERVER = "awm";
@@ -45,6 +47,37 @@ export interface WorkerConfig {
   sharedWorkdir?: boolean;
   /** Set by loadConfig on pool members: the pool's name, which is also its address. */
   pool?: string;
+}
+
+/**
+ * Another machine running its own awm team (DESIGN.md §17). Exactly one side
+ * connects (over SSH) and runs the relay; the other is `passive`.
+ */
+export interface PeerConfig {
+  /** True on the machine that cannot reach the other: the peer connects here and runs `awm relay`. */
+  passive: boolean;
+  /** Local workers or pools that may message the peer's workers and receive messages from them. */
+  workers: string[];
+  /** Connecting side: SSH destination (user@host). */
+  ssh?: string;
+  /** Connecting side: private key file (ssh -i). */
+  identity?: string;
+  /** Connecting side: extra ssh arguments, e.g. ["-p", "2222"]. */
+  sshArgs?: string[];
+  /** Connecting side: this machine's name in the peer's config (its `peers` key there). Default: `machine`. */
+  as?: string;
+  /** Connecting side: the awm checkout on the peer. */
+  awmDir?: string;
+  /** Connecting side: AWM_CONFIG on the peer. */
+  config?: string;
+  /** Connecting side: the whole remote command; replaces awmDir/config/as. */
+  command?: string;
+  /** Connecting side: seconds between relay rounds. */
+  pollSec: number;
+  /** Connecting side: an ssh call running longer than this is killed. */
+  timeoutSec: number;
+  /** Connecting side: also fetch the peer's messages for its human into this machine's inbox. */
+  forwardHuman: boolean;
 }
 
 export interface Config {
@@ -93,6 +126,10 @@ export interface Config {
   env: Record<string, string>;
   settings: Record<string, unknown>;
   workers: WorkerConfig[];
+  /** This computer's name on other machines (their `peers` key for it); the default for each peer's `as`. */
+  machine?: string;
+  /** Other machines' teams, by peer name (DESIGN.md §17). */
+  peers: Record<string, PeerConfig>;
 }
 
 const DEFAULTS = {
@@ -117,6 +154,7 @@ const DEFAULTS = {
   env: {},
   settings: {},
   workers: [] as WorkerConfig[],
+  peers: {} as Record<string, PeerConfig>,
 };
 
 export function configPath(): string {
@@ -138,7 +176,7 @@ export function loadConfig(file = configPath()): Config {
   c.workers = expandPools(c.workers);
   const names = new Set<string>();
   for (const w of c.workers) {
-    if (!/^[a-z][a-z0-9_-]*$/i.test(w.name)) throw new Error(`invalid worker name: ${w.name}`);
+    if (!NAME_RE.test(w.name)) throw new Error(`invalid worker name: ${w.name}`);
     if (RESERVED_NAMES.has(w.name)) throw new Error(`worker name is reserved: ${w.name}`);
     if (names.has(w.name)) throw new Error(`duplicate worker name: ${w.name}`);
     names.add(w.name);
@@ -156,6 +194,7 @@ export function loadConfig(file = configPath()): Config {
     if (names.has(pool)) throw new Error(`pool name "${pool}" is also a worker name`);
   }
 
+  c.peers = checkPeers(c, base);
   if (typeof c.preempt !== "boolean") throw new Error(`preempt must be true or false, got ${JSON.stringify(c.preempt)}`);
   if (typeof c.notify !== "boolean") throw new Error(`notify must be true or false, got ${JSON.stringify(c.notify)}`);
   if (c.dailyBudgetUsd !== undefined && c.dailyBudgetUsd !== null && !(typeof c.dailyBudgetUsd === "number" && c.dailyBudgetUsd > 0)) {
@@ -212,6 +251,88 @@ export function expandPools(workers: WorkerConfig[]): WorkerConfig[] {
     }
   }
   return out;
+}
+
+/** Validates `peers` and fills in defaults (DESIGN.md §17). */
+function checkPeers(c: Config, base: string): Record<string, PeerConfig> {
+  if (c.machine !== undefined && !(typeof c.machine === "string" && NAME_RE.test(c.machine) && !RESERVED_NAMES.has(c.machine))) {
+    throw new Error(`machine must be a name like "pc" or "desktop", got ${JSON.stringify(c.machine)}`);
+  }
+  const raw: unknown = c.peers ?? {};
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error("peers must be an object: { <peer name>: {...} }");
+  const local = new Set([...c.workers.map((w) => w.name), ...pools(c).keys()]);
+  const out: Record<string, PeerConfig> = {};
+  for (const [name, spec] of Object.entries(raw as Record<string, unknown>)) {
+    const at = `peers.${name}`;
+    if (!NAME_RE.test(name)) throw new Error(`invalid peer name: ${name}`);
+    if (RESERVED_NAMES.has(name)) throw new Error(`peer name is reserved: ${name}`);
+    if (name === c.machine) throw new Error(`peers.${name}: that is this machine's own name ("machine")`);
+    if (!spec || typeof spec !== "object" || Array.isArray(spec)) throw new Error(`${at} must be an object`);
+    const p = spec as Record<string, unknown>;
+    const str = (k: string) => {
+      if (p[k] === undefined || p[k] === null || p[k] === "") return undefined;
+      if (typeof p[k] !== "string") throw new Error(`${at}.${k} must be a string, got ${JSON.stringify(p[k])}`);
+      return p[k] as string;
+    };
+    if (!Array.isArray(p.workers) || !p.workers.length || !p.workers.every((w) => typeof w === "string")) {
+      throw new Error(`${at}.workers must list the local workers or pools that may message ${name}`);
+    }
+    for (const w of p.workers as string[]) if (!local.has(w)) throw new Error(`${at}.workers: unknown worker or pool "${w}"`);
+    if (p.passive !== undefined && typeof p.passive !== "boolean") throw new Error(`${at}.passive must be true or false`);
+    const passive = p.passive === true;
+    const peer: PeerConfig = { passive, workers: [...new Set(p.workers as string[])], pollSec: 45, timeoutSec: 60, forwardHuman: false };
+    if (passive) {
+      for (const k of ["ssh", "command", "awmDir", "config", "as", "identity", "sshArgs", "pollSec", "timeoutSec", "forwardHuman"]) {
+        if (p[k] !== undefined) throw new Error(`${at}.${k}: a passive peer connects to this machine, so it takes only "workers"`);
+      }
+    } else {
+      peer.ssh = str("ssh");
+      if (!peer.ssh || peer.ssh.startsWith("-")) throw new Error(`${at}.ssh must be the SSH destination (user@host), or set "passive": true`);
+      const identity = str("identity");
+      if (identity) peer.identity = identity.startsWith("~") ? identity : path.resolve(base, identity);
+      if (p.sshArgs !== undefined) {
+        if (!Array.isArray(p.sshArgs) || !p.sshArgs.every((a) => typeof a === "string")) throw new Error(`${at}.sshArgs must be an array of strings`);
+        peer.sshArgs = p.sshArgs as string[];
+      }
+      peer.command = str("command");
+      peer.awmDir = str("awmDir");
+      peer.config = str("config");
+      peer.as = str("as") ?? c.machine;
+      if (!peer.command) {
+        if (!peer.awmDir) throw new Error(`${at}: set "awmDir" (the awm checkout on ${name}) or "command"`);
+        if (!peer.as || !NAME_RE.test(peer.as)) {
+          throw new Error(`${at}: set "machine" (this computer's name, its peers key on ${name}) or ${at}.as`);
+        }
+      }
+      for (const k of ["pollSec", "timeoutSec"] as const) {
+        if (p[k] === undefined) continue;
+        if (!(typeof p[k] === "number" && p[k] >= (k === "pollSec" ? 5 : 1))) throw new Error(`${at}.${k} must be a number >= ${k === "pollSec" ? 5 : 1}`);
+        peer[k] = p[k] as number;
+      }
+      if (p.forwardHuman !== undefined && typeof p.forwardHuman !== "boolean") throw new Error(`${at}.forwardHuman must be true or false`);
+      peer.forwardHuman = p.forwardHuman === true;
+    }
+    out[name] = peer;
+  }
+  return out;
+}
+
+/** "desktop/planner" -> { peer: "desktop", name: "planner" }; null for a local address. */
+export function parsePeerAddress(addr: string): { peer: string; name: string } | null {
+  const i = addr.indexOf("/");
+  return i < 0 ? null : { peer: addr.slice(0, i), name: addr.slice(i + 1) };
+}
+
+/** Local addresses a peer's workers may message: the listed workers and pools, and the members of listed pools. */
+export function peerLocalNames(cfg: Pick<Config, "workers">, peer: PeerConfig): Set<string> {
+  const names = new Set(peer.workers);
+  for (const w of cfg.workers) if (w.pool && peer.workers.includes(w.pool)) names.add(w.name);
+  return names;
+}
+
+/** Whether `from` (a local worker or "human") may message the peer's workers. */
+export function mayUsePeer(cfg: Pick<Config, "workers">, peer: PeerConfig, from: string): boolean {
+  return from === "human" || peerLocalNames(cfg, peer).has(from);
 }
 
 /** pool name -> its members, in config order. */

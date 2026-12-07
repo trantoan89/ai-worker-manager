@@ -241,6 +241,7 @@ export class Harness {
       inheritAuthFromUserSettings: false,
       env: {},
       settings: {},
+      peers: {},
       workers: expandPools(
         workers.map((spec) => {
           const [name, count] = spec.split("*");

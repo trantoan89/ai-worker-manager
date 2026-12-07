@@ -40,6 +40,8 @@ AI Worker Manager runs a team of AI workers (Claude sessions) under these limits
 | `DAILY_BUDGET` | none | Spend limit in USD per local day, all workers together (`dailyBudgetUsd`, §14). |
 | `SHUTDOWN_SCRIPT` | none | Command line run before shutdown mode turns the computer off (`shutdownScript`, §15.5). |
 | `SHUTDOWN_SCRIPT_TIMEOUT` | 30 s | The shutdown script is killed after this (`shutdownScriptTimeoutSec`, §15.5). |
+| `MACHINE` | none | This computer's name on peer machines (`machine`, §17). |
+| `PEERS` | none | Other machines' teams this one exchanges messages with, and how (`peers`, §17). |
 
 Validation at startup:
 
@@ -74,14 +76,14 @@ Validation at startup:
 | Field | Notes |
 |---|---|
 | `id` | Unique. |
-| `from` | Worker name, `human`, or `system`. **Set by the manager**, never by the worker. |
-| `to` | Worker name, pool name (§6) or `human`. A pool message gets its member's name when it is assigned. |
+| `from` | Worker name, `human`, `system`, or `<peer>/<name>` for a message from another machine (§17). **Set by the manager**, never by the worker. |
+| `to` | Worker name, pool name (§6), `human`, or `<peer>/<worker>` for a worker on another machine (§17). A pool message gets its member's name when it is assigned. |
 | `time` | Set by the manager when the message is queued. |
 | `body` | Text. |
 | `reply_to` | Optional id of the message being answered. |
 | `thread_id` | Copied from `reply_to`'s thread, or a new id for a new conversation. |
 | `hops` | Number of messages so far in the thread (§10). |
-| `status` | `queued`, `in_flight`, `done` or `failed`. |
+| `status` | `queued`, `in_flight`, `done`, `failed`, `blocked` (§10), or `outbound` (for another machine, waiting for the relay, §17). |
 | `attempts` | Number of delivery attempts. |
 | `pool` | For a message sent to a pool: the pool's name, kept after assignment. |
 
@@ -379,7 +381,7 @@ awm detach planner             # manager: state = CLOSED; queued messages are de
   - In `dontAsk`, anything that would prompt is denied instead of waiting.
   - Never use `bypassPermissions`: `allowed_tools` does not limit it.
   - `BUSY_TIMEOUT` catches anything that still hangs.
-- **A read-only role cannot run ad-hoc code.** A reviewer allowed only `npm test` cannot run `node -e` or a script, and allowing any interpreter (`Bash(node:*)`) would let it run anything, including file writes and `git commit`, in the coder's tree. So a reviewer that needs to run code to check something asks the coder for a test that shows it, then runs that test through `npm test` (pilot finding; see the reviewer in `awm.config.example.json`). A reviewer with full `Bash` in its own worktree is future work (§17).
+- **A read-only role cannot run ad-hoc code.** A reviewer allowed only `npm test` cannot run `node -e` or a script, and allowing any interpreter (`Bash(node:*)`) would let it run anything, including file writes and `git commit`, in the coder's tree. So a reviewer that needs to run code to check something asks the coder for a test that shows it, then runs that test through `npm test` (pilot finding; see the reviewer in `awm.config.example.json`). A reviewer with full `Bash` in its own worktree is future work (§18).
 - **Extra MCP servers per worker** (`mcpServers` on a worker entry, JSON: stdio `command`/`args`/`env`, or `type` `http`/`sse` with `url`). They are passed to the SDK next to the in-process `awm` server, whose name is reserved. Giving a worker a server is the opt-in to its tools, so `mcp__<server>` is added to that worker's allowlist; `disallowedTools` can still deny single tools (`mcp__<server>__<tool>`). Other workers get no such server. Example: a QA worker with a browser (`@playwright/mcp`, headless, isolated profile) for manual testing of a web app.
 - **The notes file is always writable.** A `PreToolUse` hook (`src/hooks.ts`) returns `permissionDecision: "allow"` for `Read`/`Write`/`Edit` of the worker's own notes file, whatever the role's `allowed_tools`. Without it, a read-only role (a reviewer with only `Read`/`Grep`) is denied in `dontAsk` mode and loses its only recovery path (§13). Every other path falls through to the normal rules. Verified by probe t8 (§16.4).
 
@@ -411,7 +413,7 @@ Because of this, a message may be delivered **at least once**. Workers should tr
 ## 14. Observability
 
 - An append-only event log: state changes, deliveries, compactions, closes, failures.
-- `awm status`: each worker's state, inbox size, context tokens, idle time, whether its cache is warm, and today's spend; pool messages waiting for a free member.
+- `awm status`: each worker's state, inbox size, context tokens, idle time, whether its cache is warm, and today's spend; pool messages waiting for a free member. Per peer machine (§17): the last successful round (or contact, for a passive peer), the messages waiting for it, and the failure count and last error.
   - In a color terminal, the context size is colored against the threshold that applies now (T2 while the cache is warm, else T1): green, yellow within 10% below it, red at or over it (the next delivery compacts first). States, non-zero inboxes, the budget and warnings are colored too. Piped output or `NO_COLOR` gives plain text.
 - `awm log <worker|pool|thread>`: message history.
 - `awm cost [-d days]`: spend, turns and output tokens per day and worker.
@@ -496,7 +498,7 @@ Notes:
 
 `awm shutdown-mode on|off` (no argument prints the current setting) turns the computer off when the team has finished: for example, start a long job in the evening and let the machine power off when it is done. The CLI sets or clears `meta.shutdown_mode`, so the daemon picks it up on its next tick. `awm status` shows it while it is on.
 
-- **Done** means: every configured worker is `CLOSED` with no attach/detach request, no session is open, and no queued message is addressed to a worker or a pool. Mail for `human` does not count; it stays in `awm inbox`. So an `ATTACHED` worker, mail held back by the daily budget or an API outage, or mail waiting for a worker's open backoff all keep the computer on.
+- **Done** means: every configured worker is `CLOSED` with no attach/detach request, no session is open, and no queued message is addressed to a worker or a pool, and no message waits for a reachable peer machine this one connects to (§17). Mail for `human` does not count; it stays in `awm inbox`. So an `ATTACHED` worker, mail held back by the daily budget or an API outage, or mail waiting for a worker's open backoff all keep the computer on.
 - **Armed first.** The daemon powers off only when the team becomes done after it saw the team not done while the mode was on (`Manager.shutdownArmed`, in memory). Turning the mode on while everything is already closed, and a daemon start (startup marks every worker `CLOSED`), therefore never power off by themselves; the next work that finishes does.
 - Workers close on the normal schedule (idle past the cache lifetime, §8; a worker over `T1` is compacted and closed slightly earlier, §7), so the power-off comes about `cacheTtlSec` after the last turn.
 - **One-shot.** When it fires, the daemon clears the mode, logs a `shutdown-computer` event, runs the shutdown script if one is configured, and then runs `shutdown.exe /s /t 60`. On Linux it runs `shutdown -h +1` directly as root. Otherwise it tries `sudo -n /usr/sbin/shutdown -h +1` first, which works when a sudoers rule allows exactly that (`ntt ALL=(root) NOPASSWD: /usr/sbin/shutdown -h +1, /usr/sbin/shutdown -c`; `-n` fails at once instead of prompting). If sudo refuses, it runs plain `shutdown -h +1`, which logind allows for a user logged in at the machine but not over SSH or from a service. The human gets a `system` message (and a toast on Windows) saying how to cancel: `shutdown /a` (Linux: `sudo shutdown -c`, or `shutdown -c` as root). If the command fails (every attempt, on Linux), the daemon logs `shutdown-failed` and tells the human, with each attempt's error and, when sudo was tried, the sudoers rule to add; the mode stays off.
@@ -595,9 +597,59 @@ Two claims from the docs research were corrected by these tests:
 - `"auto"` compacts at 967K on Opus 5.5, not about 400K.
 - `backgroundTasks()` does not list running shells (§15.3).
 
-## 17. Future work
+## 17. Peer machines
+
+Teams on several computers, each run by its own `awm` daemon with its own database, can message each other's workers. Only the workers a config lists cross machines (for example the planners); the others stay local. The machines are linked in pairs, and each pair is configured on both sides.
+
+### Links
+
+- The link is SSH, started by **one side** only: the one that can reach the other (for example a Windows PC with no sshd connects to a Linux desktop). It has the peer's `ssh` destination in its config. The other side has `"passive": true` and does nothing on its own; it is reached when the connecting side runs a round.
+  - Rejected: a shared SQLite database over the network, an HTTP listener in awm (a firewall rule and its own auth), and `ssh ... awm send --from human` (the far team would take it as the human's approval).
+- A machine can have several peers, each connecting or passive. `machine` (top level) is this computer's name on the others: the connecting side tells the far side who it is with it (`--peer <machine>`, per peer `as` to override). Peers are not routed through each other: two machines talk only when they are linked directly.
+- **Any machine may be off at any time.** Each link has its own state and its own round, run outside the scheduler tick, so a machine that is off, asleep or hanging in an ssh connect holds up only the mail addressed to it. The links between the other machines go on as usual. Since nothing is relayed through a third machine, no machine is a hub whose shutdown cuts the others off. So link directly every pair of machines that must keep talking while another is off. For example, two Linux desktops link to each other (one connects to the other's sshd), not only to the PC.
+
+### Addresses
+
+- A worker on another machine is `<peer>/<worker>`, for example `desktop/planner`. `send_message`, `awm send --to` and `awm log` take it.
+- The receiving machine always writes the sender as `<its peer name for the sender>/<sender>`. So a machine can speak only for its own workers, and nothing from another machine is ever `human` or `system` here. `pc/human` is the human writing on `pc`; workers are told so.
+- `peers.<p>.workers` lists the local workers or pools that may message `p` and that `p` may message (a listed pool brings its members). Anyone else gets "may not message". The human may always write to a peer's workers.
+- Each round carries the sender's list of reachable workers with their roles (the **directory**, `peers.directory`). With it, sending checks the remote name at once and the system prompt of each allowed worker lists the remote workers with their roles (§9), plus how slow the link may be. Before the first round, any well-formed name is accepted and the far side refuses a wrong one.
+
+### Storage and the relay round
+
+- A message to a peer address is stored here with status `outbound`. It is never in a local inbox.
+- One **round** is one `ssh -T -o BatchMode=yes <dest> <fixed command>` with one JSON request on stdin and one JSON reply on stdout (`src/peers.ts`, protocol version 1). The fixed command is `AWM_CONFIG=<config> <awmDir>/bin/awm relay --peer <machine>` (or `command`). Message text is only ever in the JSON, never on a command line.
+  - Request: `{v, workers, push, ack, human}`: the outbound messages, the ids the previous round fetched, and whether to forward the peer's mail for its human.
+  - The far side (`awm relay`, `serveRelay`), in one transaction: stores each pushed message unless it is already there (by id), refuses the ones it cannot take (recipient not listed, bad sender, an id already used by a different message), and marks acked messages `done`. It replies `{v, workers, accepted, rejected, outbound}`, `outbound` being its messages for us, offered again every round until acked.
+  - The connecting side marks accepted messages `done` and refused ones `failed`, telling each refused message's sender why (a `system` message). It stores the fetched messages unless already there and acks them in the next round, which it runs at once (not a `pollSec` later). Fetched messages it cannot take are acked anyway, so they are not offered forever, and the human is told.
+  - Ids, `thread_id` and `reply_to` cross unchanged, so threads and replies work on both sides. A stored message gets the local arrival time.
+- **Exactly one effect.** A round can break at any point: the far side may have stored the pushed messages while the reply was lost, or the ack may not arrive. Every round repeats what is not confirmed, and both sides store by id once, so nothing is lost or doubled.
+- **Timing.** The daemon of the connecting side starts a round at start, every `pollSec` (default 45 s), and at once when a new message for the peer is queued. A round runs outside the scheduler tick; at most one per peer runs at a time; an ssh call running past `timeoutSec` (default 60 s) is killed. `awm sync [<peer>]` runs a round by hand (two when the first fetched something), also without a daemon; use it to check a new link.
+- **Failures.** A failed round (host down or asleep, ssh refused, bad reply) is retried every `pollSec`. It logs `relay-failed` once, and `relay-ok` when a round works again; `awm status` shows the failure count and the last error. Nothing is lost, and nothing tells the human: the other machine being off for hours is normal.
+- **Loop protection** (§10). `hops` crosses with the message, and each side stores the larger of the sender's count and its own count for that thread + 1. Each side blocks a thread over its `maxHops` and tells its human. A message blocked on the receiving side is still accepted (it was handled), so it is not resent.
+- `forwardHuman` (connecting side): the round also fetches the far side's unread messages for its human (from its workers and its `system`), and the ack marks them read there. They reach this machine's `awm inbox`, printout and toast as from `<peer>/<sender>`. The human answers with `awm send --to <peer>/<worker> --reply-to <id>`. Useful when the far side has no one watching (no desktop notifications on Linux).
+
+### Security
+
+- The passive side's `awm relay` takes the peer name from its command line, never from the request. With a dedicated key, an `authorized_keys` forced command fixes it, and the key can do nothing else:
+
+  ```
+  command="AWM_CONFIG=/data/proj/awm.config.json /data/awm/bin/awm relay --peer pc",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty ssh-ed25519 AAAA... awm-relay
+  ```
+
+  The connecting side's command is then ignored, so `command` / `awmDir` in its config do not matter for that key.
+- The far side checks every message: the recipient must be listed for that peer, the sender a plain name (never `system` towards a worker), the ids well formed, the body non-empty.
+- `BatchMode=yes`: ssh never prompts. Connect once by hand first so the host key is known.
+
+### Shutdown mode (§15.5)
+
+- On the connecting side, outbound mail for a reachable peer is unfinished work: the computer stays on until it is sent. Mail for a peer whose last round failed does not hold it (it goes the next time both are on), nor does mail for a passive peer, which fetches it itself.
+- A round under way delays the power-off until it ends, since it may bring mail, but a round alone never arms shutdown mode (it runs every `pollSec`).
+
+## 18. Future work
 
 - Message priorities.
 - Turn-count time slices for fairness (§6).
 - A reviewer worktree: the coder's diff applied to a separate worktree where a reviewer may run any code without touching the coder's files (§12).
 - Per-thread and per-worker cost budgets (a daily total exists, §14).
+- Routing between peer machines that are not linked directly (§17), for example through a hub.

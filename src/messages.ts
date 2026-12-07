@@ -1,4 +1,4 @@
-import { pools, type Config } from "./config.ts";
+import { mayUsePeer, NAME_RE, parsePeerAddress, pools, RESERVED_NAMES, type Config } from "./config.ts";
 import { newId, type MessageRow, type Store } from "./store.ts";
 
 export type SendResult = { ok: true; id: string } | { ok: false; error: string };
@@ -17,17 +17,75 @@ function replyToError(store: Store, from: string, replyTo: string): string {
   return error;
 }
 
+/** Peer addresses `from` may message: "<peer>/<worker>" for each worker the peer reported (DESIGN.md §17). */
+export function peerAddresses(store: Store, cfg: Config, from: string): string[] {
+  const out: string[] = [];
+  for (const [name, peer] of Object.entries(cfg.peers ?? {})) {
+    if (!mayUsePeer(cfg, peer, from)) continue;
+    for (const d of store.peerDirectory(name) ?? []) out.push(`${name}/${d.name}`);
+  }
+  return out;
+}
+
+/** Why `from` may not send to the peer address `to`, or null. */
+function peerRecipientError(store: Store, cfg: Config, from: string, to: string, addr: { peer: string; name: string }): string | null {
+  const peer = cfg.peers?.[addr.peer];
+  if (!peer) {
+    const known = Object.keys(cfg.peers ?? {});
+    return `unknown recipient "${to}": no machine "${addr.peer}" (${known.length ? `machines: ${known.join(", ")}` : "no other machines are configured"})`;
+  }
+  if (!mayUsePeer(cfg, peer, from)) return `${from} may not message the machine "${addr.peer}" (allowed: ${peer.workers.join(", ")}, human)`;
+  const dir = store.peerDirectory(addr.peer);
+  if (!NAME_RE.test(addr.name) || RESERVED_NAMES.has(addr.name) || (dir && !dir.some((d) => d.name === addr.name))) {
+    const valid = dir ? dir.map((d) => `${addr.peer}/${d.name}`).join(", ") || "(none)" : "(not known yet)";
+    return `unknown recipient "${to}". Workers on ${addr.peer} you may message: ${valid}`;
+  }
+  return null;
+}
+
+/**
+ * Thread over MAX_HOPS (DESIGN.md §10): keep `msg` as blocked and tell the
+ * human. No transaction of its own.
+ */
+export function blockMessage(store: Store, cfg: Config, msg: Omit<MessageRow, "attempts" | "pool">) {
+  store.insertMessage({ ...msg, status: "blocked" });
+  store.insertMessage({
+    id: newId("m"),
+    from_name: "system",
+    to_name: "human",
+    time: Date.now(),
+    body:
+      `Thread ${msg.thread_id} reached ${msg.hops} messages (limit ${cfg.maxHops}). ` +
+      `Message ${msg.id} from ${msg.from_name} to ${msg.to_name} was NOT delivered. ` +
+      `Review with: awm log --thread ${msg.thread_id}`,
+    reply_to: null,
+    thread_id: msg.thread_id,
+    hops: msg.hops,
+    status: "queued",
+  });
+  store.event(msg.from_name, "thread-blocked", `${msg.thread_id} hops=${msg.hops}`);
+}
+
 /**
  * Queue a message (DESIGN.md §4, §9, §10). The caller's identity (`from`) is
- * decided by the caller's process, never by the model.
+ * decided by the caller's process, never by the model. A message to
+ * "<peer>/<worker>" waits as `outbound` for the relay (§17).
  */
 export function sendMessage(
   store: Store,
   cfg: Config,
   m: { from: string; to: string; body: string; replyTo?: string | null },
 ): SendResult {
-  const valid = [...cfg.workers.map((w) => w.name), ...pools(cfg).keys(), "human"];
-  if (!valid.includes(m.to)) return { ok: false, error: `unknown recipient "${m.to}". Valid: ${valid.join(", ")}` };
+  const addr = parsePeerAddress(m.to);
+  if (addr) {
+    const error = peerRecipientError(store, cfg, m.from, m.to, addr);
+    if (error) return { ok: false, error };
+  } else {
+    const valid = [...cfg.workers.map((w) => w.name), ...pools(cfg).keys(), "human"];
+    if (!valid.includes(m.to)) {
+      return { ok: false, error: `unknown recipient "${m.to}". Valid: ${[...valid, ...peerAddresses(store, cfg, m.from)].join(", ")}` };
+    }
+  }
   if (!m.body.trim()) return { ok: false, error: "empty message body" };
 
   return store.tx((): SendResult => {
@@ -52,26 +110,11 @@ export function sendMessage(
       reply_to: m.replyTo ?? null,
       thread_id: threadId,
       hops,
-      status: "queued",
+      status: addr ? "outbound" : "queued",
     };
 
     if (hops > cfg.maxHops && m.to !== "human") {
-      store.insertMessage({ ...msg, status: "blocked" });
-      store.insertMessage({
-        id: newId("m"),
-        from_name: "system",
-        to_name: "human",
-        time: Date.now(),
-        body:
-          `Thread ${threadId} reached ${hops} messages (limit ${cfg.maxHops}). ` +
-          `Message ${msg.id} from ${m.from} to ${m.to} was NOT delivered. ` +
-          `Review with: awm log --thread ${threadId}`,
-        reply_to: null,
-        thread_id: threadId,
-        hops,
-        status: "queued",
-      });
-      store.event(m.from, "thread-blocked", `${threadId} hops=${hops}`);
+      blockMessage(store, cfg, msg);
       return { ok: false, error: `thread ${threadId} exceeded its message budget; the human has been notified` };
     }
 

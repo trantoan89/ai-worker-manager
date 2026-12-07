@@ -4,7 +4,8 @@ import path from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 
 export type WorkerState = "CLOSED" | "STARTING" | "IDLE" | "BUSY" | "COMPACTING" | "CLOSING" | "ATTACHED";
-export type MessageStatus = "queued" | "in_flight" | "done" | "failed" | "blocked";
+/** outbound: addressed to a worker on another machine, waiting for the relay (DESIGN.md §17). */
+export type MessageStatus = "queued" | "in_flight" | "done" | "failed" | "blocked" | "outbound";
 export type WorkerRequest = "attach" | "attach-interrupt" | "detach";
 
 export interface WorkerRow {
@@ -68,6 +69,28 @@ export interface MessageRow {
   /** For a message sent to a pool: the pool's name, kept after to_name is set to the member it was assigned to. */
   pool?: string | null;
 }
+
+/** Relay state of another machine (DESIGN.md §17). */
+export interface PeerRow {
+  name: string;
+  /** JSON DirEntry[]: the peer's workers we may message, as it last reported them. */
+  directory: string | null;
+  /** Last successful relay round (either direction). */
+  last_ok: number | null;
+  last_error: string | null;
+  last_error_time: number | null;
+  /** Failed rounds in a row (connecting side). */
+  failures: number;
+}
+
+/** One worker (or pool) a peer machine lets us message. */
+export interface DirEntry {
+  name: string;
+  role: string;
+}
+
+/** SQL range [lo, hi) of to_name values that start with "<peer>/" ('0' follows '/'), so the index is used. */
+const peerRange = (peer: string): [string, string] => [`${peer}/`, `${peer}0`];
 
 export interface EventRow {
   id: number;
@@ -159,6 +182,14 @@ export class Store {
         context_tokens INTEGER
       );
       CREATE INDEX IF NOT EXISTS usage_time ON usage (time);
+      CREATE TABLE IF NOT EXISTS peers (
+        name TEXT PRIMARY KEY,
+        directory TEXT,
+        last_ok INTEGER,
+        last_error TEXT,
+        last_error_time INTEGER,
+        failures INTEGER NOT NULL DEFAULT 0
+      );
     `);
     // Migrations for databases created by older versions.
     const cols = this.db.prepare("PRAGMA table_info(workers)").all() as unknown as { name: string }[];
@@ -301,6 +332,64 @@ export class Store {
     sql += " ORDER BY time DESC, rowid DESC LIMIT ?";
     args.push(filter.limit);
     return (this.db.prepare(sql).all(...args) as unknown as MessageRow[]).reverse();
+  }
+
+  // ------------------------------------------------------------ peers (DESIGN.md §17)
+
+  /** Messages waiting for the relay to `peer`, oldest first. */
+  outboundTo(peer: string): MessageRow[] {
+    return this.db
+      .prepare("SELECT * FROM messages WHERE to_name >= ? AND to_name < ? AND status = 'outbound' ORDER BY time, rowid")
+      .all(...peerRange(peer)) as unknown as MessageRow[];
+  }
+
+  outboundCount(peer: string): number {
+    const r = this.db
+      .prepare("SELECT COUNT(*) AS n FROM messages WHERE to_name >= ? AND to_name < ? AND status = 'outbound'")
+      .get(...peerRange(peer)) as { n: number };
+    return r.n;
+  }
+
+  /** The peer has the messages: outbound -> `status` (done or failed). No transaction of its own. */
+  settleOutbound(ids: string[], status: "done" | "failed") {
+    const st = this.db.prepare("UPDATE messages SET status = ? WHERE id = ? AND status = 'outbound'");
+    for (const id of ids) st.run(status, id);
+  }
+
+  /**
+   * Passive side: the peer confirmed it stored these messages (outbound to it,
+   * or, with `human`, forwarded messages for the human). No transaction of its own.
+   */
+  ackRelayed(peer: string, ids: string[], human: boolean) {
+    const [lo, hi] = peerRange(peer);
+    const st = this.db.prepare(
+      `UPDATE messages SET status = 'done' WHERE id = ? AND (
+         (status = 'outbound' AND to_name >= ? AND to_name < ?) OR (? AND status = 'queued' AND to_name = 'human'))`,
+    );
+    for (const id of ids) st.run(id, lo, hi, human ? 1 : 0);
+  }
+
+  peer(name: string): PeerRow | undefined {
+    return this.db.prepare("SELECT * FROM peers WHERE name = ?").get(name) as PeerRow | undefined;
+  }
+
+  updatePeer(name: string, patch: Partial<Omit<PeerRow, "name">>) {
+    this.db.prepare("INSERT INTO peers (name) VALUES (?) ON CONFLICT(name) DO NOTHING").run(name);
+    const keys = Object.keys(patch).filter((k) => ["directory", "last_ok", "last_error", "last_error_time", "failures"].includes(k));
+    if (!keys.length) return;
+    const values = keys.map((k) => (patch as Record<string, SQLInputValue>)[k] ?? null);
+    this.db.prepare(`UPDATE peers SET ${keys.map((k) => `${k} = ?`).join(", ")} WHERE name = ?`).run(...values, name);
+  }
+
+  /** The peer's workers as it last reported them; undefined before the first relay round. */
+  peerDirectory(name: string): DirEntry[] | undefined {
+    const d = this.peer(name)?.directory;
+    if (!d) return undefined;
+    try {
+      return JSON.parse(d) as DirEntry[];
+    } catch {
+      return undefined;
+    }
   }
 
   /** Daemon startup: no session survives a restart (except a human's attached one). */
