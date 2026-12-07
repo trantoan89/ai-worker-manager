@@ -74,7 +74,13 @@ scripts/autostart.sh status
 scripts/autostart.sh disable            # graceful stop, then remove the unit (lingering is left on)
 ```
 
-Options: `--config <file>` (default: `AWM_CONFIG`, else `awm.config.json`) and `--name <unit>` (one unit per config). `awm stop` and `systemctl --user stop awm` both stop gracefully, letting running turns finish. After `awm stop` the service stays stopped until the next boot or `systemctl --user start awm`. The daemon's log is `<dataDir>/logs/awm.log`; supervisor errors go to `journalctl --user -u awm`. Desktop notifications are Windows-only. Shutdown mode runs `shutdown -h +1`, which usually needs root.
+Options: `--config <file>` (default: `AWM_CONFIG`, else `awm.config.json`) and `--name <unit>` (one unit per config). `awm stop` and `systemctl --user stop awm` both stop gracefully, letting running turns finish. After `awm stop` the service stays stopped until the next boot or `systemctl --user start awm`. The daemon's log is `<dataDir>/logs/awm.log`; supervisor errors go to `journalctl --user -u awm`. Desktop notifications are Windows-only.
+
+Shutdown mode on Linux runs `sudo -n /usr/sbin/shutdown -h +1` and cancels with `sudo shutdown -c`. If sudo refuses, it falls back to plain `shutdown -h +1`, which works only for a user logged in at the machine. To let the daemon power off over SSH or from the service, allow exactly those two commands without a password:
+
+```sh
+echo "$USER ALL=(root) NOPASSWD: /usr/sbin/shutdown -h +1, /usr/sbin/shutdown -c" | sudo tee /etc/sudoers.d/awm && sudo chmod 440 /etc/sudoers.d/awm && sudo visudo -c
+```
 
 Workers send messages with their `send_message` tool. Detached jobs started by a worker report back with `awm send --to <worker> "..."`. The sender is taken from the worker's environment.
 

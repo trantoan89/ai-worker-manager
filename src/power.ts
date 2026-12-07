@@ -3,6 +3,7 @@
  * the command that turns the computer off.
  */
 import { execFile, spawn, type ChildProcess } from "node:child_process";
+import os from "node:os";
 import path from "node:path";
 
 /** Seconds between the shutdown command and the power-off, long enough to read the toast and cancel. */
@@ -10,26 +11,68 @@ export const SHUTDOWN_DELAY_SEC = 60;
 
 const system32 = (exe: string) => path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", exe);
 
-/** The OS command that powers off after SHUTDOWN_DELAY_SEC, and the one that cancels it. */
-export function shutdownCommand(platform = process.platform): { file: string; args: string[]; cancel: string } {
+/** The sudoers rule that lets a non-root user run the Linux commands below without a password. */
+export const sudoersRule = (user: string) => `${user} ALL=(root) NOPASSWD: /usr/sbin/shutdown -h +1, /usr/sbin/shutdown -c`;
+
+export interface ShutdownCommand {
+  /** Tried in order until one succeeds. */
+  attempts: { file: string; args: string[] }[];
+  /** What the human runs to cancel the countdown. */
+  cancel: string;
+}
+
+/**
+ * The OS commands that power off after SHUTDOWN_DELAY_SEC, and the one that
+ * cancels it. Linux, not root: `sudo -n` with the exact path a sudoers rule
+ * names (sudoersRule; -n fails at once instead of prompting), then plain
+ * `shutdown`, which logind allows for a user logged in at the machine.
+ */
+export function shutdownCommand(platform = process.platform, uid = process.getuid?.()): ShutdownCommand {
   if (platform === "win32") {
     return {
-      file: system32("shutdown.exe"),
-      args: ["/s", "/t", String(SHUTDOWN_DELAY_SEC), "/c", "AI Worker Manager: all workers are done"],
+      attempts: [{ file: system32("shutdown.exe"), args: ["/s", "/t", String(SHUTDOWN_DELAY_SEC), "/c", "AI Worker Manager: all workers are done"] }],
       cancel: "shutdown /a",
     };
   }
-  return { file: "shutdown", args: ["-h", `+${Math.ceil(SHUTDOWN_DELAY_SEC / 60)}`], cancel: "shutdown -c" };
+  const args = ["-h", `+${Math.ceil(SHUTDOWN_DELAY_SEC / 60)}`];
+  if (uid === 0) return { attempts: [{ file: "shutdown", args }], cancel: "shutdown -c" };
+  return {
+    attempts: [
+      { file: "sudo", args: ["-n", "/usr/sbin/shutdown", ...args] },
+      { file: "shutdown", args },
+    ],
+    cancel: "sudo shutdown -c",
+  };
 }
 
-/** Starts the countdown to power-off. Rejects when the command fails. */
-export function shutdownComputer(): Promise<void> {
-  const { file, args } = shutdownCommand();
-  return new Promise((resolve, reject) =>
-    execFile(file, args, { windowsHide: true, timeout: 30_000 }, (err, _out, stderr) =>
-      err ? reject(new Error(`${err.message} ${stderr}`.trim())) : resolve(),
-    ),
+export type RunCommand = (file: string, args: string[]) => Promise<void>;
+
+/** Runs a command; rejects with its error and output. */
+const execCommand: RunCommand = (file, args) =>
+  new Promise((resolve, reject) =>
+    execFile(file, args, { windowsHide: true, timeout: 30_000 }, (err, _out, stderr) => {
+      if (!err) return resolve();
+      // execFile's message already holds stderr when the command ran and failed.
+      const extra = stderr.trim() && !err.message.includes(stderr.trim()) ? ` ${stderr.trim()}` : "";
+      reject(new Error(`${err.message.trim()}${extra}`));
+    }),
   );
+
+/** Starts the countdown to power-off. Rejects when every attempt fails, with each one's error. */
+export async function shutdownComputer(cmd = shutdownCommand(), run: RunCommand = execCommand): Promise<void> {
+  const errors: string[] = [];
+  for (const { file, args } of cmd.attempts) {
+    try {
+      return await run(file, args);
+    } catch (e) {
+      errors.push(String((e as Error)?.message ?? e).replace(/\s*\n\s*/g, " | "));
+    }
+  }
+  const sudo = cmd.attempts.some((a) => a.file === "sudo");
+  const hint = sudo
+    ? `. To allow it, add a sudoers rule (sudo visudo -f /etc/sudoers.d/awm): ${sudoersRule(os.userInfo().username)}`
+    : "";
+  throw new Error(errors.join("; ") + hint);
 }
 
 export interface ScriptResult {

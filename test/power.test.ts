@@ -4,17 +4,59 @@ import os from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { afterEach, beforeEach, describe, test } from "node:test";
-import { runScript, shutdownCommand } from "../src/power.ts";
+import { runScript, shutdownCommand, shutdownComputer, sudoersRule } from "../src/power.ts";
 
 /** A command line that runs `code` in this Node binary (through cmd.exe or /bin/sh). */
 const node = (code: string) => `"${process.execPath}" -e "${code}"`;
 
 test("shutdownCommand: Windows counts down 60 s and can be cancelled; elsewhere one minute", () => {
   const win = shutdownCommand("win32");
-  assert.ok(/System32.shutdown\.exe$/i.test(win.file), win.file);
-  assert.deepEqual(win.args.slice(0, 3), ["/s", "/t", "60"]);
+  assert.equal(win.attempts.length, 1);
+  assert.ok(/System32.shutdown\.exe$/i.test(win.attempts[0].file), win.attempts[0].file);
+  assert.deepEqual(win.attempts[0].args.slice(0, 3), ["/s", "/t", "60"]);
   assert.equal(win.cancel, "shutdown /a");
-  assert.deepEqual(shutdownCommand("linux"), { file: "shutdown", args: ["-h", "+1"], cancel: "shutdown -c" });
+  assert.deepEqual(shutdownCommand("linux", 0), { attempts: [{ file: "shutdown", args: ["-h", "+1"] }], cancel: "shutdown -c" });
+  // Not root: the exact command a sudoers rule allows (sudoersRule), then plain shutdown (logind/polkit).
+  assert.deepEqual(shutdownCommand("linux", 1000), {
+    attempts: [
+      { file: "sudo", args: ["-n", "/usr/sbin/shutdown", "-h", "+1"] },
+      { file: "shutdown", args: ["-h", "+1"] },
+    ],
+    cancel: "sudo shutdown -c",
+  });
+  assert.equal(sudoersRule("ntt"), "ntt ALL=(root) NOPASSWD: /usr/sbin/shutdown -h +1, /usr/sbin/shutdown -c");
+});
+
+describe("shutdownComputer", () => {
+  const linux = shutdownCommand("linux", 1000);
+
+  test("stops at the first command that succeeds", async () => {
+    const ran: string[] = [];
+    await shutdownComputer(linux, async (file) => void ran.push(file));
+    assert.deepEqual(ran, ["sudo"]);
+  });
+
+  test("falls back to plain shutdown when sudo refuses", async () => {
+    const ran: string[] = [];
+    await shutdownComputer(linux, async (file) => {
+      ran.push(file);
+      if (file === "sudo") throw new Error("Command failed: sudo -n /usr/sbin/shutdown -h +1\nsudo: a password is required");
+    });
+    assert.deepEqual(ran, ["sudo", "shutdown"]);
+  });
+
+  test("when every attempt fails: each error on one line, and the sudoers rule to add", async () => {
+    await assert.rejects(
+      shutdownComputer(linux, async (file) => {
+        throw new Error(file === "sudo" ? "Command failed: sudo\nsudo: a password is required" : "Command failed: shutdown\nAccess denied");
+      }),
+      (e: Error) => {
+        assert.match(e.message, /^Command failed: sudo \| sudo: a password is required; Command failed: shutdown \| Access denied\. To allow it/);
+        assert.match(e.message, /NOPASSWD: \/usr\/sbin\/shutdown -h \+1, \/usr\/sbin\/shutdown -c$/);
+        return true;
+      },
+    );
+  });
 });
 
 describe("runScript", () => {
