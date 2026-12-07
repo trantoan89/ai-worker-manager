@@ -356,6 +356,7 @@ total: ${usd(total)}`);
       const w = needWorker(positionals[0]);
       if (!w.session_id) fail(`${w.name} has no session yet (it has never run)`);
       if (w.state === "ATTACHED") return attachInstructions(cfg, w);
+      if (w.request === "reset") fail(`${w.name} has a pending reset: its session is being dropped`);
       if (!daemonAlive(store)) {
         if (w.state !== "CLOSED") fail(`${w.name} is ${w.state} but no daemon is running; start the daemon or wait`);
         store.updateWorker(w.name, { state: "ATTACHED", request: null });
@@ -378,6 +379,22 @@ total: ${usd(total)}`);
         if (!(await waitFor(store, w.name, (x) => x.state !== "ATTACHED", 30_000))) fail("daemon did not respond");
       }
       console.log(`${w.name} detached; queued messages will be delivered by the manager`);
+      return;
+    }
+
+    case "reset": {
+      const w = needWorker(args[0]);
+      if (w.state === "ATTACHED") fail(`${w.name} is attached: detach it first`);
+      if (!daemonAlive(store)) {
+        if (!store.dropSession(w.name)) fail(`${w.name} is ${w.state}${w.request ? ` with a pending ${w.request}` : ""}; try again`);
+        store.event(w.name, "reset", `session ${w.session_id ?? "-"} dropped; the next one starts from the notes file`);
+        console.log(`${w.name}: session ${w.session_id ?? "-"} dropped; its next session starts fresh from its notes file`);
+        return;
+      }
+      if (!store.requestIfFree(w.name, "reset")) fail(`${w.name} has a pending ${store.worker(w.name)?.request ?? "request"} or is attached; try again later`);
+      const done = await waitFor(store, w.name, (x) => x.request !== "reset", 10_000);
+      if (done) console.log(`${w.name}: session ${w.session_id ?? "-"} dropped; its next session starts fresh from its notes file`);
+      else console.log(`${w.name} is ${store.worker(w.name)!.state}: it will be reset when its turn ends (see: awm events ${w.name})`);
       return;
     }
 

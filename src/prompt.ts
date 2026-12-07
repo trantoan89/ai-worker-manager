@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { CLI_PATH, mayUsePeer, pools, type Config, type WorkerConfig } from "./config.ts";
 import type { DirEntry } from "./store.ts";
 
@@ -27,6 +28,22 @@ function peerSection(cfg: Config, w: WorkerConfig, dirs: Map<string, DirEntry[] 
 Address them as "<machine>/<worker>"; their messages to you come from that address. They run on their own machine: they cannot read your files, and you cannot read theirs, so put what they need in the message (or point to something both machines can reach, like a pushed git commit). A message from "<machine>/human" is from the human, written on that machine.
 ${lines.join("\n")}
 `;
+}
+
+const hash = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 16);
+
+/**
+ * Fingerprint of the instructions a session starts with, stored as
+ * `workers.prompt_hash` (DESIGN.md §9): "<own>:<full>". `own` covers what the
+ * human sets for this worker (role, instructions, pool); `full` the whole
+ * appended prompt, with the peer directories left out (they change with every
+ * relay round). The SDK records a session's system prompt on its first request
+ * and resumes with that record, so a later change does not reach a resumed
+ * session by itself.
+ */
+export function promptHash(cfg: Config, w: WorkerConfig): string {
+  const own = hash(JSON.stringify([w.role, w.instructions ?? "", w.pool ?? ""]));
+  return `${own}:${hash(systemPromptAppend(cfg, w))}`;
 }
 
 /** Appended to the Claude Code preset system prompt (DESIGN.md §9). Kept stable so it caches. */

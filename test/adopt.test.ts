@@ -47,6 +47,7 @@ describe("adopt", () => {
     const m = h.send("alice", "hello");
     await h.until(() => h.msg(m).status === "done", "delivered");
     assert.equal(h.session("alice").options.resume, ID);
+    assert.match(h.session("alice").sent[0], /instructions have changed.*You are the worker "alice"/s, "the session never had the worker's instructions");
     assert.equal(h.store.costSince(0), 0.25, "only the new turn is spend");
     assert.ok(h.store.events(10, "alice").some((e) => e.kind === "adopt"));
   });

@@ -14,7 +14,7 @@ import {
 } from "./config.ts";
 import { formatBatch, sendMessage } from "./messages.ts";
 import { createNotifier, type Notifier } from "./notify.ts";
-import { systemPromptAppend } from "./prompt.ts";
+import { promptHash, systemPromptAppend } from "./prompt.ts";
 import { WorkerSession, type SessionFactory, type SessionHooks, type SessionLike } from "./session.ts";
 import { notesFileHook } from "./hooks.ts";
 import { relayRound, sshTransport, type RelayTransport } from "./peers.ts";
@@ -75,6 +75,15 @@ export function accountWideError(res: SDKResultMessage, apiError?: SDKAssistantM
   return null;
 }
 
+/** Whether the worker has written anything to its notes file yet. */
+function notesWritten(file: string): boolean {
+  try {
+    return fs.statSync(file).size > 0;
+  } catch {
+    return false;
+  }
+}
+
 const DEFAULT_DEPS: Omit<ManagerDeps, "notify"> = {
   createSession: (options, hooks) => new WorkerSession(options, hooks),
   log: (line) => console.log(line),
@@ -123,6 +132,8 @@ interface Live {
   interruptedAt: number | null;
   /** Prepended to the next delivery (e.g. "your transcript was lost"). */
   preface?: string;
+  /** promptHash() to store once the first delivery (with its preface) has been sent. */
+  promptHash?: string;
   /** No delivery before this time (backoff after a failed turn). */
   retryAt: number;
   failuresInRow: number;
@@ -635,16 +646,41 @@ export class Manager {
   private open(name: string): boolean {
     const w = this.workerConfig(name);
     const r = this.store.worker(name)!;
+    const notes = w.notes!.replaceAll("\\", "/");
+    const hash = promptHash(this.cfg, w);
+    // The SDK resumes a session with the system prompt it recorded on its first
+    // request, not the one passed now (DESIGN.md §9, §16.4).
+    const own = (h: string | null) => h?.split(":")[0];
     let resume = r.session_id ?? undefined;
     let preface: string | undefined;
     if (resume && !transcriptExists(this.cfg, resume)) {
       this.info(name, "transcript-missing", `session ${resume} cannot be resumed; starting fresh from notes`);
       preface =
         `(Note from AI Worker Manager: your previous conversation could not be restored. ` +
-        `Read your notes file ${w.notes!.replaceAll("\\", "/")} to recover your context before continuing.)`;
+        `Read your notes file ${notes} to recover your context before continuing.)`;
       resume = undefined;
-      this.store.updateWorker(name, { session_id: null, context_tokens: null });
+    } else if (resume && r.prompt_hash && own(r.prompt_hash) !== own(hash)) {
+      this.info(name, "instructions-changed", `session ${resume} was started with other instructions; starting fresh from notes`);
+      preface =
+        `(Note from AI Worker Manager: your instructions have changed, so this is a new conversation; the earlier one was not resumed. ` +
+        `Read your notes file ${notes} to recover your context before continuing. Where your notes disagree with your current instructions, follow the instructions.)`;
+      resume = undefined;
+    } else if (resume && r.prompt_hash && r.prompt_hash !== hash) {
+      // Only the shared parts changed (team, other machines, the manager's own text): keep the conversation.
+      this.info(name, "instructions-updated", `session ${resume} resumed; its new instructions go with the next delivery`);
+      preface =
+        `(Note from AI Worker Manager: your instructions have changed since this conversation started. ` +
+        `The text below replaces them in full.)
+
+${systemPromptAppend(this.cfg, w, this.peerDirs())}
+
+(End of your new instructions.)`;
+    } else if (!resume && notesWritten(w.notes!)) {
+      preface =
+        `(Note from AI Worker Manager: this is a new conversation. ` +
+        `Your notes file ${notes} holds notes from earlier work: read it before continuing.)`;
     }
+    if (r.session_id && !resume) this.store.updateWorker(name, { session_id: null, context_tokens: null });
 
     let session: SessionLike;
     try {
@@ -660,6 +696,7 @@ export class Manager {
       closing: false,
       interruptedAt: null,
       preface,
+      promptHash: hash,
       retryAt: 0,
       failuresInRow: 0,
       // A resumed session's total continues from what its transcript saved (DESIGN.md §14).
@@ -704,6 +741,10 @@ export class Manager {
       if (s.ended || live.closing) throw new Error("session ended before delivery");
       s.send(formatBatch(msgs, live.preface));
       live.preface = undefined;
+      if (live.promptHash) {
+        this.store.updateWorker(name, { prompt_hash: live.promptHash });
+        live.promptHash = undefined;
+      }
       this.info(name, "deliver", `${ids.length} message(s): ${ids.join(",")}`);
     } catch (e) {
       live.compacting = false;
@@ -987,6 +1028,15 @@ export class Manager {
         this.store.updateWorker(r.name, { request: null });
         continue;
       }
+      if (r.request === "reset") {
+        const live = this.live.get(r.name);
+        if (r.state === "ATTACHED") this.store.updateWorker(r.name, { request: null });
+        else if (live && r.state === "IDLE" && !live.inFlight && !live.compacting) await this.closeWorker(r.name, "reset requested");
+        // A busy worker finishes its turn first (no new delivery while a request is pending).
+        const sid = this.store.worker(r.name)?.session_id;
+        if (this.store.dropSession(r.name)) this.info(r.name, "reset", `session ${sid ?? "-"} dropped; the next one starts from the notes file`);
+        continue;
+      }
       // attach / attach-interrupt
       const live = this.live.get(r.name);
       if (!r.session_id && !live?.session.sessionId) {
@@ -1039,6 +1089,11 @@ export class Manager {
     return w;
   }
 
+  /** Each peer machine's directory as last reported, for the system prompt. */
+  private peerDirs() {
+    return new Map(Object.keys(this.cfg.peers).map((p) => [p, this.store.peerDirectory(p)]));
+  }
+
   private options(w: WorkerConfig, resume: string | undefined): Options {
     const { cfg } = this;
     const model = w.model ?? cfg.model;
@@ -1072,7 +1127,10 @@ export class Manager {
       systemPrompt: {
         type: "preset",
         preset: "claude_code",
-        append: systemPromptAppend(cfg, w, new Map(Object.keys(cfg.peers).map((p) => [p, this.store.peerDirectory(p)]))),
+        append: systemPromptAppend(cfg, w, this.peerDirs()),
+        // The default, stated because open() depends on it: the prompt is recorded
+        // on the session's first request and reused on resume until compaction.
+        snapshot: true,
       },
     };
   }

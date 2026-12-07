@@ -52,6 +52,7 @@ bin/awm supervise                         # daemon with crash restarts + rotatin
 | `stop` | sets `meta.stop` |
 | `shutdown-mode on\|off` | sets/clears `meta.shutdown_mode` (DESIGN.md §15.5) |
 | `adopt` | refuses while the daemon runs; sets the worker's `session_id` and `session_cost` |
+| `reset` | sets `workers.request = reset`; without a daemon, clears the session itself (`Store.dropSession`) |
 | `relay --peer <p>` | run by a peer machine over ssh: stores its pushed messages, returns ours (DESIGN.md §17) |
 | `sync [<p>]` | one relay round with a peer, like the daemon's |
 
@@ -100,6 +101,7 @@ Measured with Agent SDK 0.3.337 and Claude Code 2.1.337 on Windows. Details are 
 - A `PreToolUse` hook returning `permissionDecision: "allow"` overrides a `dontAsk` denial for that one call (probe t8).
 - `close()` does **not** kill background shells; they keep running as orphans. Call `stopTask` before closing (`WorkerSession.stopBackgroundTasks`).
 - `session_state_changed` is in the types but was never emitted, so don't depend on it.
+- On resume, the session keeps the system prompt recorded on its first request (`systemPrompt.snapshot`, on by default). A new `append` is ignored until compaction. `open()` compares `workers.prompt_hash` (`promptHash()` in `src/prompt.ts`) with the current value. If the worker's own role, instructions or pool changed, it starts fresh from notes. If only the shared parts changed, it resumes and sends the new text with the first delivery (DESIGN.md §9).
 - Transcript cleanup (`cleanupPeriodDays`) ages files by **mtime** and also runs in SDK sessions. A missing transcript on resume makes the manager start a fresh session seeded from the worker's notes file.
 - A transcript's last `cost-state` record holds the session's `totalCostUSD`; resume continues from it. `awm adopt` (`src/adopt.ts`) reads it to set `workers.session_cost`, so a CLI session taken over by a worker does not count its history as spend.
 - `claude --resume <id>` on an SDK-created session keeps the same session id, both with `-p` and interactively (checked by hand). That is what makes `awm attach`/`detach` work. Spend during an attach shows up in the worker's next manager turn, because `total_cost_usd` continues from the transcript.

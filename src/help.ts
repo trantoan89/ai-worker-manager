@@ -162,6 +162,19 @@ export const COMMANDS: Command[] = [
     args: [["--force", "Replace the session the worker already has."]],
   },
   {
+    name: "reset",
+    group: "Sessions",
+    usage: "awm reset <worker>",
+    summary: "Drop the worker's session: its next one starts fresh from its notes file",
+    about: [
+      "For a worker that should forget its conversation, e.g. after it read a secret. An idle",
+      "worker is closed at once; a busy one when its turn ends (it gets no new mail before).",
+      "The old transcript stays on disk under the Claude config dir: delete it too if it must go.",
+      "A changed role, instructions or pool in the config does this by itself on the next open.",
+    ],
+    notes: ["Refused while the worker is attached or another request for it is pending."],
+  },
+  {
     name: "shutdown-mode",
     group: "Machine",
     usage: "awm shutdown-mode [on|off]",

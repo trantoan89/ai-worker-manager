@@ -65,6 +65,7 @@ Validation at startup:
 | `workdir` | The worker's own git worktree or directory (§12). |
 | `notes_path` | Persistent notes/handoff file the worker maintains (§7). |
 | `session_id` | Used to resume the session after it has been closed. |
+| `prompt_hash` | Fingerprint of the instructions the session was started with or last given (§9). |
 | `state` | `CLOSED`, `STARTING`, `IDLE`, `BUSY`, `COMPACTING`, `CLOSING` or `ATTACHED` (§5). |
 | `last_api_time` | Updated after every main-thread model response, mid-turn too. Subagent responses don't count: they don't warm this session's cache. |
 | `context_tokens` | Updated after every main-thread model response (input + cache writes + cache reads + output, the way Claude Code counts it). At the end of each turn and before each delivery, `getContextUsage()` replaces it. |
@@ -298,7 +299,7 @@ The manager:
 
 ### System prompt template
 
-This is set once per worker and survives compaction; it is **not** repeated in every prompt.
+It is appended to the Claude Code preset (`systemPrompt.append`) and is **not** repeated in every prompt.
 
 ```
 You are <name>. Your role: <role>.
@@ -325,6 +326,26 @@ Rules:
   `awm send --to <name> "..."` when done. Do not leave background shells running.
 - Work only inside <workdir>.
 ```
+
+### When the instructions change
+
+The SDK records a session's system prompt on its first request and sends that record again on every later request and on resume (`systemPrompt.snapshot`, on by default). A different `append` passed when a session is resumed is **ignored** until the session is compacted (§16.4). So after a config change, a resumed worker would keep its old instructions. Tool permissions are not affected: `allowedTools`/`disallowedTools` are process options and apply at once.
+
+The manager therefore stores `promptHash()` (`src/prompt.ts`) in `workers.prompt_hash`: `<own>:<full>`.
+- `own` hashes what the human sets for this worker: `role`, `instructions`, `pool`.
+- `full` hashes the whole appended text. The peer directories (§17) are left out, because they change with relay rounds.
+
+When `open()` would resume a session, it compares the stored value with the current one:
+
+| Stored vs current | What happens | Event |
+|---|---|---|
+| equal, or nothing stored (a database from before this) | resume as usual | – |
+| `own` differs | start a new session; the first delivery says the instructions changed and tells the worker to read its notes file (the same path as a missing transcript, §13) | `instructions-changed` |
+| only `full` differs (team, other machines, the manager's own text) | resume, and put the whole new text before the first delivery, saying that it replaces the old instructions. This keeps the conversation when, for example, a teammate is added. The next compaction makes it the recorded prompt. | `instructions-updated` |
+
+The new value is stored once that first delivery has been sent, so a session that closes before then gets the same treatment at its next open. `awm adopt` (§11) stores `<own>:adopted`: a session the human started never had the worker's instructions, so its first delivery carries them.
+
+Any new session whose notes file is not empty also starts with a pointer to that file. This covers `awm reset` (§11) and a session id cleared by hand.
 
 ## 10. Loop protection
 
@@ -375,6 +396,16 @@ awm detach planner             # manager: state = CLOSED; queued messages are de
 - **Cost base.** The session's earlier spend must not count as awm spend. Claude Code appends a `cost-state` record (`totalCostUSD`) to the transcript and continues the total from it on resume (§14). `adopt` reads the last such record, reading backwards from the end in 1 MB chunks (transcripts can be hundreds of MB), and stores it in `workers.session_cost`. Without one, the base is unknown and the first turn counts the whole earlier spend.
 - `last_api_time` is set to the transcript's mtime, so cache warmth is judged as for any closed worker; `context_tokens` is cleared and measured at the first delivery, which compacts first if the session is over T1/T2 (§7).
 - Refused: a session id that is not a UUID, a missing transcript, a session another worker already has, and replacing the worker's own different session without `--force`.
+
+### Resetting a worker's session
+
+`awm reset <worker>` drops the worker's session, for example after the worker read a secret into its context. Its next session starts fresh, pointed at its notes file (§9).
+
+- With the daemon running, it sets `workers.request = reset`. The daemon closes an idle worker at once. A busy worker finishes its turn first, and gets no new mail while the request is pending. The daemon then clears `session_id`, `context_tokens` and `prompt_hash` (event `reset`).
+- Without a daemon, the CLI clears them itself.
+- Both paths clear them in one statement that also checks the worker is `CLOSED` with no other request, so a daemon cannot open the worker in between (`Store.dropSession`).
+- Refused while the worker is `ATTACHED` or another request is pending. `awm attach` is refused while a reset is pending.
+- The old transcript stays under `<config dir>/projects/`. If its content must go, delete that file too.
 
 ## 12. Workspace and permissions
 
@@ -467,7 +498,7 @@ Notes:
 
 ### 15.2 Manager CLI
 
-`awm start`, `awm supervise`, `awm stop`, `awm send`, `awm status`, `awm cost`, `awm context`, `awm inbox`, `awm log`, `awm events`, `awm attach`, `awm detach`, `awm adopt` (§11), `awm shutdown-mode` (§15.5), `awm sync`/`awm relay` (§17).
+`awm start`, `awm supervise`, `awm stop`, `awm send`, `awm status`, `awm cost`, `awm context`, `awm inbox`, `awm log`, `awm events`, `awm attach`, `awm detach`, `awm adopt`, `awm reset` (§11), `awm shutdown-mode` (§15.5), `awm sync`/`awm relay` (§17).
 
 `awm help` (`src/help.ts`) lists the commands, the environment variables and the config keys with their defaults; it works without a config. `awm help <command>` (or `awm <command> --help`) shows a command's options and defaults, `awm help config` every config key with its default and the value in the current config.
 
@@ -598,6 +629,11 @@ Tested on 2026-12-05 with `probe/sdk-probe.ts` (Agent SDK 0.3.337, Claude Code 2
 | 7 | SDK session → `claude -p --resume <id>` → SDK `resume` again | **Works, and the session id stays the same.** The final SDK turn recalled facts from both the SDK turn and the CLI turn, and all of them are in one transcript file. Interactive `claude --resume` was then checked by hand through `awm attach`/`detach`: the human's turns went into the same transcript file under the same session id, and the manager's next turn recalled a code word given in the interactive session. |
 | 8 | Can a `PreToolUse` hook let a `dontAsk` worker with no `Read`/`Write`/`Edit` allowed write and edit one specific file? | **Yes.** `permissionDecision: "allow"` for the notes path let `Write` and `Edit` succeed; a `Write` to another path in the same turn was still denied. |
 | 9 | What does a turn look like when the API refuses every request? (A local fake API answered 429, 529, 401, or nothing was listening; no real API calls.) | After the SDK's own retries (`api_retry` messages, `CLAUDE_CODE_MAX_RETRIES=2` in the test): a synthetic assistant message with `error` = `rate_limit` (429), `authentication_failed` (401), `server_error` (529, and also connection refused), then a `result` with subtype `success`, `is_error: true`, `terminal_reason: "api_error"`, `api_error_status` = the HTTP status (`null` when the connection was refused), `total_cost_usd: 0`. The session stays open. No `rate_limit_event` was sent (API key). |
+
+Later measurement (2026-12-07, Claude Code 2.1.337, `claude -p` with Haiku):
+- A session started with `--append-system-prompt "The codeword is ALPHA."` and resumed with `--append-system-prompt "The codeword is BETA."` still answered ALPHA.
+- A worker whose `instructions` had been changed in the config reported its old ones after resume.
+- `sdk.d.ts` (0.3.337) documents this as `systemPrompt.snapshot`: on by default, and the recorded prompt is kept until compaction. Recording "is rolling out", and where it is off (Bedrock, Vertex, Foundry) each launch renders the prompt again. §9 handles both cases.
 
 Two claims from the docs research were corrected by these tests:
 - `"auto"` compacts at 967K on Opus 5.5, not about 400K.

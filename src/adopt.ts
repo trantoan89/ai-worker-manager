@@ -5,6 +5,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { claudeConfigDir, type Config } from "./config.ts";
+import { promptHash } from "./prompt.ts";
 import type { Store } from "./store.ts";
 
 const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -118,6 +119,10 @@ export function adoptSession(cfg: Config, store: Store, worker: string, sessionI
     turn_started_at: null,
     request: null,
     bg_tasks: 0,
+    // The session was started without the worker's instructions: its own part
+    // matches (keep the conversation), the rest does not, so the first delivery
+    // carries the full instructions (DESIGN.md §9).
+    prompt_hash: `${promptHash(cfg, wc).split(":")[0]}:adopted`,
   });
   store.event(worker, "adopt", `session ${sessionId}${replaced ? ` (replaces ${replaced})` : ""}, cost so far ${cost == null ? "unknown" : `$${cost.toFixed(2)}`}`);
   return { transcript, cost, replaced };

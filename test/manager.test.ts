@@ -5,6 +5,9 @@ import { answer, Harness, type ApiError, type Behavior, type FakeSession } from 
 import { accountWideError, type ManagerDeps } from "../src/manager.ts";
 import type { ScriptOptions } from "../src/power.ts";
 import type { Config } from "../src/config.ts";
+import { promptHash } from "../src/prompt.ts";
+import fs from "node:fs";
+import path from "node:path";
 
 let h: Harness;
 afterEach(async () => {
@@ -481,6 +484,133 @@ describe("transcripts", () => {
     assert.equal(s.options.resume, undefined);
     assert.match(s.sent[0], /could not be restored.*notes file/s);
     assert.equal(h.events("transcript-missing").length, 1);
+  });
+});
+
+describe("instructions (system prompt recorded by the SDK)", () => {
+  /** alice has a resumable session started with the config's current instructions. */
+  function withSession(hh: Harness, sid = "s-old") {
+    hh.writeTranscript(sid);
+    hh.store.updateWorker("alice", { session_id: sid, prompt_hash: promptHash(hh.cfg, hh.cfg.workers[0]), context_tokens: 30_000 });
+  }
+
+  test("unchanged: resumes with no preface", async () => {
+    h = new Harness();
+    withSession(h);
+    h.start();
+    const a = h.send("alice", "hi");
+    await h.until(() => h.msg(a).status === "done", "done");
+    assert.equal(h.session("alice").options.resume, "s-old");
+    assert.match(h.session("alice").sent[0], /^You have 1 new message/);
+  });
+
+  test("the worker's own instructions changed: starts fresh from the notes file", async () => {
+    h = new Harness();
+    withSession(h);
+    h.cfg.workers[0].instructions = "Use the new test rules.";
+    h.start();
+    const a = h.send("alice", "hi");
+    await h.until(() => h.msg(a).status === "done", "done");
+    const s = h.session("alice");
+    assert.equal(s.options.resume, undefined);
+    assert.match(s.sent[0], /instructions have changed, so this is a new conversation.*notes file/s);
+    assert.equal(h.events("instructions-changed", "alice").length, 1);
+    assert.equal(h.worker("alice").prompt_hash, promptHash(h.cfg, h.cfg.workers[0]));
+    assert.notEqual(h.worker("alice").session_id, "s-old");
+  });
+
+  test("only the shared part changed (team): resumes and sends the new instructions once", async () => {
+    h = new Harness();
+    withSession(h);
+    h.cfg.workers[1].role = "a new role for bob"; // appears in alice's Team section
+    h.start();
+    const a = h.send("alice", "hi");
+    await h.until(() => h.msg(a).status === "done", "done");
+    const s = h.session("alice");
+    assert.equal(s.options.resume, "s-old");
+    assert.match(s.sent[0], /instructions have changed since this conversation started.*- bob: a new role for bob.*End of your new instructions.*You have 1 new message/s);
+    assert.equal(h.events("instructions-updated", "alice").length, 1);
+    assert.equal(h.worker("alice").prompt_hash, promptHash(h.cfg, h.cfg.workers[0]));
+    const b = h.send("alice", "again");
+    await h.until(() => h.msg(b).status === "done", "done again");
+    assert.match(s.sent.at(-1)!, /^You have 1 new message/);
+  });
+
+  test("no hash stored (older database): resumes as before and stores it", async () => {
+    h = new Harness();
+    withSession(h);
+    h.store.updateWorker("alice", { prompt_hash: null });
+    h.start();
+    const a = h.send("alice", "hi");
+    await h.until(() => h.msg(a).status === "done", "done");
+    assert.equal(h.session("alice").options.resume, "s-old");
+    assert.match(h.session("alice").sent[0], /^You have 1 new message/);
+    assert.equal(h.worker("alice").prompt_hash, promptHash(h.cfg, h.cfg.workers[0]));
+  });
+
+  test("a new session is pointed at the notes file only when it has notes", async () => {
+    h = new Harness();
+    const notes = h.cfg.workers[1].notes!;
+    fs.mkdirSync(path.dirname(notes), { recursive: true });
+    fs.writeFileSync(notes, "# bob's notes\n");
+    h.start();
+    const a = h.send("alice", "hi");
+    const b = h.send("bob", "hi");
+    await h.until(() => h.msg(a).status === "done" && h.msg(b).status === "done", "done");
+    assert.match(h.session("alice").sent[0], /^You have 1 new message/);
+    assert.match(h.session("bob").sent[0], /this is a new conversation.*notes file/s);
+  });
+});
+
+describe("awm reset", () => {
+  test("a closed worker: the session is dropped and the next one starts from the notes file", async () => {
+    h = new Harness();
+    h.writeTranscript("s-secret");
+    h.store.updateWorker("alice", { session_id: "s-secret", context_tokens: 30_000 });
+    fs.mkdirSync(path.dirname(h.cfg.workers[0].notes!), { recursive: true });
+    fs.writeFileSync(h.cfg.workers[0].notes!, "notes\n");
+    h.start();
+    assert.ok(h.store.requestIfFree("alice", "reset"));
+    await h.until(() => h.worker("alice").request === null, "reset handled");
+    assert.equal(h.worker("alice").session_id, null);
+    assert.equal(h.worker("alice").context_tokens, null);
+    assert.equal(h.events("reset", "alice").length, 1);
+    const a = h.send("alice", "hi");
+    await h.until(() => h.msg(a).status === "done", "done");
+    assert.equal(h.session("alice").options.resume, undefined);
+    assert.match(h.session("alice").sent[0], /new conversation.*notes file/s);
+  });
+
+  test("a busy worker finishes its turn, gets no new mail, then is closed and reset", async () => {
+    h = new Harness();
+    h.behaviors.set("alice", (s) => s.turn({ delayMs: 150 }));
+    h.start();
+    const a = h.send("alice", "long task");
+    await h.until(() => h.worker("alice").state === "BUSY", "busy");
+    const old = h.session("alice");
+    assert.ok(h.store.requestIfFree("alice", "reset"));
+    const b = h.send("alice", "more");
+    await h.until(() => h.events("reset", "alice").length === 1, "reset");
+    assert.equal(h.msg(a).status, "done");
+    assert.equal(old.sent.length, 1, "the old session got nothing after the request");
+    assert.equal(h.worker("alice").session_id, null);
+    h.behaviors.set("alice", answer);
+    await h.until(() => h.msg(b).status === "done", "delivered to a new session");
+    assert.notEqual(h.session("alice"), old);
+    assert.equal(h.session("alice").options.resume, undefined);
+  });
+
+  test("refused for an attached worker; dropSession only takes a closed worker", async () => {
+    h = new Harness();
+    h.store.updateWorker("alice", { session_id: "s1", state: "ATTACHED" });
+    assert.equal(h.store.requestIfFree("alice", "reset"), false);
+    assert.equal(h.store.dropSession("alice"), false);
+    h.store.updateWorker("alice", { state: "CLOSED", request: "attach" });
+    assert.equal(h.store.requestIfFree("alice", "reset"), false, "another request is pending");
+    assert.equal(h.store.dropSession("alice"), false);
+    h.store.updateWorker("alice", { request: null });
+    assert.equal(h.store.dropSession("alice"), true);
+    assert.equal(h.worker("alice").session_id, null);
   });
 });
 

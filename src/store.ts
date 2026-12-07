@@ -6,7 +6,8 @@ import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 export type WorkerState = "CLOSED" | "STARTING" | "IDLE" | "BUSY" | "COMPACTING" | "CLOSING" | "ATTACHED";
 /** outbound: addressed to a worker on another machine, waiting for the relay (DESIGN.md §17). */
 export type MessageStatus = "queued" | "in_flight" | "done" | "failed" | "blocked" | "outbound";
-export type WorkerRequest = "attach" | "attach-interrupt" | "detach";
+/** reset: drop the session, so the next open starts a new one from the notes file (`awm reset`). */
+export type WorkerRequest = "attach" | "attach-interrupt" | "detach" | "reset";
 
 export interface WorkerRow {
   name: string;
@@ -21,6 +22,11 @@ export interface WorkerRow {
   bg_tasks: number;
   /** Last cumulative total_cost_usd seen for session_id (the SDK's total continues across resume). */
   session_cost: number | null;
+  /**
+   * promptHash() of the instructions session_id was started with or last told
+   * (DESIGN.md §9); null when unknown (a session from before this column).
+   */
+  prompt_hash: string | null;
 }
 
 /** One finished turn (including /compact turns) and what it cost. */
@@ -115,6 +121,7 @@ const WORKER_COLUMNS = new Set([
   "request",
   "bg_tasks",
   "session_cost",
+  "prompt_hash",
 ]);
 
 /** Local midnight of the current day, in ms. */
@@ -194,6 +201,7 @@ export class Store {
     // Migrations for databases created by older versions.
     const cols = this.db.prepare("PRAGMA table_info(workers)").all() as unknown as { name: string }[];
     if (!cols.some((c) => c.name === "session_cost")) this.db.exec("ALTER TABLE workers ADD COLUMN session_cost REAL");
+    if (!cols.some((c) => c.name === "prompt_hash")) this.db.exec("ALTER TABLE workers ADD COLUMN prompt_hash TEXT");
     const mcols = this.db.prepare("PRAGMA table_info(messages)").all() as unknown as { name: string }[];
     if (!mcols.some((c) => c.name === "pool")) this.db.exec("ALTER TABLE messages ADD COLUMN pool TEXT");
     const ucols = this.db.prepare("PRAGMA table_info(usage)").all() as unknown as { name: string }[];
@@ -234,6 +242,28 @@ export class Store {
     if (!keys.length) return;
     const values = keys.map((k) => (patch as Record<string, SQLInputValue>)[k] ?? null);
     this.db.prepare(`UPDATE workers SET ${keys.map((k) => `${k} = ?`).join(", ")} WHERE name = ?`).run(...values, name);
+  }
+
+  /**
+   * Forgets a closed worker's session: its next open starts a new one. Only
+   * when the worker is CLOSED with no request pending, checked in the same
+   * statement, so a daemon cannot open it in between. Returns whether it did.
+   */
+  dropSession(name: string): boolean {
+    const r = this.db
+      .prepare(
+        "UPDATE workers SET session_id = NULL, context_tokens = NULL, prompt_hash = NULL, request = NULL WHERE name = ? AND state = 'CLOSED' AND (request IS NULL OR request = 'reset')",
+      )
+      .run(name);
+    return Number(r.changes) === 1;
+  }
+
+  /** Sets `request` if the worker is not attached and has no other request pending. Returns whether it did. */
+  requestIfFree(name: string, request: WorkerRequest): boolean {
+    const r = this.db
+      .prepare("UPDATE workers SET request = ? WHERE name = ? AND state != 'ATTACHED' AND (request IS NULL OR request = ?)")
+      .run(request, name, request);
+    return Number(r.changes) === 1;
   }
 
   // ------------------------------------------------------------ messages
