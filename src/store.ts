@@ -319,6 +319,12 @@ export class Store {
       .all(to, after) as unknown as MessageRow[];
   }
 
+  /** How many messages `from` has sent since `since` (ms), whatever their status. */
+  sentSince(from: string, since: number): number {
+    const r = this.db.prepare("SELECT COUNT(*) AS n FROM messages WHERE from_name = ? AND time >= ?").get(from, since) as { n: number };
+    return r.n;
+  }
+
   log(filter: { worker?: string; thread?: string; limit: number }): MessageRow[] {
     let sql = "SELECT * FROM messages";
     const args: SQLInputValue[] = [];

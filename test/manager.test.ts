@@ -85,6 +85,46 @@ describe("delivery", () => {
   });
 });
 
+describe("answers left in the final text", () => {
+  test("a turn that answers the human without send_message has its final text forwarded as the reply", async () => {
+    h = new Harness();
+    h.behaviors.set("alice", (s) => s.turn({ text: "The list is in phases.md." }));
+    h.start();
+    const q = h.send("alice", "where is the list?");
+    await h.until(() => h.humanInbox().length === 1, "forwarded reply reaches human");
+    const [r] = h.humanInbox();
+    assert.equal(r.from_name, "alice");
+    assert.equal(r.reply_to, q);
+    assert.equal(r.thread_id, h.msg(q).thread_id);
+    assert.match(r.body, /without calling send_message/);
+    assert.match(r.body, /The list is in phases\.md\.$/);
+    assert.equal(h.events("auto-reply", "alice").length, 1);
+  });
+
+  test("no forward when the worker sent any message during the turn, or the mail was from a worker", async () => {
+    h = new Harness();
+    h.behaviors.set("alice", (s) => s.turn({ text: "Passed it to bob.", during: () => s.sendMessage("bob", "please do X") }));
+    h.behaviors.set("bob", (s) => s.turn({ text: "Done X." }));
+    h.start();
+    const q = h.send("alice", "do X");
+    await h.until(() => h.store.log({ worker: "bob", limit: 10 }).some((m) => m.to_name === "bob" && m.status === "done"), "bob done");
+    await h.until(() => h.msg(q).status === "done", "alice done");
+    await sleep(50);
+    assert.equal(h.humanInbox().length, 0);
+    assert.equal(h.events("auto-reply").length, 0);
+  });
+
+  test("a turn with neither a message nor final text is only logged", async () => {
+    h = new Harness();
+    h.behaviors.set("alice", (s) => s.turn({ text: "  " }));
+    h.start();
+    const q = h.send("alice", "hello");
+    await h.until(() => h.msg(q).status === "done", "done");
+    await h.until(() => h.events("no-reply", "alice").length === 1, "no-reply logged");
+    assert.equal(h.humanInbox().length, 0);
+  });
+});
+
 describe("slots and preemption", () => {
   test("M=1: the idle worker is closed to make room, and resumed later", async () => {
     h = new Harness({ maxOpen: 1, preempt: true }).start();

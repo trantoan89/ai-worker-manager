@@ -109,7 +109,7 @@ export class FakeSession implements SessionLike {
   // ---- scripting helpers
 
   /** A whole turn: init now, result after `delayMs`. `during` runs mid-turn (e.g. tool calls). */
-  turn(opts: { subtype?: ResultSubtype; delayMs?: number; during?: () => void; apiError?: ApiError } = {}) {
+  turn(opts: { subtype?: ResultSubtype; delayMs?: number; during?: () => void; apiError?: ApiError; text?: string } = {}) {
     if (this.ended) return;
     this.hooks.onTurnStart();
     opts.during?.();
@@ -120,7 +120,7 @@ export class FakeSession implements SessionLike {
         this.lastApiTime = Date.now();
         this.tokens += 1_000;
       }
-      this.result(opts.subtype ?? "success", opts.apiError);
+      this.result(opts.subtype ?? "success", opts.apiError, opts.text);
     }, opts.delayMs ?? 5);
   }
 
@@ -162,7 +162,7 @@ export class FakeSession implements SessionLike {
    * is_error, terminal_reason "api_error" and the HTTP status, after a
    * synthetic assistant message carrying the error label.
    */
-  private result(subtype: ResultSubtype, apiError?: ApiError) {
+  private result(subtype: ResultSubtype, apiError?: ApiError, text?: string) {
     this.h.tokensBySession.set(this.sessionId!, this.tokens);
     this.cost += this.h.turnCost;
     this.h.costBySession.set(this.sessionId!, this.cost);
@@ -171,6 +171,7 @@ export class FakeSession implements SessionLike {
       subtype,
       is_error: subtype !== "success",
       session_id: this.sessionId,
+      ...(text !== undefined ? { result: text } : {}),
       ...(apiError
         ? { is_error: true, terminal_reason: "api_error", api_error_status: apiError.status, result: `API Error: ${apiError.error}` }
         : {}),

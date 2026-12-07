@@ -12,7 +12,7 @@ import {
   type Config,
   type WorkerConfig,
 } from "./config.ts";
-import { formatBatch } from "./messages.ts";
+import { formatBatch, sendMessage } from "./messages.ts";
 import { createNotifier, type Notifier } from "./notify.ts";
 import { systemPromptAppend } from "./prompt.ts";
 import { WorkerSession, type SessionFactory, type SessionHooks, type SessionLike } from "./session.ts";
@@ -116,6 +116,8 @@ interface PowerOff {
 interface Live {
   session: SessionLike;
   inFlight: string[] | null;
+  /** When the in-flight batch was claimed: messages the worker sent since then answer it. */
+  deliveredAt?: number;
   compacting: boolean;
   closing: boolean;
   interruptedAt: number | null;
@@ -679,6 +681,7 @@ export class Manager {
 
     // Claim synchronously, before the first await.
     live.inFlight = ids;
+    live.deliveredAt = Date.now();
     live.lastOutage = null;
     if (this.outage) this.outage.lastProbe = name;
     this.store.markInFlight(ids);
@@ -804,6 +807,27 @@ export class Manager {
     this.info(name, "turn-failed", `${error ?? "error"}; requeued ${ids.length - failed.length}, failed ${failed.length}`);
   }
 
+  /**
+   * A worker sometimes answers the human in its final text instead of with
+   * send_message, and nobody sees that text (DESIGN.md §11). When a successful
+   * turn handled mail from the human (here or `<peer>/human`) and the worker sent
+   * nothing at all since the batch was claimed, its final text goes to the human
+   * as its reply. A turn that sent anything (e.g. passed the work on) is left alone.
+   */
+  private checkHumanReply(name: string, ids: string[], since: number, text: string) {
+    const fromHuman = this.store.messages(ids).filter((m) => m.from_name === "human" || m.from_name.endsWith("/human"));
+    if (!fromHuman.length || this.store.sentSince(name, since) > 0) return;
+    const last = fromHuman.at(-1)!;
+    if (!text.trim()) {
+      this.info(name, "no-reply", `turn ended without a message or final text; human message(s) ${fromHuman.map((m) => m.id).join(",")}`);
+      return;
+    }
+    const body =
+      `(Forwarded by AI Worker Manager: ${name} ended its turn without calling send_message. This is the final text of that turn.)\n\n` + text.trim();
+    const r = sendMessage(this.store, this.cfg, { from: name, to: "human", body, replyTo: last.id });
+    this.info(name, "auto-reply", r.ok ? `final text forwarded to human as ${r.id} (reply_to=${last.id})` : `could not forward the final text: ${r.error}`);
+  }
+
   private async closeWorker(name: string, reason: string) {
     const live = this.live.get(name);
     if (!live || live.closing) return;
@@ -874,8 +898,11 @@ export class Manager {
         else if (ok) this.endOutage(name);
         if (live.compacting) return; // deliver() awaits the compaction result itself
         const why = ok ? undefined : "result" in res && res.result ? `${res.subtype}: ${res.result.slice(0, 200)}` : res.subtype;
-        if (live.inFlight) this.finishDelivery(name, ok, why, outage ?? undefined);
-        else this.info(name, "self-turn-done", res.subtype);
+        const batch = live.inFlight;
+        if (batch) {
+          this.finishDelivery(name, ok, why, outage ?? undefined);
+          if (ok) this.checkHumanReply(name, batch, live.deliveredAt ?? 0, "result" in res ? res.result : "");
+        } else this.info(name, "self-turn-done", res.subtype);
         live.interruptedAt = null;
         this.store.updateWorker(name, {
           state: live.closing ? "CLOSING" : "IDLE",

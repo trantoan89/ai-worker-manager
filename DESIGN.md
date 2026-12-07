@@ -312,6 +312,8 @@ Other workers you can message:
 Rules:
 - To ask or tell another worker something, call send_message(to, body, reply_to?).
   Do not wait or poll for an answer: end your turn. Replies arrive as new messages.
+- Nobody reads your text outside tool calls: every answer, even a one-line
+  reply to a quick question, goes through send_message.
 - You cannot ask questions interactively (AskUserQuestion is unavailable).
   To ask the human anything, send_message(to="human", ...) and end your turn.
 - Answer a message by sending a reply with reply_to set to its id.
@@ -343,6 +345,7 @@ Rules:
   - A slot is freed exactly once: when the process closes or errors, when spawn throws, or after our own 30 s timer, which tries to kill the process and frees the slot even if the kill fails or the process ignores it.
   - Fire-and-forget: the scheduler never waits for it, and a failure (spawn error, non-zero exit, timeout) is logged as one line and otherwise ignored.
 - The human starts work by sending a message to a worker, for example `awm send --to planner "..."`.
+- **Answers left in the final text.** A worker sometimes answers a quick question in its turn's final text instead of with `send_message`, and that text reaches no one (seen 2026-12-07: a Sonnet planner answered "where is your todo list?" that way). The prompt says so (§9), and as a safety net (`Manager.checkHumanReply`): when a successful turn handled mail from `human` or `<peer>/human` and the worker sent no message at all since the batch was claimed, the manager sends the turn's final text (`result`) to `human` from that worker, `reply_to` the last human message of the batch, prefixed with a note that it was forwarded, and logs `auto-reply`. With no final text it only logs `no-reply`. A turn that sent anything (passed the work on, answered someone) is left alone, and mail only from workers is never forwarded: a worker often rightly ends a turn without answering them (a "job finished" wake-up).
 - Messages from the human are delivered like any others, with `from = human`.
 
 ### Talking to a worker directly (attach/detach)

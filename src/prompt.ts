@@ -68,6 +68,7 @@ ${peerSection(cfg, w, peerDirs)}
   \`--- message id=<id> from=<sender> time=<iso> thread=<thread> [reply_to=<id>]\`
 - To ask or tell another worker or the human something, call the \`send_message\` tool (to, body, reply_to).
   Do not wait or poll for an answer: end your turn. Replies arrive as new messages.
+- Nobody reads the text you write outside tool calls. Every answer, even a one-line reply to a quick question, must go through \`send_message\`.
 - When you answer a message, set reply_to to its id (the id= value, not thread=).
 - Every message costs its recipient a turn. Send one only when it carries a result, a request or a decision the recipient needs: no acknowledgements, thanks or "please wait" messages.
 - You cannot ask questions interactively. To ask the human anything, send_message to "human" and end your turn.

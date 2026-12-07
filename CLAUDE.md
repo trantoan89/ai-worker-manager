@@ -73,6 +73,7 @@ The daemon writes `meta.heartbeat` every tick. The CLI treats a heartbeat older 
 - Each turn starts with a `system/init` stream message and ends with a `result`.
 - An `init` arriving while the worker is `IDLE` with nothing in flight is a **self-started turn**: a background shell finished and woke the session. Mark the worker `BUSY`.
 - Compaction is sent as a `/compact` prompt. While `live.compacting` is true, `onResult` only records its cost, because `deliver()` or `compactIdle()` awaits the result via `nextResult()` (shared in `Manager.compact`).
+- A successful turn that handled mail from the human but sent no message has its final text forwarded to `human` as the reply (`checkHumanReply`, `auto-reply` event; DESIGN.md §11).
 - Account-wide API failures (`accountWideError`: rate limit, auth, overloaded, unreachable) pause all deliveries instead of using up the messages' retries (`enterOutage`/`endOutage`, DESIGN.md §13). The error label comes from the turn's synthetic assistant message and reaches `onResult` as `apiError`.
 - Cost: every result adds a `usage` row (`Manager.recordUsage`) with the turn's kind; the context size at the turn's end is filled in a moment later (`setUsageContext`) and is what `awm context` (`src/context-report.ts`) reports. `total_cost_usd` is a running total per session that continues across resume, so the turn's cost is the increase over `live.costBase`, which starts from `workers.session_cost` on resume.
 
