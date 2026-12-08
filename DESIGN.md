@@ -332,7 +332,7 @@ Rules:
 The SDK records a session's system prompt on its first request and sends that record again on every later request and on resume (`systemPrompt.snapshot`, on by default). A different `append` passed when a session is resumed is **ignored** until the session is compacted (§16.4). So after a config change, a resumed worker would keep its old instructions. Tool permissions are not affected: `allowedTools`/`disallowedTools` are process options and apply at once.
 
 The manager therefore stores `promptHash()` (`src/prompt.ts`) in `workers.prompt_hash`: `<own>:<full>`.
-- `own` hashes what the human sets for this worker: `role`, `instructions`, `pool`.
+- `own` hashes what the human sets for this worker: `role`, `instructions`, `pool`. With `instructionsFile`, `instructions` is that file's text (read when the config is loaded, line endings normalized), so editing the file counts as changing the instructions.
 - `full` hashes the whole appended text. The peer directories (§17) are left out, because they change with relay rounds.
 
 When `open()` would resume a session, it compares the stored value with the current one:

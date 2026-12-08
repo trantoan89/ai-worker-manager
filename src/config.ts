@@ -28,6 +28,11 @@ export interface WorkerConfig {
   effort?: Effort;
   /** Extra role instructions appended to the system prompt. */
   instructions?: string;
+  /**
+   * A text/Markdown file holding the instructions, relative to the config file;
+   * loadConfig reads it into `instructions`. Not together with `instructions`.
+   */
+  instructionsFile?: string;
   allowedTools?: string[];
   disallowedTools?: string[];
   /**
@@ -190,6 +195,7 @@ export function loadConfig(file = configPath()): Config {
     }
     w.workdir = path.resolve(base, w.workdir);
     w.notes = path.resolve(base, w.notes ?? path.join(c.dataDir, "notes", `${w.name}.md`));
+    readInstructionsFile(w, base);
   }
   for (const pool of pools(c).keys()) {
     if (RESERVED_NAMES.has(pool)) throw new Error(`pool name is reserved: ${pool}`);
@@ -253,6 +259,31 @@ export function expandPools(workers: WorkerConfig[]): WorkerConfig[] {
     }
   }
   return out;
+}
+
+/**
+ * Puts the text of `instructionsFile` (relative to the config file) in
+ * `instructions`, so the prompt and its hash (DESIGN.md §9) see the file's
+ * content: an edited file counts as changed instructions at the next start.
+ */
+function readInstructionsFile(w: WorkerConfig, base: string): void {
+  if (w.instructionsFile === undefined || w.instructionsFile === null || w.instructionsFile === "") {
+    delete w.instructionsFile;
+    return;
+  }
+  if (typeof w.instructionsFile !== "string") throw new Error(`${w.name}: instructionsFile must be a path, got ${JSON.stringify(w.instructionsFile)}`);
+  if (w.instructions) throw new Error(`${w.name}: set either instructions or instructionsFile, not both`);
+  const file = path.resolve(base, w.instructionsFile);
+  let text: string;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch (e) {
+    throw new Error(`${w.name}: cannot read instructionsFile ${file}: ${(e as NodeJS.ErrnoException).code ?? (e as Error).message}`);
+  }
+  w.instructionsFile = file;
+  const trimmed = text.replace(/^﻿/, "").replace(/\r\n/g, "\n").trim();
+  if (trimmed) w.instructions = trimmed;
+  else delete w.instructions;
 }
 
 /** Validates `peers` and fills in defaults (DESIGN.md §17). */

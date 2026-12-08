@@ -319,6 +319,7 @@ const WORKER_KEYS: Row[] = [
   ["workdir", "Required. Its working directory, relative to the config file."],
   ["model, effort", "Override the top-level model / effort."],
   ["instructions", "Extra role instructions appended to the system prompt."],
+  ["instructionsFile", "Or: a text/Markdown file with the instructions, relative to the config file.\nRead at start: restart the daemon after editing it."],
   ["allowedTools", `Tools it may use; anything else is denied. Default: ${DEFAULT_ALLOWED_TOOLS.join(", ")}.`],
   ["disallowedTools", 'Denied even if allowed, e.g. "Bash(git push:*)".'],
   ["mcpServers", "Extra MCP servers, as in .mcp.json; their tools are allowed."],
