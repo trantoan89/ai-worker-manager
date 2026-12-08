@@ -128,6 +128,8 @@ interface Live {
   /** When the in-flight batch was claimed: messages the worker sent since then answer it. */
   deliveredAt?: number;
   compacting: boolean;
+  /** The SDK reported it is compacting (workers.compacting_since is set). */
+  sdkCompacting?: boolean;
   closing: boolean;
   interruptedAt: number | null;
   /** Prepended to the next delivery (e.g. "your transcript was lost"). */
@@ -705,7 +707,7 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
       costBase: resume ? (r.session_cost ?? 0) : 0,
       lastOutage: null,
     });
-    this.store.updateWorker(name, { state: "IDLE", idle_since: Date.now(), bg_tasks: 0 });
+    this.store.updateWorker(name, { state: "IDLE", idle_since: Date.now(), bg_tasks: 0, compacting_since: null });
     this.info(name, "open", resume ? `resume ${resume}` : "new session");
     return true;
   }
@@ -818,6 +820,13 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
     this.kick();
   }
 
+  /** `awm status` shows "(compacting)" while the SDK compacts, e.g. an auto-compaction mid-turn. */
+  private setCompacting(name: string, live: Live, on: boolean) {
+    if (!!live.sdkCompacting === on) return; // the SDK repeats "compacting" every 30 s
+    live.sdkCompacting = on;
+    this.store.updateWorker(name, { compacting_since: on ? Date.now() : null });
+  }
+
   /** Complete or requeue the in-flight batch of an open worker. */
   private finishDelivery(name: string, ok: boolean, error?: string, outage?: string) {
     const live = this.live.get(name);
@@ -889,7 +898,7 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
     s.close();
     if (live.inFlight) this.finishDelivery(name, false, `closed: ${reason}`);
     this.live.delete(name);
-    this.store.updateWorker(name, { state: "CLOSED", bg_tasks: 0, turn_started_at: null });
+    this.store.updateWorker(name, { state: "CLOSED", bg_tasks: 0, turn_started_at: null, compacting_since: null });
     this.info(name, "close", reason);
   }
 
@@ -924,6 +933,7 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
       onResult: (res: SDKResultMessage, apiError?: SDKAssistantMessageError) => {
         const live = this.live.get(name);
         if (!live) return;
+        this.setCompacting(name, live, false);
         const kind: TurnKind = live.compacting ? "compact" : live.autoCompact ? "auto-compact" : live.inFlight ? "turn" : "self";
         const usageId = this.recordUsage(name, live, res, kind, live.compacting ? undefined : live.autoCompact);
         live.autoCompact = undefined; // every turn costs, /compact turns included
@@ -978,6 +988,10 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
           this.store.updateWorker(name, { context_tokens: postTokens });
         }
       },
+      onCompacting: (on: boolean) => {
+        const live = this.live.get(name);
+        if (live && !live.closing) this.setCompacting(name, live, on);
+      },
       onBackgroundTasks: (count: number) => {
         this.store.updateWorker(name, { bg_tasks: count });
       },
@@ -992,6 +1006,7 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
           state: "CLOSED",
           bg_tasks: 0,
           turn_started_at: null,
+          compacting_since: null,
           session_id: live.session.sessionId ?? r?.session_id ?? null,
           last_api_time: live.session.lastApiTime ?? r?.last_api_time ?? null,
         });

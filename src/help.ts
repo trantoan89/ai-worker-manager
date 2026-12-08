@@ -62,9 +62,10 @@ export const COMMANDS: Command[] = [
     usage: "awm status",
     summary: "Daemon, workers, inboxes, context, cache, spend, peers",
     about: [
-      "One row per worker: STATE, INBOX (queued messages), CONTEXT (colored against T2 while the",
-      "cache is warm, else T1), LAST API call, CACHE warm/cold, BG (background tasks), TODAY's spend",
-      "and SESSION id. Then pool mail, spend against dailyBudgetUsd, shutdown mode, peers, and API outages.",
+      "One row per worker: STATE (\"BUSY (compacting)\" while the SDK compacts, e.g. an auto-compaction",
+      "mid-turn), INBOX (queued messages), CONTEXT (colored against T2 while the cache is warm, else T1),",
+      "LAST API call, CACHE warm/cold, BG (background tasks), TODAY's spend and SESSION id. Then pool mail,",
+      "spend against dailyBudgetUsd, shutdown mode, peers, and API outages.",
     ],
   },
   {

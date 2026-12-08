@@ -53,6 +53,12 @@ export interface SessionHooks {
   onApiCall(tokens: number | undefined): void;
   /** `postTokens`: the context size after compacting, when the SDK reports it. */
   onCompact(trigger: "manual" | "auto", preTokens: number, postTokens?: number): void;
+  /**
+   * The SDK started (true) or stopped (false) compacting: system/status
+   * "compacting", repeated every 30 s while it lasts, then another status;
+   * the compact_boundary and the turn's result also end it.
+   */
+  onCompacting(on: boolean): void;
   onBackgroundTasks(count: number): void;
   /** The stream ended. `closing` is true when close() was called. */
   onEnded(closing: boolean, error: unknown): void;
@@ -119,9 +125,12 @@ export class WorkerSession implements SessionLike {
           } else if (m.subtype === "background_tasks_changed") {
             this.bgTasks = m.tasks.filter((t) => !t.ambient).map((t) => ({ task_id: t.task_id, description: t.description }));
             this.hooks.onBackgroundTasks(this.bgTasks.length);
+          } else if (m.subtype === "status") {
+            this.hooks.onCompacting(m.status === "compacting");
           } else if (m.subtype === "compact_boundary") {
             const post = m.compact_metadata.post_tokens;
             if (post !== undefined) this.lastUsageTokens = post;
+            this.hooks.onCompacting(false);
             this.hooks.onCompact(m.compact_metadata.trigger, m.compact_metadata.pre_tokens, post);
           }
         } else if (m.type === "rate_limit_event") {

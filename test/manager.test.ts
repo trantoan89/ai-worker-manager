@@ -6,6 +6,7 @@ import { accountWideError, type ManagerDeps } from "../src/manager.ts";
 import type { ScriptOptions } from "../src/power.ts";
 import type { Config } from "../src/config.ts";
 import { promptHash } from "../src/prompt.ts";
+import { stateLabel } from "../src/format.ts";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -65,6 +66,20 @@ describe("delivery", () => {
     assert.equal(h.worker("alice").last_api_time, h.session("alice").lastApiTime);
     await h.until(() => h.msg(a).status === "done", "done");
     await h.until(() => h.worker("alice").context_tokens === 36_000, "turn-end context written");
+  });
+
+  test("an SDK compaction mid-turn shows as BUSY (compacting) until it ends", async () => {
+    h = new Harness();
+    h.behaviors.set("alice", (s) => s.turn({ delayMs: 300, during: () => s.compacting() }));
+    h.start();
+    const a = h.send("alice", "hello");
+    await h.until(() => !!h.worker("alice").compacting_since, "compacting written mid-turn");
+    assert.equal(stateLabel(h.worker("alice")), "BUSY (compacting)");
+    await h.until(() => h.msg(a).status === "done", "done");
+    assert.equal(h.worker("alice").compacting_since, null, "the result ends it");
+    assert.equal(stateLabel(h.worker("alice")), "IDLE");
+    assert.equal(stateLabel({ state: "COMPACTING", request: null, compacting_since: 1 }), "COMPACTING");
+    assert.equal(stateLabel({ state: "BUSY", request: "detach", compacting_since: 1 }), "BUSY (compacting, detach)");
   });
 
   test("a worker's send_message reaches the other worker, and replies keep the thread", async () => {

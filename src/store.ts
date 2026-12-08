@@ -27,6 +27,12 @@ export interface WorkerRow {
    * (DESIGN.md §9); null when unknown (a session from before this column).
    */
   prompt_hash: string | null;
+  /**
+   * When the SDK reported it started compacting this session (system/status
+   * "compacting"), mid-turn or by itself; null otherwise. The manager's own
+   * /compact also shows as state COMPACTING.
+   */
+  compacting_since: number | null;
 }
 
 /** One finished turn (including /compact turns) and what it cost. */
@@ -131,6 +137,7 @@ const WORKER_COLUMNS = new Set([
   "bg_tasks",
   "session_cost",
   "prompt_hash",
+  "compacting_since",
 ]);
 
 /** Local midnight of the current day, in ms. */
@@ -214,6 +221,7 @@ export class Store {
     const cols = this.db.prepare("PRAGMA table_info(workers)").all() as unknown as { name: string }[];
     if (!cols.some((c) => c.name === "session_cost")) this.db.exec("ALTER TABLE workers ADD COLUMN session_cost REAL");
     if (!cols.some((c) => c.name === "prompt_hash")) this.db.exec("ALTER TABLE workers ADD COLUMN prompt_hash TEXT");
+    if (!cols.some((c) => c.name === "compacting_since")) this.db.exec("ALTER TABLE workers ADD COLUMN compacting_since INTEGER");
     const mcols = this.db.prepare("PRAGMA table_info(messages)").all() as unknown as { name: string }[];
     if (!mcols.some((c) => c.name === "pool")) this.db.exec("ALTER TABLE messages ADD COLUMN pool TEXT");
     const ucols = this.db.prepare("PRAGMA table_info(usage)").all() as unknown as { name: string }[];
@@ -446,6 +454,7 @@ export class Store {
   /** Daemon startup: no session survives a restart (except a human's attached one). */
   resetOnStartup() {
     this.tx(() => {
+      this.db.exec("UPDATE workers SET compacting_since = NULL");
       this.db.exec("UPDATE workers SET state = 'CLOSED', bg_tasks = 0, turn_started_at = NULL WHERE state != 'ATTACHED'");
       this.db.exec("UPDATE messages SET status = 'queued' WHERE status = 'in_flight'");
     });

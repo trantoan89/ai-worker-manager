@@ -11,7 +11,7 @@ import { parseArgs } from "node:util";
 import { adoptSession } from "./adopt.ts";
 import { CLI_PATH, loadConfig, parsePeerAddress, pools, type Config } from "./config.ts";
 import { contextReport, parseWhen } from "./context-report.ts";
-import { ktok, paint, tableLines, usd, type Cell, type Style } from "./format.ts";
+import { ktok, paint, stateLabel, tableLines, usd, type Cell, type Style } from "./format.ts";
 import { COMMANDS, HELP_TOPICS, helpText } from "./help.ts";
 import { Manager } from "./manager.ts";
 import { relayRound, remoteCommand, serveRelay, sshTransport } from "./peers.ts";
@@ -216,7 +216,7 @@ async function main() {
         const spentToday = today.get(w.name) ?? 0;
         rows.push([
           [w.name, "bold"],
-          [w.state + (w.request ? ` (${w.request})` : ""), STATE_STYLE[w.state]],
+          [stateLabel(w), STATE_STYLE[w.state]],
           [String(inbox), inbox ? ["cyan", "bold"] : "gray"],
           [ktok(w.context_tokens), contextStyle(w.context_tokens, warm ? cfg.t2 : cfg.t1)],
           ago(w.last_api_time),

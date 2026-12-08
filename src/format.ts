@@ -1,5 +1,6 @@
 /** Text formatting shared by the CLI's reports. */
 import { styleText } from "node:util";
+import type { WorkerRow } from "./store.ts";
 
 export type Style = Parameters<typeof styleText>[0];
 
@@ -34,3 +35,11 @@ export function tableLines(rows: Cell[][], right: number[] = []): string[] {
 
 export const ktok = (n: number | null) => (n == null ? "-" : `${Math.round(n / 1000)}K`);
 export const usd = (n: number) => `$${n.toFixed(2)}`;
+
+/** STATE column: the state, then what else is going on, e.g. "BUSY (compacting)" or "IDLE (attach)". */
+export function stateLabel(w: Pick<WorkerRow, "state" | "request" | "compacting_since">): string {
+  const notes: string[] = [];
+  if (w.compacting_since && w.state !== "COMPACTING") notes.push("compacting");
+  if (w.request) notes.push(w.request);
+  return w.state + (notes.length ? ` (${notes.join(", ")})` : "");
+}

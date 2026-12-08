@@ -131,6 +131,11 @@ export class FakeSession implements SessionLike {
     this.hooks.onApiCall(tokens);
   }
 
+  /** The SDK reports it is compacting (system/status), e.g. an auto-compaction mid-turn. */
+  compacting(on = true) {
+    this.hooks.onCompacting(on);
+  }
+
   compact(to: number) {
     this.hooks.onTurnStart();
     this.hooks.onCompact("manual", this.tokens, to);

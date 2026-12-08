@@ -71,6 +71,7 @@ Validation at startup:
 | `context_tokens` | Updated after every main-thread model response (input + cache writes + cache reads + output, the way Claude Code counts it). At the end of each turn and before each delivery, `getContextUsage()` replaces it. |
 | `idle_since` | When the current `IDLE` period started. |
 | `turn_started_at` | Used for `BUSY_TIMEOUT`. |
+| `compacting_since` | Set while the SDK reports it is compacting (`system/status` `compacting`), e.g. an auto-compaction mid-turn; cleared by the next status, the compact boundary, the turn's result, or close. Shown only by `awm status`. |
 
 ### Message
 
@@ -448,7 +449,7 @@ Because of this, a message may be delivered **at least once**. Workers should tr
 ## 14. Observability
 
 - An append-only event log: state changes, deliveries, compactions, closes, failures.
-- `awm status`: each worker's state, inbox size, context tokens, idle time, whether its cache is warm, and today's spend; pool messages waiting for a free member. Per peer machine (§17): the last successful round (or contact, for a passive peer), the messages waiting for it, and the failure count and last error.
+- `awm status`: each worker's state (with `(compacting)` while the SDK reports it is compacting, e.g. `BUSY (compacting)` during an auto-compaction mid-turn; the manager's own `/compact` shows as `COMPACTING`), inbox size, context tokens, idle time, whether its cache is warm, and today's spend; pool messages waiting for a free member. Per peer machine (§17): the last successful round (or contact, for a passive peer), the messages waiting for it, and the failure count and last error.
   - In a color terminal, the context size is colored against the threshold that applies now (T2 while the cache is warm, else T1): green, yellow within 10% below it, red at or over it (the next delivery compacts first). States, non-zero inboxes, the budget and warnings are colored too. Piped output or `NO_COLOR` gives plain text.
 - `awm log <worker|pool|thread>`: message history.
 - `awm cost [-d days]`: spend, turns and output tokens per day and worker.
