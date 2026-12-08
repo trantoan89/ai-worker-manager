@@ -67,6 +67,7 @@ describe("todo config", () => {
       [{ file: "T.md", worker: "planner", maxNudges: 0 }, /todo\.maxNudges/],
       [{ file: "T.md", worker: "planner", maxNudges: 1.5 }, /todo\.maxNudges/],
       [{ file: "T.md", worker: "planner", owner: "x" }, /todo\.owner: unknown key/],
+      [{ file: ".claude/todo/T.md", worker: "planner" }, /is inside .*\.claude: Claude Code refuses worker writes there/],
     ];
     for (const [raw, re] of bad) assert.throws(() => checkTodo(raw, base, workers), re, JSON.stringify(raw));
   });

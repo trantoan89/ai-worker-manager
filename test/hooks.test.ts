@@ -25,3 +25,30 @@ test("the notes hook leaves every other path to the normal permission rules", as
   assert.deepEqual(await call("Write", undefined), {});
   assert.deepEqual(await call("Write", notes, "PostToolUse"), {});
 });
+
+test("protectedDir: Claude Code's protected directories, except .claude/commands, agents and skills, also through a symlink", async () => {
+  const { protectedDir } = await import("../src/hooks.ts");
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const root = path.resolve("proj");
+  assert.equal(protectedDir(path.join(root, ".claude", "todo", "x", "TODO.md")), path.join(root, ".claude"));
+  assert.equal(protectedDir(path.join(root, ".git", "notes.md")), path.join(root, ".git"));
+  assert.equal(protectedDir(path.join(root, ".Claude", "a.md")), path.join(root, ".Claude"), "any case");
+  for (const ok of ["commands", "agents", "skills"]) assert.equal(protectedDir(path.join(root, ".claude", ok, "a.md")), null, ok);
+  assert.equal(protectedDir(path.join(root, "todo", "TODO.md")), null);
+  assert.equal(protectedDir(path.join(root, ".awm-heron", "notes", "a.md")), null);
+  assert.equal(protectedDir(path.join(root, ".claude")), null, "the directory's own name as the file is not inside it");
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "awm-prot-"));
+  try {
+    fs.mkdirSync(path.join(dir, ".claude", "todo"), { recursive: true });
+    try {
+      fs.symlinkSync(path.join(dir, ".claude", "todo"), path.join(dir, "todo"), "junction");
+    } catch {
+      return; // no symlinks allowed here
+    }
+    assert.equal(protectedDir(path.join(dir, "todo", "TODO.md")), path.join(fs.realpathSync(dir), ".claude"), "a link into .claude");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { protectedDir } from "./hooks.ts";
 
 /**
  * The team's todo list (DESIGN.md §19): a Markdown checklist kept by one
@@ -122,8 +123,16 @@ export function checkTodo(raw: unknown, base: string, workers: { name: string; p
   if (t.prompt !== undefined && !(typeof t.prompt === "string" && t.prompt.trim())) throw new Error("todo.prompt must be a non-empty string");
   if (t.quietSec !== undefined && !(typeof t.quietSec === "number" && t.quietSec >= 0)) throw new Error("todo.quietSec must be a number >= 0");
   if (t.maxNudges !== undefined && !(Number.isInteger(t.maxNudges) && (t.maxNudges as number) >= 1)) throw new Error("todo.maxNudges must be an integer >= 1");
+  const file = path.resolve(base, t.file);
+  const locked = protectedDir(file);
+  if (locked) {
+    throw new Error(
+      `todo.file ${file} is inside ${locked}: Claude Code refuses worker writes there (it asks a person first), so ${t.worker} could never update the list. ` +
+        `Move the list outside it (a symlink from the old place back to it is fine).`,
+    );
+  }
   return {
-    file: path.resolve(base, t.file),
+    file,
     worker: t.worker,
     prompt: (t.prompt as string | undefined) ?? TODO_DEFAULTS.prompt,
     quietSec: (t.quietSec as number | undefined) ?? TODO_DEFAULTS.quietSec,

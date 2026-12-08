@@ -56,5 +56,10 @@ describe("todo", () => {
     assert.equal(loadConfig(write(null)).todo, undefined);
     assert.throws(() => loadConfig(write({ file: "TODO.md", worker: "coder" })), /"coder" is a pool/);
     assert.ok(loadConfig(write({ file: "TODO.md", worker: "coder-2" })).todo, "a pool member may keep it");
+    const f = write(null);
+    const raw = JSON.parse(fs.readFileSync(f, "utf8"));
+    raw.workers[0].notes = ".claude/notes/planner.md";
+    fs.writeFileSync(f, JSON.stringify(raw));
+    assert.throws(() => loadConfig(f), /planner: notes .* is inside .*\.claude: Claude Code refuses worker writes there/);
   });
 });

@@ -2,6 +2,7 @@ import type { McpHttpServerConfig, McpSSEServerConfig, McpStdioServerConfig } fr
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { protectedDir } from "./hooks.ts";
 import { checkTodo, type TodoConfig } from "./todo.ts";
 
 export const ROOT = path.resolve(import.meta.dirname, "..");
@@ -214,6 +215,8 @@ export function loadConfig(file = configPath()): Config {
     if (w.env !== undefined) checkEnv(w.env, `${w.name}: env`, true);
     w.workdir = path.resolve(base, w.workdir);
     w.notes = path.resolve(base, w.notes ?? path.join(c.dataDir, "notes", `${w.name}.md`));
+    const locked = protectedDir(w.notes);
+    if (locked) throw new Error(`${w.name}: notes ${w.notes} is inside ${locked}: Claude Code refuses worker writes there; put the notes file elsewhere`);
     readInstructionsFile(w, base);
   }
   for (const pool of pools(c).keys()) {

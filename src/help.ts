@@ -376,7 +376,7 @@ const WORKER_KEYS: Row[] = [
 ];
 
 const TODO_KEYS: Row[] = [
-  ["file", "Required. The list (Markdown), relative to the config file. One item per line:\n- [ ] open, - [~] waits for a job, - [!] waits for the human, - [x] done."],
+  ["file", "Required. The list (Markdown), relative to the config file; not under .claude/ or .git/.\nOne item per line:\n- [ ] open, - [~] waits for a job, - [!] waits for the human, - [x] done."],
   ["worker", "Required. The worker (not a pool) that keeps the list and gets the reminders.\nIt may always read and write the file; the others report to it."],
   ["prompt", "The reminder; {file}, {open}, {nudge} and {maxNudges} are filled in.\nDefault: asks it to continue and to update the file."],
   ["quietSec", `Remind only after the team has been done (all closed, no mail) this long.\nDefault: ${TODO_DEFAULTS.quietSec}.`],
