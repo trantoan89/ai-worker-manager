@@ -39,10 +39,12 @@ const TAIL_MAX = 64 << 20;
 const oneLine = (s: string) => s.replace(/\s*\n\s*/g, " ⏎ ").trim();
 const str = (v: unknown) => (typeof v === "string" ? v : v == null ? "" : JSON.stringify(v));
 
-/** Up to `max` lines of `text` (all with verbose), with a "(+N lines)" note for the rest. */
+/** Up to `max` non-blank lines of `text` (all lines with verbose), with a "(+N lines)" note for the rest. */
 function clip(text: string, max: number, verbose?: boolean): string[] {
-  const lines = text.replace(/\s+$/, "").split("\n");
-  if (verbose || lines.length <= max) return lines;
+  const all = text.replace(/\s+$/, "").split("\n");
+  if (verbose) return all;
+  const lines = all.filter((l) => l.trim());
+  if (lines.length <= max) return lines;
   return [...lines.slice(0, max), `… (+${lines.length - max} lines)`];
 }
 

@@ -71,6 +71,9 @@ describe("watch: formatting transcript records", () => {
     assert.deepEqual(show(formatRecord(long, "a")), ["• 1", "  2", "  3", "  … (+2 lines)"]);
     assert.equal(show(formatRecord(long, "a", { verbose: true }))!.length, 5);
     assert.equal(formatRecord(assistant({ type: "thinking", thinking: "" }), "a"), null);
+    // blank lines between paragraphs do not use up the preview
+    assert.deepEqual(show(formatRecord(text("Done.\n\n**What changed:**\n\n- a\n- b"), "a")), ["• Done.", "  **What changed:**", "  - a", "  … (+1 lines)"]);
+    assert.equal(show(formatRecord(text("Done.\n\nmore"), "a", { verbose: true }))!.length, 3);
   });
 
   test("tool results: errors always, the rest only verbose", () => {
