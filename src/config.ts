@@ -2,6 +2,7 @@ import type { McpHttpServerConfig, McpSSEServerConfig, McpStdioServerConfig } fr
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { checkTodo, type TodoConfig } from "./todo.ts";
 
 export const ROOT = path.resolve(import.meta.dirname, "..");
 export const CLI_PATH = path.join(ROOT, "src", "cli.ts");
@@ -148,6 +149,8 @@ export interface Config {
   machine?: string;
   /** Other machines' teams, by peer name (DESIGN.md §17). */
   peers: Record<string, PeerConfig>;
+  /** The team's todo list and who keeps it (DESIGN.md §19). Unset = no reminders. */
+  todo?: TodoConfig;
 }
 
 /** Defaults for the top-level config keys (also shown by `awm help config`). */
@@ -219,6 +222,9 @@ export function loadConfig(file = configPath()): Config {
   }
 
   c.peers = checkPeers(c, base);
+  const todo = checkTodo(c.todo, base, c.workers);
+  if (todo) c.todo = todo;
+  else delete c.todo;
   if (typeof c.preempt !== "boolean") throw new Error(`preempt must be true or false, got ${JSON.stringify(c.preempt)}`);
   if (typeof c.notify !== "boolean") throw new Error(`notify must be true or false, got ${JSON.stringify(c.notify)}`);
   if (c.dailyBudgetUsd !== undefined && c.dailyBudgetUsd !== null && !(typeof c.dailyBudgetUsd === "number" && c.dailyBudgetUsd > 0)) {

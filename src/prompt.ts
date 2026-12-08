@@ -46,6 +46,34 @@ export function promptHash(cfg: Config, w: WorkerConfig): string {
   return `${own}:${hash(systemPromptAppend(cfg, w))}`;
 }
 
+/**
+ * The todo list (DESIGN.md §19): how to keep it, for the worker that keeps it;
+ * whom to report to, for the others. Empty without `todo`.
+ */
+function todoSection(cfg: Config, w: WorkerConfig): string {
+  const t = cfg.todo;
+  if (!t) return "";
+  if (t.worker !== w.name) {
+    return `
+## Todo list
+
+The team's todo list (${fwd(t.file)}) is kept by ${t.worker}. Tell ${t.worker} when you finish an item or cannot go on with it; do not edit the list yourself.
+`;
+  }
+  return `
+## Todo list
+
+You keep the team's todo list: ${fwd(t.file)}. You may always read and write it, whatever your other tool permissions. Other workers report their progress to you; they do not edit it.
+One item per line, as a Markdown checkbox. Other lines (headings, notes) are ignored.
+- \`- [ ] <item>\`: open, still to do
+- \`- [~] <item>\`: waiting for a job or another machine (say which)
+- \`- [!] <item>\`: waiting for the human (say what you asked)
+- \`- [x] <item>\`: done
+Add items when work is planned, and update them as results come in.
+When every worker has stopped and [ ] items are left, the manager sends you a reminder to continue. Mark items that cannot go on yet as [~] or [!], so the team is not woken for them.
+`;
+}
+
 /** Appended to the Claude Code preset system prompt (DESIGN.md §9). Kept stable so it caches. */
 export function systemPromptAppend(cfg: Config, w: WorkerConfig, peerDirs = new Map<string, DirEntry[] | undefined>()): string {
   const poolLines = [...pools(cfg)].map(([pool, members]) => {
@@ -95,7 +123,7 @@ ${peerSection(cfg, w, peerDirs)}
 
 Keep your notes file up to date: ${fwd(w.notes!)}
 Record goals, decisions, current state and open items there. Update it at milestones (a new task, a decision, a finished step), not after every message. Your conversation may be compacted or lost; the notes file is how you recover. You may always read and write it, whatever your other tool permissions.
-
+${todoSection(cfg, w)}
 ## Long-running jobs
 
 Do not leave background shells running when you end your turn: they are not tracked once your session closes.

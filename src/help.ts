@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { configPath, DEFAULT_ALLOWED_TOOLS, DEFAULTS, loadConfig, ROOT, type Config } from "./config.ts";
 import { paint } from "./format.ts";
+import { TODO_DEFAULTS } from "./todo.ts";
 
 type Row = [term: string, text: string];
 
@@ -327,7 +328,7 @@ function envLines(): string[] {
 }
 
 /** [key, default, meaning]; the default is shown as given. */
-const CONFIG_KEYS: [keyof typeof DEFAULTS | "dailyBudgetUsd" | "shutdownScript" | "claudeConfigDir" | "machine", string][] = [
+const CONFIG_KEYS: [keyof typeof DEFAULTS | "dailyBudgetUsd" | "shutdownScript" | "claudeConfigDir" | "machine" | "todo", string][] = [
   ["dataDir", "Database, notes and logs, relative to the config file"],
   ["model", "Model for workers without their own `model`"],
   ["effort", "low | medium | high | xhigh | max, for workers without their own `effort`"],
@@ -354,6 +355,7 @@ const CONFIG_KEYS: [keyof typeof DEFAULTS | "dailyBudgetUsd" | "shutdownScript" 
   ["settings", "Extra Claude Code settings for every worker"],
   ["machine", "This computer's name on peer machines (DESIGN.md §17). Unset = none"],
   ["peers", "Other machines' awm teams, by name (DESIGN.md §17)"],
+  ["todo", "The team's todo list and the worker that keeps it; see below. Unset = no reminders"],
   ["workers", "Required: the workers, see below"],
 ];
 
@@ -371,6 +373,14 @@ const WORKER_KEYS: Row[] = [
   ["notes", "Its notes/handoff file. Default: <dataDir>/notes/<name>.md."],
   ["count", "Make a pool: workers <name>-1..<name>-N; put {name} in workdir."],
   ["sharedWorkdir", "With count: let the members share one workdir."],
+];
+
+const TODO_KEYS: Row[] = [
+  ["file", "Required. The list (Markdown), relative to the config file. One item per line:\n- [ ] open, - [~] waits for a job, - [!] waits for the human, - [x] done."],
+  ["worker", "Required. The worker (not a pool) that keeps the list and gets the reminders.\nIt may always read and write the file; the others report to it."],
+  ["prompt", "The reminder; {file}, {open}, {nudge} and {maxNudges} are filled in.\nDefault: asks it to continue and to update the file."],
+  ["quietSec", `Remind only after the team has been done (all closed, no mail) this long.\nDefault: ${TODO_DEFAULTS.quietSec}.`],
+  ["maxNudges", `Reminders while the file stays unchanged; then the human is told once.\nDefault: ${TODO_DEFAULTS.maxNudges}. Open items keep shutdown mode waiting until then.`],
 ];
 
 const show = (v: unknown) => (v === undefined ? "unset" : JSON.stringify(v));
@@ -397,13 +407,15 @@ function configLines(full: boolean): string[] {
   for (const [key, meaning] of CONFIG_KEYS) {
     const def = key === "workers" ? "none" : show((DEFAULTS as Record<string, unknown>)[key]);
     let line = `${meaning}\n${gray(`default: ${def}`)}`;
-    if (cfg && key !== "workers" && key !== "dataDir" && key !== "claudeConfigDir" && key !== "peers") {
+    if (cfg && key !== "workers" && key !== "dataDir" && key !== "claudeConfigDir" && key !== "peers" && key !== "todo") {
       const mine = (cfg as unknown as Record<string, unknown>)[key];
       if (show(mine) !== def) line += `   yours: ${paint("cyan", show(mine))}`;
     } else if (cfg && key === "dataDir") {
       line += `   yours: ${paint("cyan", home(cfg.dataDir))}`;
     } else if (cfg && key === "claudeConfigDir" && cfg.claudeConfigDir) {
       line += `   yours: ${paint("cyan", home(cfg.claudeConfigDir))}`;
+    } else if (cfg && key === "todo") {
+      if (cfg.todo) line += `   yours: ${paint("cyan", `${home(cfg.todo.file)}, kept by ${cfg.todo.worker}`)}`;
     } else if (cfg && key === "peers" && Object.keys(cfg.peers).length) {
       line += `   yours: ${paint("cyan", Object.keys(cfg.peers).join(", "))}`;
     }
@@ -411,6 +423,7 @@ function configLines(full: boolean): string[] {
   }
   out.push(...rows(table, 2, 28));
   out.push("", bold("Worker keys") + gray(" (each entry of `workers`)"), ...rows(WORKER_KEYS, 2, 16));
+  out.push("", bold("Todo keys") + gray(" (the `todo` object; DESIGN.md §19)"), ...rows(TODO_KEYS, 2, 16));
   return out;
 }
 

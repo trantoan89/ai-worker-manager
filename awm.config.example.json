@@ -20,6 +20,7 @@
   "inheritAuthFromUserSettings": true,
   "env": {},
   "settings": {},
+  "todo": { "file": "../my-project/TODO.md", "worker": "planner" },
   "workers": [
     {
       "name": "planner",

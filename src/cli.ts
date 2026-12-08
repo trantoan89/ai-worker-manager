@@ -19,6 +19,7 @@ import { shutdownCommand, SHUTDOWN_DELAY_SEC } from "./power.ts";
 import { CLEAR_GOAL, parseGoal } from "./goal.ts";
 import { sendGoal, sendMessage } from "./messages.ts";
 import { supervise } from "./supervise.ts";
+import { nudgesFor, parseNudgeState, parseTodo, readTodo, todoHash } from "./todo.ts";
 import { startOfToday, Store, type MessageRow, type WorkerRow } from "./store.ts";
 import { printer, watch } from "./watch.ts";
 
@@ -45,6 +46,31 @@ function fail(msg: string): never {
 function daemonAlive(store: Store): boolean {
   const hb = Number(store.getMeta("heartbeat") ?? 0);
   return Date.now() - hb < HEARTBEAT_STALE_MS;
+}
+
+/** `awm status`: the todo list's items and the reminders sent for it (DESIGN.md §19). */
+function todoLine(cfg: Config, store: Store): string {
+  const t = cfg.todo!;
+  let text: string;
+  try {
+    text = readTodo(t.file);
+  } catch (e) {
+    return `todo (${t.file}): ${paint("red", `cannot read: ${(e as Error).message}`)}`;
+  }
+  const list = parseTodo(text);
+  const open = list.open.length;
+  const parts = [
+    paint(open ? ["cyan", "bold"] : "gray", `${open} open`),
+    `${list.waiting} waiting`,
+    `${list.done} done`,
+  ];
+  const state = parseNudgeState(store.getMeta("todo_nudge"));
+  const sent = nudgesFor(state, todoHash(text));
+  if (sent) {
+    const stuck = sent >= t.maxNudges;
+    parts.push(paint(stuck ? ["yellow", "bold"] : "gray", `${sent} of ${t.maxNudges} reminder(s) sent to ${t.worker} since the file last changed${stuck ? "; no more until it changes" : ""}`));
+  }
+  return `todo (${t.file}, kept by ${t.worker}): ${parts.join(", ")}`;
 }
 
 const ago = (t: number | null) => {
@@ -294,6 +320,7 @@ async function main() {
       }
       if (store.getMeta("shutdown_mode"))
         console.log(`shutdown mode: ${paint(["yellow", "bold"], "ON")} (the computer shuts down once all workers are closed)`);
+      if (cfg.todo) console.log(todoLine(cfg, store));
       const powerOff = alive ? store.getMeta("power_off") : null;
       if (powerOff) {
         const p = JSON.parse(powerOff) as { step: string; at?: number };

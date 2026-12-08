@@ -23,6 +23,7 @@ import { relayRound, sshTransport, type RelayTransport } from "./peers.ts";
 import { runScript, SHUTDOWN_DELAY_SEC, shutdownCommand, shutdownComputer } from "./power.ts";
 import { newId, startOfToday, type MessageRow, type Store, type TurnKind, type WorkerRow } from "./store.ts";
 import { SEND_MESSAGE_TOOL, awmServer } from "./tools.ts";
+import { nudgeBody, nudgesFor, parseNudgeState, parseTodo, readTodo, todoHash, type TodoList } from "./todo.ts";
 import { transcriptFile } from "./watch.ts";
 
 /** Injectable dependencies and timings (tests shrink the timings and fake the sessions). */
@@ -193,6 +194,10 @@ export class Manager {
   /** Shutdown mode fired: the script or the shutdown command runs, or the countdown is on. No new turns until `until`. */
   private powerOff: PowerOff | null = null;
   private readonly links = new Map<string, PeerLink>();
+  /** Todo list (DESIGN.md §19): since when the team has been done without a break; null while it works. */
+  private todoQuietSince: number | null = null;
+  /** The last error reading the todo file, logged once. */
+  private todoError: string | null = null;
   /** resetsAt of the last "rejected" rate_limit_event (claude.ai sign-ins only), in ms. */
   private rateLimitResetsAt: number | undefined;
 
@@ -278,6 +283,7 @@ export class Manager {
     const paused = this.poweringOff(now) || overBudget;
     // How many deliveries may start this tick: none while paused, one at a time while probing an outage.
     let slots = paused ? 0 : this.deliverySlots(now);
+    const mayStart = slots > 0;
     // While nothing may start, pool mail stays in its pool, for whichever member is free later.
     if (slots > 0) this.assignPoolMail(now);
 
@@ -342,7 +348,10 @@ export class Manager {
       await this.closeWorker(name, bg ? `idle, ${bg} background task(s) held past BG_HOLD_MAX` : "idle past cache lifetime");
     }
 
-    // 4. Shutdown mode: power off once every worker is closed.
+    // 4. Todo list: remind its keeper when the team has stopped with open items.
+    this.checkTodo(now, mayStart);
+
+    // 5. Shutdown mode: power off once every worker is closed.
     this.checkShutdownMode();
   }
 
@@ -359,23 +368,116 @@ export class Manager {
       this.shutdownArmed = false;
       return;
     }
-    const names = new Set([...cfg.workers.map((w) => w.name), ...pools(cfg).keys()]);
-    const rows = store.workers().filter((r) => names.has(r.name));
-    const mail = [...store.queuedCounts().keys()].some((to) => names.has(to));
-    const done = !this.live.size && !mail && !this.outboundPending() && rows.every((r) => r.state === "CLOSED" && !r.request);
-    if (!done) {
+    // Open todo items the keeper will still be reminded of are work, like queued mail (DESIGN.md §19).
+    if (!this.teamDone() || this.todoPending()) {
       this.shutdownArmed = true;
       return;
     }
     if (!this.shutdownArmed) return;
     // A relay round under way may bring mail: wait for it. It is not work by itself (it runs every pollSec).
-    if ([...this.links.values()].some((l) => l.running)) return;
+    if (this.relayRunning()) return;
     this.shutdownArmed = false;
     store.setMeta("shutdown_mode", null);
     // No new turn starts from here on; the run happens outside the tick, so the heartbeat keeps going.
     this.setPowerOff({ until: Infinity, step: cfg.shutdownScript ? "script" : "command" });
     this.info(null, "shutdown-computer", `all workers closed, no mail waiting${cfg.shutdownScript ? "; running the shutdown script first" : ""}`);
     void this.powerOffComputer();
+  }
+
+  /**
+   * The team is done (DESIGN.md §15.5): every worker is CLOSED with no
+   * attach/detach request, no session is open, and no message waits for a
+   * worker, a pool or a reachable peer. Mail for the human does not count.
+   */
+  private teamDone(): boolean {
+    const { cfg, store } = this;
+    const names = new Set([...cfg.workers.map((w) => w.name), ...pools(cfg).keys()]);
+    const rows = store.workers().filter((r) => names.has(r.name));
+    const mail = [...store.queuedCounts().keys()].some((to) => names.has(to));
+    return !this.live.size && !mail && !this.outboundPending() && rows.every((r) => r.state === "CLOSED" && !r.request);
+  }
+
+  private relayRunning(): boolean {
+    return [...this.links.values()].some((l) => l.running);
+  }
+
+  // ------------------------------------------------------------ todo list (DESIGN.md §19)
+
+  /** The todo file's items and hash; null (logged once) when it cannot be read. */
+  private todoList(): (TodoList & { hash: string }) | null {
+    const t = this.cfg.todo!;
+    try {
+      const text = readTodo(t.file);
+      this.todoError = null;
+      return { ...parseTodo(text), hash: todoHash(text) };
+    } catch (e) {
+      const err = String((e as Error)?.message ?? e);
+      if (err !== this.todoError) this.info(t.worker, "todo-unreadable", err);
+      this.todoError = err;
+      return null;
+    }
+  }
+
+  /**
+   * Open items not yet reported as stuck: the keeper will still be reminded of
+   * them, or the human told. Shutdown mode waits for them.
+   */
+  private todoPending(): boolean {
+    if (!this.cfg.todo) return false;
+    const list = this.todoList();
+    if (!list?.open.length) return false;
+    const state = parseNudgeState(this.store.getMeta("todo_nudge"));
+    return !(state?.hash === list.hash && state.stalled);
+  }
+
+  /**
+   * Once the team has been done for quietSec and the todo list still has open
+   * ([ ]) items, queue a reminder from "system" to the worker that keeps it.
+   * After maxNudges reminders with the file unchanged, tell the human once and
+   * stop until the file changes (meta.todo_nudge keeps the count across restarts).
+   */
+  private checkTodo(now: number, mayStart: boolean) {
+    const { cfg, store } = this;
+    const t = cfg.todo;
+    if (!t) return;
+    if (!this.teamDone() || this.relayRunning()) {
+      this.todoQuietSince = null;
+      return;
+    }
+    this.todoQuietSince ??= now;
+    if (now - this.todoQuietSince < t.quietSec * 1000) return;
+    const list = this.todoList();
+    if (!list?.open.length) return;
+    const state = parseNudgeState(store.getMeta("todo_nudge"));
+    const sent = nudgesFor(state, list.hash);
+    if (sent >= t.maxNudges) {
+      if (state!.stalled) return;
+      store.setMeta("todo_nudge", JSON.stringify({ ...state, stalled: true }));
+      this.info(t.worker, "todo-stalled", `${list.open.length} open item(s), file unchanged after ${sent} reminder(s)`);
+      this.notifyHuman(
+        `The todo list ${t.file} still has ${list.open.length} open item(s), but it did not change after ${sent} reminder(s) to ${t.worker}. ` +
+          `No more reminders until the file changes. Edit it (or ask ${t.worker} to) to go on, or mark the items that wait for something [~] or [!].`,
+      );
+      return;
+    }
+    // Like any mail, the reminder waits while the budget, an outage or a power-off holds back new turns.
+    if (!mayStart) return;
+    const n = sent + 1;
+    store.insertMessage({
+      id: newId("m"),
+      from_name: "system",
+      to_name: t.worker,
+      time: now,
+      body: nudgeBody(t, list.open, n),
+      reply_to: null,
+      thread_id: newId("t"),
+      hops: 1,
+      status: "queued",
+    });
+    store.setMeta("todo_nudge", JSON.stringify({ hash: list.hash, count: n, at: now }));
+    this.todoQuietSince = null;
+    this.info(t.worker, "todo-nudge", `${list.open.length} open item(s); reminder ${n} of ${t.maxNudges}`);
+    this.kick();
   }
 
   /**
@@ -1279,6 +1381,7 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
         [model]: { effortLevel: w.effort ?? cfg.effort, autoCompactWindow: cfg.autoCompactWindow },
       },
     } as Settings;
+    const todoFile = cfg.todo?.worker === w.name ? cfg.todo.file : undefined;
     return {
       cwd: w.workdir,
       model,
@@ -1293,8 +1396,8 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
         ...Object.keys(w.mcpServers ?? {}).map((s) => `mcp__${s}`),
       ],
       disallowedTools: w.disallowedTools ?? [],
-      additionalDirectories: [path.dirname(w.notes!)],
-      hooks: { PreToolUse: [notesFileHook(w.notes!)] },
+      additionalDirectories: [path.dirname(w.notes!), ...(todoFile ? [path.dirname(todoFile)] : [])],
+      hooks: { PreToolUse: [notesFileHook(w.notes!, todoFile)] },
       mcpServers: { ...w.mcpServers, [AWM_SERVER]: awmServer(this.store, cfg, w.name, () => this.kick()) },
       systemPrompt: {
         type: "preset",

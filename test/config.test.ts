@@ -39,3 +39,22 @@ describe("instructionsFile", () => {
     assert.throws(() => loadConfig(write([planner({ instructions: "y", instructionsFile: "x.md" })])), /either instructions or instructionsFile/);
   });
 });
+
+describe("todo", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "awm-config-"));
+  after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const write = (todo: unknown) => {
+    const f = path.join(dir, "awm.config.json");
+    fs.writeFileSync(f, JSON.stringify({ workers: [{ name: "planner", role: "plans", workdir: "." }, { name: "coder", role: "codes", workdir: "wt/{name}", count: 2 }], todo }));
+    return f;
+  };
+
+  test("loadConfig resolves the file against the config and checks the worker", () => {
+    const cfg = loadConfig(write({ file: "plan/TODO.md", worker: "planner", maxNudges: 3 }));
+    assert.equal(cfg.todo?.file, path.join(dir, "plan", "TODO.md"));
+    assert.equal(cfg.todo?.maxNudges, 3);
+    assert.equal(loadConfig(write(null)).todo, undefined);
+    assert.throws(() => loadConfig(write({ file: "TODO.md", worker: "coder" })), /"coder" is a pool/);
+    assert.ok(loadConfig(write({ file: "TODO.md", worker: "coder-2" })).todo, "a pool member may keep it");
+  });
+});

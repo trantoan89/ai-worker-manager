@@ -34,6 +34,8 @@ Messages to `human` are printed by `awm start`. With `"notify": true` (the defau
 
 Every turn's cost (as reported by the SDK) is recorded. Set `"dailyBudgetUsd"` to stop starting new turns once all workers together have spent that much today (local time); running turns finish, and you get one message. If the API refuses turns account-wide (rate or usage limit, bad credentials, API or gateway down), all deliveries pause and are retried one message at a time with a growing wait (5 to 30 min); queued messages are kept and you get one message when it starts and one when it is over. Each worker can always read and write its own notes file, even with a read-only `allowedTools`.
 
+If the workers tend to stop before the work is finished, give the team a todo list: `"todo": {"file": "../my-project/TODO.md", "worker": "planner"}`. The planner keeps the list (the others report to it), one Markdown checkbox per item: `- [ ]` open, `- [~]` waiting for a job, `- [!]` waiting for you, `- [x]` done. When every worker has closed, nothing is waiting, and `[ ]` items are left, the planner gets a reminder to continue (after `quietSec`, default 60). If the file has not changed after `maxNudges` reminders (default 2), you get one message and the reminders stop until the file changes. `prompt` sets the reminder's text. See DESIGN.md §19.
+
 Add `bin/` to your PATH, or call `bin/awm` (bash) or `bin\awm.cmd` (cmd/PowerShell) directly. `AWM_CONFIG` selects another config file.
 
 ## Commands

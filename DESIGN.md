@@ -42,6 +42,7 @@ AI Worker Manager runs a team of AI workers (Claude sessions) under these limits
 | `SHUTDOWN_SCRIPT_TIMEOUT` | 30 s | The shutdown script is killed after this (`shutdownScriptTimeoutSec`, §15.5). |
 | `MACHINE` | none | This computer's name on peer machines (`machine`, §17). |
 | `PEERS` | none | Other machines' teams this one exchanges messages with, and how (`peers`, §17). |
+| `TODO` | none | The team's todo list, the worker that keeps it, and how it is reminded (`todo`, §19). |
 
 Validation at startup:
 
@@ -182,6 +183,9 @@ on wake:
   for w in workers where state == BUSY
                      and now - w.turn_started_at > BUSY_TIMEOUT:
       abort turn; requeue its in_flight messages; notify human
+
+  # 5. Todo list (§19): the team has been done for TODO.quietSec and the
+  #    list has open items -> queue a reminder to its keeper (limited by maxNudges)
 ```
 
 ### Fairness
@@ -419,10 +423,10 @@ awm detach planner             # manager: state = CLOSED; queued messages are de
   - In `dontAsk`, anything that would prompt is denied instead of waiting.
   - Never use `bypassPermissions`: `allowed_tools` does not limit it.
   - `BUSY_TIMEOUT` catches anything that still hangs.
-- **A read-only role cannot run ad-hoc code.** A reviewer allowed only `npm test` cannot run `node -e` or a script, and allowing any interpreter (`Bash(node:*)`) would let it run anything, including file writes and `git commit`, in the coder's tree. So a reviewer that needs to run code to check something asks the coder for a test that shows it, then runs that test through `npm test` (pilot finding; see the reviewer in `awm.config.example.json`). A reviewer with full `Bash` in its own worktree is future work (§19).
+- **A read-only role cannot run ad-hoc code.** A reviewer allowed only `npm test` cannot run `node -e` or a script, and allowing any interpreter (`Bash(node:*)`) would let it run anything, including file writes and `git commit`, in the coder's tree. So a reviewer that needs to run code to check something asks the coder for a test that shows it, then runs that test through `npm test` (pilot finding; see the reviewer in `awm.config.example.json`). A reviewer with full `Bash` in its own worktree is future work (§20).
 - **Extra MCP servers per worker** (`mcpServers` on a worker entry, JSON: stdio `command`/`args`/`env`, or `type` `http`/`sse` with `url`). They are passed to the SDK next to the in-process `awm` server, whose name is reserved. Giving a worker a server is the opt-in to its tools, so `mcp__<server>` is added to that worker's allowlist; `disallowedTools` can still deny single tools (`mcp__<server>__<tool>`). Other workers get no such server. Example: a QA worker with a browser (`@playwright/mcp`, headless, isolated profile) for manual testing of a web app.
 - **Per-worker environment** (`env` on a worker entry). The worker's process gets the daemon's environment (minus Claude Code session variables), then the top-level `env`, then the worker's own `env` over it; a `null` value removes the key, so e.g. one worker can drop the team's `CLAUDE_CODE_SUBAGENT_MODEL` and get Claude Code's default. The SDK's `env` option replaces the process environment rather than merging with it, so a removed key is really unset. `AWM_WORKER` and `AWM_CONFIG` are applied last, and `loadConfig` rejects them in any `env`. Options are rebuilt at every open, so a changed `env` applies at the next open; it is not part of `prompt_hash` (§9), so the session is resumed.
-- **The notes file is always writable.** A `PreToolUse` hook (`src/hooks.ts`) returns `permissionDecision: "allow"` for `Read`/`Write`/`Edit` of the worker's own notes file, whatever the role's `allowed_tools`. Without it, a read-only role (a reviewer with only `Read`/`Grep`) is denied in `dontAsk` mode and loses its only recovery path (§13). Every other path falls through to the normal rules. Verified by probe t8 (§16.4).
+- **The notes file is always writable.** A `PreToolUse` hook (`src/hooks.ts`) returns `permissionDecision: "allow"` for `Read`/`Write`/`Edit` of the worker's own notes file (and, for the worker that keeps it, the todo list, §19), whatever the role's `allowed_tools`. Without it, a read-only role (a reviewer with only `Read`/`Grep`) is denied in `dontAsk` mode and loses its only recovery path (§13). Every other path falls through to the normal rules. Verified by probe t8 (§16.4).
 
 ## 13. Failure handling
 
@@ -541,7 +545,7 @@ Notes:
 
 `awm shutdown-mode on|off` (no argument prints the current setting) turns the computer off when the team has finished: for example, start a long job in the evening and let the machine power off when it is done. The CLI sets or clears `meta.shutdown_mode`, so the daemon picks it up on its next tick. `awm status` shows it while it is on.
 
-- **Done** means: every configured worker is `CLOSED` with no attach/detach request, no session is open, and no queued message is addressed to a worker or a pool, and no message waits for a reachable peer machine this one connects to (§17). Mail for `human` does not count; it stays in `awm inbox`. So an `ATTACHED` worker, mail held back by the daily budget or an API outage, or mail waiting for a worker's open backoff all keep the computer on.
+- **Done** means: every configured worker is `CLOSED` with no attach/detach request, no session is open, and no queued message is addressed to a worker or a pool, and no message waits for a reachable peer machine this one connects to (§17). Mail for `human` does not count; it stays in `awm inbox`. So an `ATTACHED` worker, mail held back by the daily budget or an API outage, or mail waiting for a worker's open backoff all keep the computer on. Open todo items the keeper will still be reminded of count as work too (§19).
 - **Armed first.** The daemon powers off only when the team becomes done after it saw the team not done while the mode was on (`Manager.shutdownArmed`, in memory). Turning the mode on while everything is already closed, and a daemon start (startup marks every worker `CLOSED`), therefore never power off by themselves; the next work that finishes does.
 - Workers close on the normal schedule (idle past the cache lifetime, §8; a worker over `T1` is compacted and closed slightly earlier, §7), so the power-off comes about `cacheTtlSec` after the last turn.
 - **One-shot.** When it fires, the daemon clears the mode, logs a `shutdown-computer` event, runs the shutdown script if one is configured, and then runs `shutdown.exe /s /t 60`. On Linux it runs `shutdown -h +1` directly as root. Otherwise it tries `sudo -n /usr/sbin/shutdown -h +1` first, which works when a sudoers rule allows exactly that (`ntt ALL=(root) NOPASSWD: /usr/sbin/shutdown -h +1, /usr/sbin/shutdown -c`; `-n` fails at once instead of prompting). If sudo refuses, it runs plain `shutdown -h +1`, which logind allows for a user logged in at the machine but not over SSH or from a service. The human gets a `system` message (and a toast on Windows) saying how to cancel: `shutdown /a` (Linux: `sudo shutdown -c`, or `shutdown -c` as root). If the command fails (every attempt, on Linux), the daemon logs `shutdown-failed` and tells the human, with each attempt's error and, when sudo was tried, the sudoers rule to add; the mode stays off.
@@ -739,7 +743,48 @@ More details:
 
 **Writing conditions.** The evaluator judges from the conversation, not by running anything. Write conditions it can check from what the worker showed, e.g. "`npm test` exits 0 and its output is shown". In probe t10 the evaluator refused "the file has 3 lines" until the worker ran `wc -l`.
 
-## 19. Future work
+## 19. Todo list
+
+Sometimes every worker stops before the work is finished. Each one ended its turn, nobody has mail, and the team sits idle. The optional `todo` config names a todo list and the worker that keeps it. When the team has stopped and the list still has open items, the manager reminds that worker to continue (`src/todo.ts`, `Manager.checkTodo`).
+
+```json
+"todo": { "file": "../my-project/TODO.md", "worker": "planner", "prompt": "...", "quietSec": 60, "maxNudges": 2 }
+```
+
+**One keeper.** Only `worker` edits the list. The others report progress to it by message, as they report to a planner anyway. This avoids two sessions editing one file at once, and keeps re-planning with one worker. `worker` is one worker, not a pool.
+- Its system prompt gets a "Todo list" section: where the file is, the format, and that it is reminded when the team stops. The other workers' prompts say who keeps the list and that they report to it instead of editing it. Both change only the `full` part of `promptHash` (§9).
+- Like its notes file, it may always read, write and edit the list, whatever its `allowedTools` (the `PreToolUse` hook, §12), and the file's directory is in its `additionalDirectories`.
+
+**Format.** A Markdown file with one checkbox per item (`- `, `* `, `+ ` or `1. ` before the box). Every other line is ignored, so headings and notes are free.
+
+| Box | Meaning | Wakes the team |
+|---|---|---|
+| `[ ]` | open | yes |
+| `[~]` | waiting for a job or another machine | no |
+| `[!]` | waiting for the human | no |
+| `[x]` | done | no |
+
+The two waiting states solve what the manager cannot see by itself. An idle team that waits for a detached job (§8) or for the human's answer looks the same as a stalled one, so the keeper marks those items and the manager leaves them alone.
+
+**When it reminds.** `checkTodo` runs each tick, before shutdown mode:
+- The team is **done**, as shutdown mode defines it (§15.5): every worker `CLOSED` without a request, no session open, no mail for a worker, pool or reachable peer, and no relay round under way. Workers close on the normal schedule (§8), so this is about `cacheTtlSec` after the last turn.
+- It has been done for `quietSec` without a break.
+- The file has at least one `[ ]` item. A missing file has none. A file that cannot be read is logged once (`todo-unreadable`).
+- New turns may start: no daily budget pause, outage pause or power-off. Like any mail, the reminder waits.
+
+The reminder is a message from `system` to the keeper, delivered like any mail. `prompt` is its text; `{file}`, `{open}` (the open items, at most 30), `{nudge}` and `{maxNudges}` are filled in. The default asks the keeper to continue and to record its decision in the file. Event `todo-nudge`.
+
+**Loop protection.** §8 rules out asking a closed worker whether it can stop, because each such prompt reads its whole context without the cache. A reminder is that kind of prompt, so it is limited by whether the file changes:
+- `meta.todo_nudge` holds the file's hash at the last reminder and how many reminders went out with that hash. It survives a daemon restart.
+- A changed file (by the keeper or the human) starts the count over.
+- After `maxNudges` reminders with the file unchanged, the human gets one `system` message saying the list is stuck. Event `todo-stalled`. There are no more reminders until the file changes. This notice does not need new turns, so it also comes during a budget pause.
+- A daemon start with open items reminds the keeper after `quietSec`, unless the list is already stuck.
+
+**Shutdown mode** (§15.5) treats open items as unfinished work, like queued mail. The computer stays on while the keeper will still be reminded, and powers off once the list is done or reported stuck.
+
+`awm status` shows the counts (open, waiting, done) and the reminders sent since the file last changed.
+
+## 20. Future work
 
 - Message priorities.
 - Turn-count time slices for fairness (§6).
