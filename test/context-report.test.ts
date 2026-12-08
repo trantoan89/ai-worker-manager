@@ -143,7 +143,7 @@ describe("contextReport", () => {
     assert.equal(out[out.length - 1], "no turns in this period: bob");
   });
 
-  test("TIME is when the turn began, TOOK how long it ran; old rows show their end and no TOOK", () => {
+  test("BEGIN and END of each turn, and how long it ran; old rows have only an END", () => {
     const at = (min: number, sec: number) => t0 + min * 60_000 + sec * 1000;
     const out = plain(
       contextReport(
@@ -157,10 +157,12 @@ describe("contextReport", () => {
         opts,
       ),
     );
-    assert.match(out.find((l) => l.includes("12-06 10:00:52"))!, /10:00:52 +8s +turn +20K/);
-    assert.match(out.find((l) => l.includes("12-06 10:06:55"))!, /10:06:55 +2m05s +turn +30K/);
-    assert.match(out.find((l) => l.includes("12-06 10:10:00"))!, /10:10:00 +1h10m +turn +40K/);
-    assert.match(out.find((l) => l.includes("12-06 11:21:00"))!, /11:21:00 +- +turn +41K/);
+    assert.match(out.find((l) => l.includes("12-06 10:00:52"))!, /^ {2}12-06 10:00:52 +10:01:00 +8s +turn +20K/);
+    assert.match(out.find((l) => l.includes("12-06 10:06:55"))!, /^ {2}12-06 10:06:55 +10:09:00 +2m05s +turn +30K/);
+    assert.match(out.find((l) => l.includes("12-06 10:10:00"))!, /^ {2}12-06 10:10:00 +11:20:00 +1h10m +turn +40K/);
+    assert.match(out.find((l) => l.includes("11:21:00"))!, /^ {2}- +12-06 11:21:00 +- +turn +41K/);
+    const late = { ...row(0, "alice", 1_000), time: new Date(2026, 11, 7, 0, 1, 0).getTime(), start_time: new Date(2026, 11, 6, 23, 59, 0).getTime() };
+    assert.match(plain(contextReport([late], limits, opts)).find((l) => l.includes("23:59"))!, /12-06 23:59:00 +12-07 00:01:00 +2m00s/, "END has its day when it differs");
   });
 
   test("the bar scale is T2 + turn headroom, or the peak when that is higher", () => {

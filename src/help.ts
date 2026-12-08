@@ -121,7 +121,7 @@ export const COMMANDS: Command[] = [
     ],
     notes: [
       `<when>: ${WHEN}.`,
-      "TIME is when the turn began and TOOK how long it ran (turns recorded by older versions show their end time and no TOOK).",
+      "BEGIN and END are when the turn began and ended (END is only a time when it is the same day), TOOK how long it ran. Turns recorded by older versions have only an END.",
       "Sizes are colored against T1/T2; see `awm help config`.",
     ],
   },

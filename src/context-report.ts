@@ -43,10 +43,14 @@ const valid = (d: Date, h: number, mi: number) => (d.getHours() === h && d.getMi
 const pad2 = (n: number) => String(n).padStart(2, "0");
 const day = (d: Date) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
 const hm = (d: Date) => `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+const hms = (d: Date) => `${hm(d)}:${pad2(d.getSeconds())}`;
 const stamp = (t: number) => {
   const d = new Date(t);
-  return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${hm(d)}:${pad2(d.getSeconds())}`;
+  return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${hms(d)}`;
 };
+/** A turn's end: only the time when it ended on the day it began. */
+const endStamp = (end: number, start: number | null) =>
+  start !== null && day(new Date(start)) === day(new Date(end)) ? hms(new Date(end)) : stamp(end);
 
 /** A turn's run time: "8s", "2m05s", "1h02m". */
 const took = (ms: number) => {
@@ -190,12 +194,13 @@ export function contextReport(rows: TurnContextRow[], c: Limits, o: ContextRepor
         `last ${paint(level(s.last, c), ktok(s.last))}  avg ${paint(level(s.avg, c), ktok(s.avg))}  ` +
         `peak ${paint(level(s.peak, c), ktok(s.peak))}  compactions ${paint(compactionsStyle(s), compactionsText(s))}  ${usd(s.cost)}`,
     );
-    const table: Cell[][] = [["TIME", "TOOK", "KIND", "CONTEXT", "CHANGE", "COST", ""].map((h): Cell => [h, "bold"])];
+    const table: Cell[][] = [["BEGIN", "END", "TOOK", "KIND", "CONTEXT", "CHANGE", "COST", ""].map((h): Cell => [h, "bold"])];
     wr.forEach((r, i) => {
       const kind = r.kind ?? "turn";
-      // When the turn began; rows recorded before start_time existed only have their end.
+      // Rows recorded before start_time existed only have their end.
       table.push([
-        [stamp(r.start_time ?? r.time), "gray"],
+        [r.start_time === null ? "-" : stamp(r.start_time), "gray"],
+        [endStamp(r.time, r.start_time), "gray"],
         r.start_time === null ? ["-", "gray"] : took(r.time - r.start_time),
         [kind, KIND_STYLE[kind]],
         [ktok(r.context_tokens), level(r.context_tokens, c)],
@@ -204,7 +209,7 @@ export function contextReport(rows: TurnContextRow[], c: Limits, o: ContextRepor
         bar(r.context_tokens, scale, c),
       ]);
     });
-    out.push(...tableLines(table, [1, 3, 4, 5]).map((l) => `  ${l}`));
+    out.push(...tableLines(table, [2, 4, 5, 6]).map((l) => `  ${l}`));
   }
   if (idle.length) out.push("", paint("gray", `no turns in this period: ${idle.join(", ")}`));
   return out;
