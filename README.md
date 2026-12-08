@@ -44,7 +44,7 @@ Add `bin/` to your PATH, or call `bin/awm` (bash) or `bin\awm.cmd` (cmd/PowerShe
 |---|---|
 | `awm help [<command>\|env\|config]` | Commands, options and their defaults; environment variables; every config key with its default and your value. `awm <command> --help` works too. |
 | `awm start` | Run the scheduler daemon in the foreground. Stop it with Ctrl+C or `awm stop`. |
-| `awm send --to <worker> "text"` | Send a message as the human (`--reply-to <id>` to answer one). |
+| `awm send --to <worker> "text"` | Send a message as the human (`--reply-to <id>` to answer one). Plain `awm send` lets you pick the recipient from a list and write the message in an editor (`$EDITOR`; default Notepad on Windows, vim elsewhere). |
 | `awm goal <worker|pool> "condition"` | Make a worker keep working until the condition holds (Claude Code's `/goal`): an evaluator checks it each time the worker stops and sends it back while it does not hold. You get a message when the goal is met, or when the worker stops short (any message then makes it continue). `--clear` drops the goal; with no condition it shows goals. Write a condition the evaluator can check from the conversation, e.g. `"npm test exits 0 and its output is shown"`. A goal sent with `awm send "/goal ..."` does nothing: it arrives as text. |
 | `awm status` | Each worker's state, inbox size, context size, cache warmth, background tasks and today's spend. |
 | `awm cost [-d 7]` | Spend, turns and output tokens per day and worker. |

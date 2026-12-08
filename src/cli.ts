@@ -9,6 +9,7 @@ import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { adoptSession } from "./adopt.ts";
+import { editMessage, pickTarget, sendTargets } from "./compose.ts";
 import { claudeConfigDir, CLI_PATH, loadConfig, parsePeerAddress, pools, type Config } from "./config.ts";
 import { contextReport, parseWhen } from "./context-report.ts";
 import { ktok, paint, stateLabel, tableLines, usd, type Cell, type Style } from "./format.ts";
@@ -217,14 +218,32 @@ async function main() {
         allowPositionals: true,
         options: { to: { type: "string" }, "reply-to": { type: "string" }, from: { type: "string" } },
       });
-      if (!values.to) fail("send: --to is required");
-      let body = positionals.join(" ");
-      if (body === "-" || (!body && !process.stdin.isTTY)) body = await readStdin();
       const from = values.from ?? process.env.AWM_WORKER ?? "human";
       if (from !== "human" && !workerNames.has(from)) fail(`send: unknown sender "${from}"`);
-      const r = sendMessage(store, cfg, { from, to: values.to, body, replyTo: values["reply-to"] });
-      if (!r.ok) fail(`send: ${r.error}`);
-      console.log(`sent ${r.id}`);
+      const tty = !!process.stdin.isTTY && !!process.stdout.isTTY;
+      let body = positionals.join(" ");
+      let to = values.to;
+      if (!to) {
+        if (!tty || body === "-") fail("send: --to is required when not run in a terminal");
+        const targets = sendTargets(cfg, store);
+        if (!targets.length) fail("send: no workers in the config");
+        to = (await pickTarget(targets, "Send to:")) ?? undefined;
+        if (!to) {
+          process.exitCode = 1;
+          return;
+        }
+      }
+      if (body === "-" || (!body && !process.stdin.isTTY)) body = await readStdin();
+      let draft: string | undefined;
+      if (!body) {
+        const e = editMessage(to, values["reply-to"]);
+        if ("cancelled" in e) fail(`send: ${e.cancelled}`);
+        ({ body, file: draft } = e);
+      }
+      const r = sendMessage(store, cfg, { from, to, body, replyTo: values["reply-to"] });
+      if (!r.ok) fail(`send: ${r.error}${draft ? `\n     Your message is kept in ${draft}` : ""}`);
+      if (draft) fs.rmSync(draft, { force: true });
+      console.log(`sent ${r.id} to ${to}`);
       return;
     }
 

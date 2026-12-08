@@ -72,15 +72,21 @@ export const COMMANDS: Command[] = [
   {
     name: "send",
     group: "Messages",
-    usage: "awm send --to <name> [--reply-to <id>] [--from <name>] <text...>",
+    usage: "awm send [--to <name>] [--reply-to <id>] [--from <name>] [<text...>]",
     summary: "Send a message to a worker, pool, human or <peer>/<worker>",
+    about: [
+      "In a terminal, both may be left out: without --to you pick the recipient from a list of",
+      "workers, pools and peer workers (arrow keys and Enter, Esc cancels); without text an editor",
+      "opens a Markdown draft. Save and close it to send; an empty draft (or vim's :cq) cancels.",
+    ],
     args: [
-      ["--to <name>", "Required. A worker, a pool (a free member gets it), human, or <peer>/<worker>."],
+      ["--to <name>", "A worker, a pool (a free member gets it), human, or <peer>/<worker>.\nRequired when not run in a terminal."],
       ["--reply-to <id>", "Answer message <id>: the reply joins its thread (for a pool, the member on it)."],
       ["--from <name>", "Sender. Default: $AWM_WORKER (set in every worker's environment), else human."],
-      ["<text...>", 'The message. "-", or no text with piped input, reads it from stdin.'],
+      ["<text...>", 'The message. "-", or no text with piped input, reads it from stdin.\nNo text in a terminal: write it in the editor (see `awm help env`).'],
     ],
     notes: [
+      "If the message is refused after you wrote it in the editor, the draft file is kept and its path shown.",
       "Workers use their send_message tool; this is for you and for jobs a worker started in the background.",
       "A thread longer than maxHops messages is stopped and escalated to the human.",
     ],
@@ -318,6 +324,11 @@ function envLines(): string[] {
           "Passed on to workers, like the rest of the environment. ANTHROPIC_API_KEY/AUTH_TOKEN are\n" +
             "blanked when ANTHROPIC_BASE_URL is copied from ~/.claude/settings.json\n" +
             "(inheritAuthFromUserSettings). CLAUDECODE and CLAUDE_CODE_* are never passed on.",
+        ],
+        [
+          "VISUAL, EDITOR",
+          "Editor for `awm send` without text (the first one set; it may carry arguments, e.g.\n" +
+            `"code --wait"). Default: ${process.platform === "win32" ? "notepad.exe" : "vim"}. now: ${cur("VISUAL")}, ${cur("EDITOR")}`,
         ],
         ["NO_COLOR", "Set to turn colors off. FORCE_COLOR=1 forces them on when piped."],
       ],
