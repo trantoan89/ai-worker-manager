@@ -87,6 +87,7 @@ The daemon writes `meta.heartbeat` every tick. The CLI treats a heartbeat older 
 - `permissionMode: "dontAsk"`. A `PreToolUse` hook (`src/hooks.ts`) allows `Read`/`Write`/`Edit` of the worker's own notes file whatever its `allowedTools`.
 - Per-model `autoCompactWindow` / `effortLevel` go in through the inline `settings` option.
 - `workerEnv` strips the parent's `CLAUDECODE` / `CLAUDE_CODE_*` variables. This matters when the daemon is started from inside a Claude Code session.
+- `workerEnv` applies the top-level `env`, then the worker's own `env` (`null` removes a key), then `AWM_WORKER`/`AWM_CONFIG`, which no `env` may set (DESIGN.md §12).
 - `workerEnv` sets `AWM_WORKER`, which `awm send` uses as the sender. That is how detached jobs report back as their worker.
 
 **Messaging.** The `send_message` tool (`src/tools.ts`) creates **one in-process MCP server per worker**, with the worker's name built into the handler. The SDK does not tell a tool handler which session called it. `src/messages.ts` holds the shared send rules (threads, hop budget with escalation to `human`, batch formatting), used by both the tool and the CLI. A worker entry with `count` is expanded by `expandPools` (src/config.ts) into members `<name>-1..N` with `pool` set; the pool name is an address, and `pools(cfg)` maps it to its members.

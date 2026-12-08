@@ -1285,7 +1285,7 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
       resume,
       settingSources: ["project"],
       settings,
-      env: workerEnv(cfg, w.name),
+      env: workerEnv(cfg, w),
       permissionMode: "dontAsk",
       allowedTools: [
         ...(w.allowedTools ?? DEFAULT_ALLOWED_TOOLS),

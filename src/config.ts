@@ -14,6 +14,8 @@ export const NAME_RE = /^[a-z][a-z0-9_-]*$/i;
 export const DEFAULT_ALLOWED_TOOLS = ["Read", "Edit", "Write", "Glob", "Grep", "Bash"];
 /** Name of the in-process MCP server that gives every worker its send_message tool. */
 export const AWM_SERVER = "awm";
+/** Set by awm in every worker's environment; no `env` may set them. */
+export const RESERVED_ENV = new Set(["AWM_WORKER", "AWM_CONFIG"]);
 
 /** An MCP server a worker runs or connects to, as JSON in the config (DESIGN.md §12). */
 export type WorkerMcpServer = McpStdioServerConfig | McpSSEServerConfig | McpHttpServerConfig;
@@ -40,6 +42,11 @@ export interface WorkerConfig {
    * deny single tools through disallowedTools (DESIGN.md §12).
    */
   mcpServers?: Record<string, WorkerMcpServer>;
+  /**
+   * Env vars for this worker only, merged over the top-level `env` (its value wins);
+   * null leaves the key out of the worker's environment. Applies at the next open.
+   */
+  env?: Record<string, string | null>;
   /** Notes/handoff file. Default: <dataDir>/notes/<name>.md */
   notes?: string;
   /**
@@ -186,6 +193,7 @@ export function loadConfig(file = configPath()): Config {
   c.dbPath = path.join(c.dataDir, "awm.db");
   if (c.claudeConfigDir) c.claudeConfigDir = path.resolve(base, c.claudeConfigDir);
 
+  checkEnv(c.env, "env", false);
   c.workers = expandPools(c.workers);
   const names = new Set<string>();
   for (const w of c.workers) {
@@ -199,6 +207,8 @@ export function loadConfig(file = configPath()): Config {
       const ok = spec && typeof spec === "object" && ("command" in spec ? typeof spec.command === "string" : typeof (spec as { url?: unknown }).url === "string");
       if (!ok) throw new Error(`${w.name}: MCP server "${server}" needs a "command" (stdio) or a "url" (http, sse)`);
     }
+    if (w.env === null) delete w.env;
+    if (w.env !== undefined) checkEnv(w.env, `${w.name}: env`, true);
     w.workdir = path.resolve(base, w.workdir);
     w.notes = path.resolve(base, w.notes ?? path.join(c.dataDir, "notes", `${w.name}.md`));
     readInstructionsFile(w, base);
@@ -293,6 +303,16 @@ function readInstructionsFile(w: WorkerConfig, base: string): void {
   const trimmed = text.replace(/^﻿/, "").replace(/\r\n/g, "\n").trim();
   if (trimmed) w.instructions = trimmed;
   else delete w.instructions;
+}
+
+/** An `env` object: string values (or null, if `allowNull`), and not AWM_WORKER/AWM_CONFIG. */
+function checkEnv(env: unknown, at: string, allowNull: boolean): void {
+  if (typeof env !== "object" || env === null || Array.isArray(env)) throw new Error(`${at} must be an object: { "NAME": "value" }`);
+  for (const [k, v] of Object.entries(env)) {
+    if (RESERVED_ENV.has(k)) throw new Error(`${at}.${k}: awm sets ${k} itself`);
+    if (typeof v === "string" || (allowNull && v === null)) continue;
+    throw new Error(`${at}.${k} must be a string${allowNull ? " or null" : ""}, got ${JSON.stringify(v)}`);
+  }
 }
 
 /** Validates `peers` and fills in defaults (DESIGN.md §17). */
@@ -396,10 +416,11 @@ export function readUserAuth(): { apiKeyHelper?: string; baseUrl?: string } {
 /**
  * Environment for a worker's Claude Code process: the parent env minus any
  * Claude Code session variables (ids, messaging socket/token) this process may
- * have inherited, plus auth, an optional config dir, and the worker identity
+ * have inherited, plus auth, an optional config dir, the top-level `env`, the
+ * worker's own `env` over it (null drops a key), and last the worker identity
  * that `awm send` uses as the sender.
  */
-export function workerEnv(cfg: Config, worker: string): Record<string, string | undefined> {
+export function workerEnv(cfg: Config, worker: Pick<WorkerConfig, "name" | "env">): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = {};
   for (const [k, v] of Object.entries(process.env)) {
     if (k === "CLAUDECODE" || k === "CLAUDE_PID" || k === "CLAUDE_EFFORT") continue;
@@ -408,16 +429,22 @@ export function workerEnv(cfg: Config, worker: string): Record<string, string | 
     env[k] = v;
   }
   const auth = cfg.inheritAuthFromUserSettings ? readUserAuth() : {};
-  return {
+  const out: Record<string, string | undefined> = {
     ...env,
     ...(auth.baseUrl
       ? { ANTHROPIC_BASE_URL: auth.baseUrl, ANTHROPIC_API_KEY: "", ANTHROPIC_AUTH_TOKEN: "", CLAUDE_CODE_OAUTH_TOKEN: "" }
       : {}),
     ...(cfg.claudeConfigDir ? { CLAUDE_CONFIG_DIR: cfg.claudeConfigDir } : {}),
-    AWM_WORKER: worker,
-    AWM_CONFIG: cfg.configPath,
     ...cfg.env,
   };
+  // The SDK's env replaces the process environment, so a deleted key is really unset.
+  for (const [k, v] of Object.entries(worker.env ?? {})) {
+    if (v === null) delete out[k];
+    else out[k] = v;
+  }
+  out.AWM_WORKER = worker.name;
+  out.AWM_CONFIG = cfg.configPath;
+  return out;
 }
 
 /** Where Claude Code stores transcripts for workers. */

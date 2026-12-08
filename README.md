@@ -14,9 +14,11 @@ npm install
 cp awm.config.example.json awm.config.json   # then edit the workers
 ```
 
-Each worker has a `name` (its address), a `role`, a `workdir`, and optionally `model`, `effort`, `instructions` (or `instructionsFile`), `allowedTools`, `disallowedTools`, `mcpServers` and `notes`. Workers run with `permissionMode: "dontAsk"`, so anything not in `allowedTools` is denied, never asked.
+Each worker has a `name` (its address), a `role`, a `workdir`, and optionally `model`, `effort`, `instructions` (or `instructionsFile`), `allowedTools`, `disallowedTools`, `mcpServers`, `env` and `notes`. Workers run with `permissionMode: "dontAsk"`, so anything not in `allowedTools` is denied, never asked.
 
 Long instructions are easier to read and edit in their own file: use `"instructionsFile": "prompts/planner.md"` (relative to the config file) instead of `"instructions"`. The file is read when the daemon starts, so restart it after editing; a worker whose instructions changed starts a new session from its notes file (DESIGN.md §9).
+
+`env` sets environment variables for one worker, over the top-level `env` that every worker gets: the worker's value wins, and `null` leaves a team key out (so Claude Code's default applies). For example, subagents on Sonnet for the team but on Opus for the reviewer: top level `"env": {"CLAUDE_CODE_SUBAGENT_MODEL": "sonnet"}`, reviewer `"env": {"CLAUDE_CODE_SUBAGENT_MODEL": "opus"}`. A changed `env` applies the next time the worker's session opens (after a daemon restart); the session is resumed, not restarted. `AWM_WORKER` and `AWM_CONFIG` are set by awm and can't be overridden.
 
 `mcpServers` gives one worker extra MCP servers, in the same JSON form as Claude Code's `.mcp.json` (`command`/`args`/`env`, or `type` `http`/`sse` with `url`); their tools are allowed for that worker. For example, a browser for a QA worker (on Windows `npx` needs `cmd /c`):
 
