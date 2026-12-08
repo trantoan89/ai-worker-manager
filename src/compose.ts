@@ -111,27 +111,10 @@ export function pickTarget(targets: Target[], title: string): Promise<string | n
   });
 }
 
-const HEADER = "<!-- awm send:";
-
-/** The draft's first lines: an HTML comment, so it does not show in Markdown, and it is not sent. */
-export function draftTemplate(to: string, replyTo?: string): string {
-  return [
-    `${HEADER} message to ${to}${replyTo ? `, replying to ${replyTo}` : ""}.`,
-    "     Write it in Markdown below this comment, save, and close the editor to send it.",
-    "     An empty message cancels. This comment is not sent. -->",
-    "",
-    "",
-  ].join("\n");
-}
-
-/** The message in a saved draft: without the template comment, a BOM, CRLFs, and blank lines around it. */
+/** The message in a saved draft: without a BOM, CRLFs, and blank lines around it. */
 export function draftBody(text: string): string {
-  let t = text.replace(/^﻿/, "").replace(/\r\n/g, "\n").trimStart();
-  if (t.startsWith(HEADER)) {
-    const end = t.indexOf("-->");
-    t = end < 0 ? "" : t.slice(end + 3);
-  }
-  return t.trim();
+  // trim() also drops a BOM (U+FEFF counts as white space).
+  return text.replace(/\r\n/g, "\n").trim();
 }
 
 /** The editor command line and whether it needs a shell (a $VISUAL/$EDITOR may carry arguments). */
@@ -144,12 +127,12 @@ export function editorCommand(env: NodeJS.ProcessEnv, platform: NodeJS.Platform)
 export type EditResult = { body: string; file: string } | { cancelled: string };
 
 /**
- * Opens a draft `.md` file in the editor and waits for it to close. The draft
- * file stays on disk; the caller removes it once the message is stored.
+ * Opens an empty draft `.md` file in the editor and waits for it to close. The
+ * draft file stays on disk; the caller removes it once the message is stored.
  */
-export function editMessage(to: string, replyTo?: string): EditResult {
+export function editMessage(): EditResult {
   const file = path.join(os.tmpdir(), `awm-send-${Date.now()}.md`);
-  fs.writeFileSync(file, draftTemplate(to, replyTo));
+  fs.writeFileSync(file, "");
   const { cmd, shell } = editorCommand(process.env, process.platform);
   const r = shell
     ? spawnSync(`${cmd} "${file}"`, { stdio: "inherit", shell: true })

@@ -236,7 +236,7 @@ async function main() {
       if (body === "-" || (!body && !process.stdin.isTTY)) body = await readStdin();
       let draft: string | undefined;
       if (!body) {
-        const e = editMessage(to, values["reply-to"]);
+        const e = editMessage();
         if ("cancelled" in e) fail(`send: ${e.cancelled}`);
         ({ body, file: draft } = e);
       }

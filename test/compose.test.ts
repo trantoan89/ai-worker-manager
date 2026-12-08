@@ -1,23 +1,16 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { draftBody, draftTemplate, editorCommand, pickStep } from "../src/compose.ts";
+import { draftBody, editorCommand, pickStep } from "../src/compose.ts";
 
 describe("awm send draft", () => {
-  test("the template comment is not sent; an untouched draft is empty", () => {
-    const t = draftTemplate("dev", "m-1");
-    assert.match(t, /message to dev, replying to m-1/);
-    assert.equal(draftBody(t), "");
-    assert.equal(draftBody(`${t}# Plan\n\n- [ ] step one\n\n`), "# Plan\n\n- [ ] step one");
+  test("the text is sent as written, without blank lines around it; white space only is empty", () => {
+    assert.equal(draftBody("\n# Plan\n\n- [ ] step one\n\n"), "# Plan\n\n- [ ] step one");
+    assert.equal(draftBody("<!-- a note of mine -->\nhi"), "<!-- a note of mine -->\nhi");
+    assert.equal(draftBody(" \n\n"), "");
   });
 
   test("Notepad's BOM and CRLF line ends are dropped", () => {
-    const saved = `﻿${draftTemplate("dev").replace(/\n/g, "\r\n")}line 1\r\nline 2\r\n`;
-    assert.equal(draftBody(saved), "line 1\nline 2");
-  });
-
-  test("text without the template, or with the comment deleted, is kept as written", () => {
-    assert.equal(draftBody("<!-- a note of mine -->\nhi"), "<!-- a note of mine -->\nhi");
-    assert.equal(draftBody("\n\nhello\n"), "hello");
+    assert.equal(draftBody(`${String.fromCharCode(0xfeff)}line 1\r\nline 2\r\n`), "line 1\nline 2");
   });
 });
 
