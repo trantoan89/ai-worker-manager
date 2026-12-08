@@ -46,6 +46,9 @@ export interface UsageRow {
   kind?: TurnKind;
   /** Context size when the turn ended; written shortly after the row (setUsageContext). */
   context_tokens?: number | null;
+  /** auto-compact turns: the size just before and after the SDK compacted (the last time, if it did more than once). */
+  compact_pre?: number | null;
+  compact_post?: number | null;
 }
 
 /**
@@ -63,6 +66,8 @@ export interface TurnContextRow {
   kind: TurnKind | null;
   context_tokens: number;
   cost_usd: number;
+  compact_pre: number | null;
+  compact_post: number | null;
 }
 
 export interface MessageRow {
@@ -191,7 +196,9 @@ export class Store {
         cache_write_tokens INTEGER NOT NULL,
         kind TEXT,
         context_tokens INTEGER,
-        start_time INTEGER
+        start_time INTEGER,
+        compact_pre INTEGER,
+        compact_post INTEGER
       );
       CREATE INDEX IF NOT EXISTS usage_time ON usage (time);
       CREATE TABLE IF NOT EXISTS peers (
@@ -213,6 +220,8 @@ export class Store {
     if (!ucols.some((c) => c.name === "kind")) this.db.exec("ALTER TABLE usage ADD COLUMN kind TEXT");
     if (!ucols.some((c) => c.name === "context_tokens")) this.db.exec("ALTER TABLE usage ADD COLUMN context_tokens INTEGER");
     if (!ucols.some((c) => c.name === "start_time")) this.db.exec("ALTER TABLE usage ADD COLUMN start_time INTEGER");
+    if (!ucols.some((c) => c.name === "compact_pre")) this.db.exec("ALTER TABLE usage ADD COLUMN compact_pre INTEGER");
+    if (!ucols.some((c) => c.name === "compact_post")) this.db.exec("ALTER TABLE usage ADD COLUMN compact_post INTEGER");
   }
 
   tx<T>(fn: () => T): T {
@@ -448,8 +457,8 @@ export class Store {
   addUsage(u: UsageRow): number {
     const r = this.db
       .prepare(
-        `INSERT INTO usage (time, worker, session_id, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, kind, context_tokens, start_time)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO usage (time, worker, session_id, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, kind, context_tokens, start_time, compact_pre, compact_post)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         u.time,
@@ -463,6 +472,8 @@ export class Store {
         u.kind ?? null,
         u.context_tokens ?? null,
         u.start_time ?? null,
+        u.compact_pre ?? null,
+        u.compact_post ?? null,
       );
     return Number(r.lastInsertRowid);
   }
@@ -476,7 +487,7 @@ export class Store {
     if (!workers.length) return [];
     return this.db
       .prepare(
-        `SELECT time, start_time, worker, session_id, kind, context_tokens, cost_usd FROM usage
+        `SELECT time, start_time, worker, session_id, kind, context_tokens, cost_usd, compact_pre, compact_post FROM usage
          WHERE time >= ? AND time < ? AND context_tokens IS NOT NULL AND worker IN (${workers.map(() => "?").join(", ")})
          ORDER BY worker, time, id`,
       )

@@ -47,6 +47,16 @@ describe("turn context recording", () => {
         ["self", 14_000],
       ],
     );
+    assert.deepEqual(
+      rows.map((r) => [r.compact_pre, r.compact_post]),
+      [
+        [null, null],
+        [null, null],
+        [470_000, 12_000],
+        [null, null],
+      ],
+      "only the auto-compact turn has the sizes around the compaction",
+    );
     assert.ok(rows.every((r) => r.cost_usd === 0.25 && r.session_id === s.sessionId));
     assert.ok(rows.every((r) => r.start_time !== null && r.start_time <= r.time), "each turn's start is recorded");
     assert.ok(rows[0].start_time! < rows[1].start_time!);
@@ -119,6 +129,8 @@ describe("contextReport", () => {
     kind,
     context_tokens,
     cost_usd: 0.5,
+    compact_pre: null,
+    compact_post: null,
   });
   const rows = [
     row(1, "alice", 20_000),
@@ -184,6 +196,14 @@ describe("contextReport", () => {
   test("auto-compactions are counted separately", () => {
     const out = plain(contextReport([row(1, "alice", 70_000), row(2, "alice", 20_000, "auto-compact")], limits, opts));
     assert.match(out.find((l) => l.startsWith("alice"))!, /compactions 1 \(1 auto\)/);
+  });
+
+  test("an auto-compact turn shows the size just before and after the compaction", () => {
+    const auto = (min: number, pre: number, post: number | null) => ({ ...row(min, "alice", 60_000, "auto-compact"), compact_pre: pre, compact_post: post });
+    const out = plain(contextReport([row(1, "alice", 70_000), auto(2, 467_000, 45_000), auto(3, 467_000, null)], limits, opts));
+    assert.match(out.find((l) => l.includes("10:02:00"))!, /auto-compact 467K→45K +60K +-10K /);
+    assert.match(out.find((l) => l.includes("10:03:00"))!, /auto-compact 467K→\? +60K /, "post size unknown");
+    assert.match(out.find((l) => l.includes("10:01:00"))!, /turn +70K /);
   });
 
   test("no rows: says why", () => {

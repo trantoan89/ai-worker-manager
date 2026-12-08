@@ -122,6 +122,7 @@ export const COMMANDS: Command[] = [
     notes: [
       `<when>: ${WHEN}.`,
       "BEGIN and END are when the turn began and ended (END is only a time when it is the same day), TOOK how long it ran. Turns recorded by older versions have only an END.",
+      "An auto-compact turn is one during which the SDK compacted by itself; KIND adds the size just before and after that compaction (auto-compact 467K→45K). CONTEXT is still the size when the turn ended.",
       "Sizes are colored against T1/T2; see `awm help config`.",
     ],
   },

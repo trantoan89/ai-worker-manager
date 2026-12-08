@@ -143,8 +143,8 @@ interface Live {
   lastOutage: string | null;
   /** Context size last written by onApiCall; the blocks of one response repeat it, so they skip the write. */
   apiTokens?: number;
-  /** The SDK auto-compacted during the current turn (recorded as the turn's kind). */
-  autoCompacted?: boolean;
+  /** The SDK auto-compacted during the current turn: sizes before and after (the turn's kind and compact_pre/post). */
+  autoCompact?: { pre: number; post: number | null };
   /** last_api_time of the idle period an idle compaction was tried for: one try per idle period. */
   idleCompactFor?: number;
   /** When the current turn's system/init arrived (the usage row's start_time). */
@@ -924,9 +924,9 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
       onResult: (res: SDKResultMessage, apiError?: SDKAssistantMessageError) => {
         const live = this.live.get(name);
         if (!live) return;
-        const kind: TurnKind = live.compacting ? "compact" : live.autoCompacted ? "auto-compact" : live.inFlight ? "turn" : "self";
-        live.autoCompacted = false;
-        const usageId = this.recordUsage(name, live, res, kind); // every turn costs, /compact turns included
+        const kind: TurnKind = live.compacting ? "compact" : live.autoCompact ? "auto-compact" : live.inFlight ? "turn" : "self";
+        const usageId = this.recordUsage(name, live, res, kind, live.compacting ? undefined : live.autoCompact);
+        live.autoCompact = undefined; // every turn costs, /compact turns included
         // The context size at the end of this turn (awm context). It is also the worker's
         // current size, except after /compact: deliver() writes that itself.
         const compacting = live.compacting;
@@ -972,7 +972,7 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
         const post = postTokens === undefined ? "" : ` post=${postTokens}`;
         this.info(name, trigger === "auto" ? "auto-compact" : "compact-boundary", `trigger=${trigger} pre=${preTokens}${post}`);
         const live = this.live.get(name);
-        if (live && trigger === "auto") live.autoCompacted = true;
+        if (live && trigger === "auto") live.autoCompact = { pre: preTokens, post: postTokens ?? null };
         if (live && !live.closing && postTokens !== undefined) {
           live.apiTokens = postTokens;
           this.store.updateWorker(name, { context_tokens: postTokens });
@@ -1142,7 +1142,7 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
    * The SDK reports a running total per session (total_cost_usd), which continues
    * across resume. The cost of this turn is the increase since the last result.
    */
-  private recordUsage(name: string, live: Live, res: SDKResultMessage, kind: TurnKind): number {
+  private recordUsage(name: string, live: Live, res: SDKResultMessage, kind: TurnKind, auto?: Live["autoCompact"]): number {
     const total = typeof res.total_cost_usd === "number" ? res.total_cost_usd : 0;
     // A total below the base means the running total was reset (e.g. a fresh session or /clear).
     const cost = total >= live.costBase ? total - live.costBase : total;
@@ -1171,6 +1171,8 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
       cache_read_tokens: u.cache_read_input_tokens ?? 0,
       cache_write_tokens: u.cache_creation_input_tokens ?? 0,
       kind,
+      compact_pre: auto?.pre ?? null,
+      compact_post: auto?.post ?? null,
     });
   }
 

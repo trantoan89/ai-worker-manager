@@ -94,6 +94,13 @@ function bar(tokens: number, scale: number, c: Limits): string {
   return out.trimEnd();
 }
 
+/** The turn's kind; an auto-compaction also shows the size just before and after it ("auto-compact 467K→45K"). */
+function kindCell(r: TurnContextRow): Cell {
+  const kind = r.kind ?? "turn";
+  const sizes = r.compact_pre === null ? "" : ` ${ktok(r.compact_pre)}→${r.compact_post === null ? "?" : ktok(r.compact_post)}`;
+  return [kind + sizes, KIND_STYLE[kind]];
+}
+
 /** Growth of one turn: cyan when it shrank, yellow from half the turn headroom, red from all of it. */
 function changeCell(row: TurnContextRow, prev: TurnContextRow | undefined, c: Limits): Cell {
   if (!prev) return "";
@@ -196,13 +203,12 @@ export function contextReport(rows: TurnContextRow[], c: Limits, o: ContextRepor
     );
     const table: Cell[][] = [["BEGIN", "END", "TOOK", "KIND", "CONTEXT", "CHANGE", "COST", ""].map((h): Cell => [h, "bold"])];
     wr.forEach((r, i) => {
-      const kind = r.kind ?? "turn";
       // Rows recorded before start_time existed only have their end.
       table.push([
         [r.start_time === null ? "-" : stamp(r.start_time), "gray"],
         [endStamp(r.time, r.start_time), "gray"],
         r.start_time === null ? ["-", "gray"] : took(r.time - r.start_time),
-        [kind, KIND_STYLE[kind]],
+        kindCell(r),
         [ktok(r.context_tokens), level(r.context_tokens, c)],
         changeCell(r, wr[i - 1], c),
         [usd(r.cost_usd), r.cost_usd ? undefined : "gray"],
