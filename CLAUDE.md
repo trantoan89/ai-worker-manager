@@ -21,7 +21,7 @@ npm run typecheck                         # tsc -p . (noEmit); there is no linte
 npm test                                  # node:test, scheduler tests with fake sessions, no API calls (~7 s)
 node --no-warnings --test --test-name-pattern="preempt" "test/**/*.test.ts"   # run matching tests only
 npm run awm -- <command>                  # same as bin/awm (bash) or bin\awm.cmd
-npm run probe -- t1|t3|t4|t5|t7|t8|t9|all # SDK behaviour probes (probe/sdk-probe.ts); t9 uses a local fake API (free)
+npm run probe -- t1|t3|t4|t5|t7|t8|t9|t10|all # SDK behaviour probes (probe/sdk-probe.ts); t9 uses a local fake API (free)
 AWM_CONFIG=examples/smoke/awm.config.json bin/awm start   # two-worker smoke setup: M=1, 60 s cache TTL, isolated CLAUDE_CONFIG_DIR
 bin/awm supervise                         # daemon with crash restarts + rotating log; scripts/autostart.ps1 (Windows logon task) or scripts/autostart.sh (systemd user service) runs it unattended (DESIGN.md §15.4)
 ```
@@ -53,6 +53,7 @@ bin/awm supervise                         # daemon with crash restarts + rotatin
 | `shutdown-mode on\|off` | sets/clears `meta.shutdown_mode` (DESIGN.md §15.5) |
 | `adopt` | refuses while the daemon runs; sets the worker's `session_id` and `session_cost` |
 | `reset` | sets `workers.request = reset`; without a daemon, clears the session itself (`Store.dropSession`) |
+| `goal` | inserts a message with `kind = goal` (DESIGN.md §18) |
 | `relay --peer <p>` | run by a peer machine over ssh: stores its pushed messages, returns ours (DESIGN.md §17) |
 | `sync [<p>]` | one relay round with a peer, like the daemon's |
 
@@ -75,6 +76,7 @@ The daemon writes `meta.heartbeat` every tick. The CLI treats a heartbeat older 
 - An `init` arriving while the worker is `IDLE` with nothing in flight is a **self-started turn**: a background shell finished and woke the session. Mark the worker `BUSY`.
 - Compaction is sent as a `/compact` prompt. While `live.compacting` is true, `onResult` only records its cost, because `deliver()` or `compactIdle()` awaits the result via `nextResult()` (shared in `Manager.compact`).
 - A successful turn that handled mail from the human but sent no message has its final text forwarded to `human` as the reply (`checkHumanReply`, `auto-reply` event; DESIGN.md §11).
+- **Goals** (`src/goal.ts`, DESIGN.md §18). A `kind = goal` message is delivered alone as the bare prompt `/goal <condition>` (a slash command only runs when it is the whole prompt). Claude Code's evaluator keeps that one turn going until the condition holds. The manager learns the outcome only from the transcript's last `goal_status` record (`afterGoalTurn`): met → report to the setter; still active → the worker stopped short, report and keep `workers.goal`. A worker with a goal gets `goalTimeoutSec` instead of `busyTimeoutSec`, and its turn is interrupted at `dailyBudgetUsd`.
 - Account-wide API failures (`accountWideError`: rate limit, auth, overloaded, unreachable) pause all deliveries instead of using up the messages' retries (`enterOutage`/`endOutage`, DESIGN.md §13). The error label comes from the turn's synthetic assistant message and reaches `onResult` as `apiError`.
 - Cost: every result adds a `usage` row (`Manager.recordUsage`) with the turn's kind; the context size at the turn's end is filled in a moment later (`setUsageContext`) and is what `awm context` (`src/context-report.ts`) reports. `total_cost_usd` is a running total per session that continues across resume, so the turn's cost is the increase over `live.costBase`, which starts from `workers.session_cost` on resume.
 
@@ -100,7 +102,8 @@ Measured with Agent SDK 0.3.337 and Claude Code 2.1.337 on Windows. Details are 
 - When the API refuses a request (after the SDK's own retries), the turn still ends with a `result`: subtype `success`, `is_error: true`, `terminal_reason: "api_error"`, `api_error_status` (null if the connection was refused). The session stays open. 529 and connection refused are both labelled `server_error` (probe t9, a local fake API, no real calls).
 - A `PreToolUse` hook returning `permissionDecision: "allow"` overrides a `dontAsk` denial for that one call (probe t8).
 - `close()` does **not** kill background shells; they keep running as orphans. Call `stopTask` before closing (`WorkerSession.stopBackgroundTasks`).
-- `session_state_changed` is in the types but was never emitted, so don't depend on it.
+- `session_state_changed` is in the types but was never emitted, so don't depend on it. The same goes for `active_goal`.
+- `/goal <condition>` as the whole prompt sets the goal and works toward it in the same turn. Every evaluator check runs inside that turn (one `init`, one `result`; a failed check arrives as a synthetic "Stop hook feedback" user message). The goal's state is written only to the transcript, as `goal_status` attachments, and the goal survives close and resume. `/goal` and `/goal clear` cost nothing (probe t10).
 - On resume, the session keeps the system prompt recorded on its first request (`systemPrompt.snapshot`, on by default). A new `append` is ignored until compaction. `open()` compares `workers.prompt_hash` (`promptHash()` in `src/prompt.ts`) with the current value. If the worker's own role, instructions or pool changed, it starts fresh from notes. If only the shared parts changed, it resumes and sends the new text with the first delivery (DESIGN.md §9).
 - Transcript cleanup (`cleanupPeriodDays`) ages files by **mtime** and also runs in SDK sessions. A missing transcript on resume makes the manager start a fresh session seeded from the worker's notes file.
 - A transcript's last `cost-state` record holds the session's `totalCostUSD`; resume continues from it. `awm adopt` (`src/adopt.ts`) reads it to set `workers.session_cost`, so a CLI session taken over by a worker does not count its history as spend.

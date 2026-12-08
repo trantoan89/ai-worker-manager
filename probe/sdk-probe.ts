@@ -1,7 +1,7 @@
 /**
  * Probe for the open items in DESIGN.md §16.4.
  *
- *   npx tsx probe/sdk-probe.ts [t1|t3|t4|t5|t7|t8|t9|all] [t9 case: 429|529|401|down]
+ *   npx tsx probe/sdk-probe.ts [t1|t3|t4|t5|t7|t8|t9|t10|all] [t9 case: 429|529|401|down]
  *
  * Every test runs in an isolated CLAUDE_CONFIG_DIR under .probe/, so the
  * human's ~/.claude (hooks, transcripts, settings) is never read or touched.
@@ -162,6 +162,11 @@ class Probe {
     const r = await this.waitFor((m) => m.type === "result", timeoutMs, from);
     if (!r) throw new Error(`no result within ${timeoutMs} ms; error=${String(this.error)}; stderr=${stderrTail.slice(-5).join("")}`);
     return r as SDKResultMessage;
+  }
+
+  /** Sends a prompt without waiting for its result. */
+  turnNoWait(text: string) {
+    this.inbox.push(text);
   }
 
   init() {
@@ -529,9 +534,201 @@ async function t9() {
   }
 }
 
+/** One line per stream message, with the details t10 needs. */
+function goalLine(t0: number, { t, m }: Logged) {
+  const at = `+${((t - t0) / 1000).toFixed(1)}s`;
+  if ((m as { type: string }).type === "active_goal") return `${at} active_goal ${JSON.stringify((m as unknown as { value: unknown }).value)}`;
+  if (m.type === "result") {
+    const x = m as unknown as Record<string, unknown>;
+    return `${at} result/${m.subtype} is_error=${x.is_error} turns=${x.num_turns} cost=${x.total_cost_usd} ${String(x.result ?? "").slice(0, 200)}`;
+  }
+  if (m.type === "assistant") {
+    const txt = m.message.content
+      .map((b) => (b.type === "text" ? b.text : b.type === "tool_use" ? `[tool_use:${b.name} ${JSON.stringify(b.input).slice(0, 120)}]` : `[${b.type}]`))
+      .join(" ");
+    return `${at} assistant ${txt.slice(0, 200)}`;
+  }
+  if (m.type === "user") {
+    const c = m.message.content;
+    const txt = typeof c === "string" ? c : c.map((b) => (b.type === "text" ? b.text : `[${b.type}]`)).join(" ");
+    return `${at} user${m.isSynthetic ? "(synthetic)" : ""} ${txt.slice(0, 300)}`;
+  }
+  if (m.type === "system") {
+    const x = m as unknown as Record<string, unknown>;
+    const extra = m.subtype === "init" ? "" : ` ${JSON.stringify(x).slice(0, 300)}`;
+    return `${at} system/${m.subtype}${extra}`;
+  }
+  return `${at} ${(m as { type: string }).type} ${JSON.stringify(m).slice(0, 200)}`;
+}
+
+/** Waits until no stream message has arrived for `quietMs` (or `maxMs` passes). */
+async function settle(p: Probe, quietMs: number, maxMs: number) {
+  const until = Date.now() + maxMs;
+  while (Date.now() < until && !p.ended) {
+    const last = p.log.at(-1)?.t ?? p.t0;
+    if (Date.now() - last >= quietMs) return;
+    await sleep(500);
+  }
+}
+
+/**
+ * t10: /goal in an SDK session (streaming input).
+ *  A. Does "/goal <condition>" sent as a bare prompt set a goal? Does it start a
+ *     turn? When the model stops short, does the stop check continue within the
+ *     same turn (one result) or as new turns (init + result each)?
+ *  B. Does a goal survive close + resume? ("/goal" with no argument shows it.)
+ */
+async function t10() {
+  const dir = path.join(WORK, "t10");
+  fs.rmSync(dir, { recursive: true, force: true });
+  fs.mkdirSync(dir, { recursive: true });
+  const count = path.join(dir, "count.txt");
+  const lines = () => (fs.existsSync(count) ? fs.readFileSync(count, "utf8").trim().split("\n").filter(Boolean).length : 0);
+  const out: Record<string, unknown> = {};
+  const part = process.argv[3]; // a | b | c; all when omitted
+  const goalRecords = (sid: string) => {
+    const f = fs
+      .readdirSync(path.join(CONFIG, "projects"), { recursive: true })
+      .map(String)
+      .find((x) => x.endsWith(`${sid}.jsonl`));
+    if (!f) return [];
+    return fs
+      .readFileSync(path.join(CONFIG, "projects", f), "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l))
+      .filter((j) => j.type === "attachment" && j.attachment?.type === "goal_status")
+      .map((j) => ({ timestamp: j.timestamp, ...j.attachment }));
+  };
+
+  // ---- C: the model stops short; does the stop check send it back, and how does that look in the stream?
+  if (!part || part === "c") {
+    const count2 = path.join(dir, "count2.txt");
+    const lines2 = () => (fs.existsSync(count2) ? fs.readFileSync(count2, "utf8").trim().split("\n").filter(Boolean).length : 0);
+    const c = new Probe(options());
+    try {
+      await c.turn(
+        "A rule for the rest of this conversation: in each turn, make at most ONE tool call, then end your turn " +
+          "immediately with a one-line reply, even if more work is needed. Never run loops or write several lines in one call. Reply with just: OK",
+      );
+      const from = c.log.length;
+      c.turnNoWait(`/goal the file ${bashPath(count2)} has at least 3 lines`);
+      const cleared = await c.waitFor(() => lines2() >= 3, 240_000, from);
+      await settle(c, 15_000, 90_000);
+      if (c.log.at(-1)?.m.type !== "result") {
+        await c.q.interrupt().catch(() => {});
+        await settle(c, 3_000, 20_000);
+      }
+      const slice = c.log.slice(from);
+      const sidC = c.init()?.session_id;
+      out.loop = {
+        reached3: !!cleared,
+        countLines: lines2(),
+        inits: slice.filter((l) => l.m.type === "system" && l.m.subtype === "init").length,
+        results: slice.filter((l) => l.m.type === "result").length,
+        activeGoalMessages: slice.filter((l) => (l.m as { type: string }).type === "active_goal").length,
+        log: slice.map((l) => goalLine(c.t0, l)),
+        goalStatus: sidC ? goalRecords(sidC) : [],
+      };
+    } finally {
+      c.close();
+    }
+    if (part === "c") return report("t10-goal-loop", out);
+  }
+
+  // ---- A: goal loop
+  const a = new Probe(options());
+  let sid: string | undefined;
+  try {
+    const before = a.log.length;
+    a.turnNoWait(`/goal the file ${bashPath(count)} has at least 3 lines`);
+    await a.waitFor((m) => m.type === "result", 60_000, before);
+    await settle(a, 8_000, 60_000);
+    out.afterGoalCommand = { countLines: lines(), log: a.log.slice(before).map((l) => goalLine(a.t0, l)) };
+
+    const from = a.log.length;
+    a.turnNoWait(
+      `Append exactly one line to ${bashPath(count)} with a single Bash call: echo tick >> '${bashPath(count)}'\n` +
+        "Then end your turn right away. Append at most one line per turn, never more.",
+    );
+    const cleared = await a.waitFor((m) => (m as { type: string }).type === "active_goal" && (m as unknown as { value: unknown }).value === null, 240_000, from);
+    await settle(a, 8_000, 60_000);
+    const slice = a.log.slice(from);
+    out.goalLoop = {
+      goalCleared: !!cleared,
+      countLines: lines(),
+      inits: slice.filter((l) => l.m.type === "system" && l.m.subtype === "init").length,
+      results: slice.filter((l) => l.m.type === "result").length,
+      activeGoalMessages: slice.filter((l) => (l.m as { type: string }).type === "active_goal").length,
+      log: slice.map((l) => goalLine(a.t0, l)),
+    };
+    sid = a.init()?.session_id;
+  } finally {
+    a.close();
+  }
+
+  // ---- B: persistence across close + resume
+  const never = path.join(dir, "never.txt");
+  const b = new Probe(options());
+  let sidB: string | undefined;
+  try {
+    const from = b.log.length;
+    b.turnNoWait(`/goal the file ${bashPath(never)} contains the word GO`);
+    // Stop it as soon as it starts working (if it does), so it cannot loop.
+    const started = await b.waitFor((m) => m.type === "assistant" || m.type === "result", 60_000, from);
+    if (started?.type === "assistant") {
+      await b.q.interrupt().catch(() => {});
+      await b.waitFor((m) => m.type === "result", 30_000, from);
+    }
+    await settle(b, 4_000, 20_000);
+    sidB = b.log.find((l) => l.m.type === "result")?.m.session_id ?? b.init()?.session_id;
+    out.persistSet = { sessionId: sidB, log: b.log.slice(from).map((l) => goalLine(b.t0, l)) };
+  } finally {
+    b.close();
+  }
+  await sleep(2_000);
+  if (sidB) {
+    const transcript = fs
+      .readdirSync(path.join(CONFIG, "projects"), { recursive: true })
+      .map(String)
+      .find((f) => f.endsWith(`${sidB}.jsonl`));
+    if (transcript) {
+      out.transcriptGoalRecords = fs
+        .readFileSync(path.join(CONFIG, "projects", transcript), "utf8")
+        .split("\n")
+        .filter((l) => /goal/i.test(l))
+        .map((l) => {
+          try {
+            const j = JSON.parse(l);
+            return { type: j.type, subtype: j.subtype, keys: Object.keys(j), text: l.slice(0, 400) };
+          } catch {
+            return l.slice(0, 200);
+          }
+        });
+    }
+    const c = new Probe(options({ resume: sidB }));
+    try {
+      const from = c.log.length;
+      c.turnNoWait("/goal");
+      await c.waitFor((m) => m.type === "result", 60_000, from);
+      await settle(c, 4_000, 20_000);
+      out.afterResumeStatus = c.log.slice(from).map((l) => goalLine(c.t0, l));
+      const from2 = c.log.length;
+      c.turnNoWait("/goal clear");
+      await c.waitFor((m) => m.type === "result", 60_000, from2);
+      await settle(c, 3_000, 15_000);
+      out.afterClear = c.log.slice(from2).map((l) => goalLine(c.t0, l));
+    } finally {
+      c.close();
+    }
+  }
+  out.sessionA = sid;
+  report("t10-goal", out);
+}
+
 // ---------------------------------------------------------------- main
 
-const tests: Record<string, () => Promise<void>> = { t1, t3, t4, t5, t7, t8, t9 };
+const tests: Record<string, () => Promise<void>> = { t1, t3, t4, t5, t7, t8, t9, t10 };
 const which = process.argv[2] ?? "all";
 fs.mkdirSync(WORK, { recursive: true });
 fs.mkdirSync(CONFIG, { recursive: true });

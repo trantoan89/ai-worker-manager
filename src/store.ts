@@ -33,6 +33,11 @@ export interface WorkerRow {
    * /compact also shows as state COMPACTING.
    */
   compacting_since: number | null;
+  /**
+   * The goal the manager tracks for this worker's session (`awm goal`, DESIGN.md §18):
+   * JSON WorkerGoal (src/goal.ts), or null when none is set.
+   */
+  goal: string | null;
 }
 
 /** One finished turn (including /compact turns) and what it cost. */
@@ -89,7 +94,11 @@ export interface MessageRow {
   attempts: number;
   /** For a message sent to a pool: the pool's name, kept after to_name is set to the member it was assigned to. */
   pool?: string | null;
+  /** "goal": `awm goal`, delivered alone as a bare /goal command (DESIGN.md §18); null for a normal message. */
+  kind?: MessageKind | null;
 }
+
+export type MessageKind = "goal";
 
 /** Relay state of another machine (DESIGN.md §17). */
 export interface PeerRow {
@@ -138,6 +147,7 @@ const WORKER_COLUMNS = new Set([
   "session_cost",
   "prompt_hash",
   "compacting_since",
+  "goal",
 ]);
 
 /** Local midnight of the current day, in ms. */
@@ -222,8 +232,10 @@ export class Store {
     if (!cols.some((c) => c.name === "session_cost")) this.db.exec("ALTER TABLE workers ADD COLUMN session_cost REAL");
     if (!cols.some((c) => c.name === "prompt_hash")) this.db.exec("ALTER TABLE workers ADD COLUMN prompt_hash TEXT");
     if (!cols.some((c) => c.name === "compacting_since")) this.db.exec("ALTER TABLE workers ADD COLUMN compacting_since INTEGER");
+    if (!cols.some((c) => c.name === "goal")) this.db.exec("ALTER TABLE workers ADD COLUMN goal TEXT");
     const mcols = this.db.prepare("PRAGMA table_info(messages)").all() as unknown as { name: string }[];
     if (!mcols.some((c) => c.name === "pool")) this.db.exec("ALTER TABLE messages ADD COLUMN pool TEXT");
+    if (!mcols.some((c) => c.name === "kind")) this.db.exec("ALTER TABLE messages ADD COLUMN kind TEXT");
     const ucols = this.db.prepare("PRAGMA table_info(usage)").all() as unknown as { name: string }[];
     if (!ucols.some((c) => c.name === "kind")) this.db.exec("ALTER TABLE usage ADD COLUMN kind TEXT");
     if (!ucols.some((c) => c.name === "context_tokens")) this.db.exec("ALTER TABLE usage ADD COLUMN context_tokens INTEGER");
@@ -268,14 +280,14 @@ export class Store {
   }
 
   /**
-   * Forgets a closed worker's session: its next open starts a new one. Only
+   * Forgets a closed worker's session (and the goal set in it): its next open starts a new one. Only
    * when the worker is CLOSED with no request pending, checked in the same
    * statement, so a daemon cannot open it in between. Returns whether it did.
    */
   dropSession(name: string): boolean {
     const r = this.db
       .prepare(
-        "UPDATE workers SET session_id = NULL, context_tokens = NULL, prompt_hash = NULL, request = NULL WHERE name = ? AND state = 'CLOSED' AND (request IS NULL OR request = 'reset')",
+        "UPDATE workers SET session_id = NULL, context_tokens = NULL, prompt_hash = NULL, goal = NULL, request = NULL WHERE name = ? AND state = 'CLOSED' AND (request IS NULL OR request = 'reset')",
       )
       .run(name);
     return Number(r.changes) === 1;
@@ -294,9 +306,9 @@ export class Store {
   insertMessage(m: Omit<MessageRow, "attempts" | "pool">) {
     this.db
       .prepare(
-        "INSERT INTO messages (id, from_name, to_name, time, body, reply_to, thread_id, hops, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO messages (id, from_name, to_name, time, body, reply_to, thread_id, hops, status, kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       )
-      .run(m.id, m.from_name, m.to_name, m.time, m.body, m.reply_to, m.thread_id, m.hops, m.status);
+      .run(m.id, m.from_name, m.to_name, m.time, m.body, m.reply_to, m.thread_id, m.hops, m.status, m.kind ?? null);
   }
 
   message(id: string): MessageRow | undefined {

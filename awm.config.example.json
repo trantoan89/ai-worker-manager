@@ -13,6 +13,7 @@
   "preempt": false,
   "maxHops": 20,
   "busyTimeoutSec": 3600,
+  "goalTimeoutSec": 14400,
   "maxRetries": 3,
   "notify": true,
   "dailyBudgetUsd": 20,

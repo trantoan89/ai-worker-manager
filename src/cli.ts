@@ -16,7 +16,8 @@ import { COMMANDS, HELP_TOPICS, helpText } from "./help.ts";
 import { Manager } from "./manager.ts";
 import { relayRound, remoteCommand, serveRelay, sshTransport } from "./peers.ts";
 import { shutdownCommand, SHUTDOWN_DELAY_SEC } from "./power.ts";
-import { sendMessage } from "./messages.ts";
+import { CLEAR_GOAL, parseGoal } from "./goal.ts";
+import { sendGoal, sendMessage } from "./messages.ts";
 import { supervise } from "./supervise.ts";
 import { startOfToday, Store, type MessageRow, type WorkerRow } from "./store.ts";
 import { printer, watch } from "./watch.ts";
@@ -82,6 +83,16 @@ function printMessage(m: MessageRow) {
   const to = m.pool ? `${m.to_name} (via pool ${m.pool})` : m.to_name;
   console.log(`[${time(m.time)}] ${m.from_name} -> ${to}  (${extra.join(" ")})`);
   console.log(m.body.replace(/^/gm, "    "));
+}
+
+/** A worker's goal on one line (awm goal, awm status). */
+function goalLine(w: WorkerRow): string | null {
+  const g = parseGoal(w.goal);
+  if (!g) return null;
+  const stopped = g.stoppedAt
+    ? paint("yellow", `; stopped short ${ago(g.stoppedAt)} ago (a message makes it continue), last check: ${g.reason ?? "none"}`)
+    : "";
+  return `${paint("bold", w.name)}: ${g.condition}  ${paint("gray", `(set by ${g.from} ${ago(g.setAt)} ago)`)}${stopped}`;
 }
 
 async function readStdin(): Promise<string> {
@@ -191,6 +202,41 @@ async function main() {
       return;
     }
 
+    case "goal": {
+      const { values, positionals } = parseArgs({ args, allowPositionals: true, options: { clear: { type: "boolean" } } });
+      const [to, ...rest] = positionals;
+      const condition = rest.join(" ");
+      const queuedGoals = (name: string) =>
+        store
+          .queued(name)
+          .filter((m) => m.kind === "goal")
+          .map((m) => `${paint("bold", name)}: ${paint("cyan", `queued ${m.id}`)} ${m.body === CLEAR_GOAL ? "clear the goal" : m.body}`);
+      if (!to || (!values.clear && !condition)) {
+        const poolNames = [...pools(cfg).keys()];
+        const names = to ? [pools(cfg).has(to) ? to : needWorker(to).name] : [...workerNames, ...poolNames];
+        let shown = 0;
+        for (const name of names) {
+          const w = workerNames.has(name) ? store.worker(name) : undefined;
+          const lines = [w ? goalLine(w) : null, ...queuedGoals(name)].filter((l) => l !== null);
+          lines.forEach((l) => console.log(l));
+          shown += lines.length;
+        }
+        if (!shown) console.log(to ? `${to} has no goal` : "no worker has a goal");
+        return;
+      }
+      const from = process.env.AWM_WORKER ?? "human";
+      if (from !== "human" && !workerNames.has(from)) fail(`goal: unknown sender "${from}"`);
+      const r = sendGoal(store, cfg, { from, to, condition: values.clear ? CLEAR_GOAL : condition });
+      if (!r.ok) fail(`goal: ${r.error}`);
+      console.log(
+        values.clear
+          ? `queued ${r.id}: ${to}'s goal is cleared with its next delivery`
+          : `queued ${r.id}: ${to} gets the goal with its next delivery; reports go to ${from}`,
+      );
+      if (!daemonAlive(store)) console.log("no daemon is running: it is delivered once one starts");
+      return;
+    }
+
     case "status": {
       const alive = daemonAlive(store);
       console.log(
@@ -228,6 +274,8 @@ async function main() {
         ]);
       }
       table(rows);
+      const goals = store.workers().filter((w) => workerNames.has(w.name)).map(goalLine).filter((l) => l !== null);
+      if (goals.length) console.log(["", "goals:", ...goals.map((l) => `  ${l}`)].join("\n"));
       for (const [pool, members] of pools(cfg)) {
         const n = counts.get(pool) ?? 0;
         if (n) {

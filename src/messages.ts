@@ -1,4 +1,5 @@
 import { mayUsePeer, NAME_RE, parsePeerAddress, pools, RESERVED_NAMES, type Config } from "./config.ts";
+import { CLEAR_GOAL, goalCondition, isClear } from "./goal.ts";
 import { newId, type MessageRow, type Store } from "./store.ts";
 
 export type SendResult = { ok: true; id: string } | { ok: false; error: string };
@@ -139,4 +140,35 @@ export function formatBatch(msgs: MessageRow[], preface?: string): string {
     parts.push("", head, m.body);
   }
   return parts.join("\n");
+}
+
+/**
+ * Queue a goal (`awm goal`, DESIGN.md §18): delivered alone, as a bare /goal
+ * command, to a worker or (any free member of) a pool on this machine. Reports
+ * on it go back to `from`. CLEAR_GOAL as the condition clears the worker's goal.
+ */
+export function sendGoal(store: Store, cfg: Config, g: { from: string; to: string; condition: string }): SendResult {
+  const clear = isClear(g.condition);
+  const workers = cfg.workers.map((w) => w.name);
+  const valid = clear ? workers : [...workers, ...pools(cfg).keys()];
+  if (!valid.includes(g.to)) {
+    return { ok: false, error: `${clear ? "clear a goal of" : "a goal goes to"} a worker${clear ? "" : " or pool"} of this machine, not "${g.to}". Valid: ${valid.join(", ")}` };
+  }
+  if (g.to === g.from) return { ok: false, error: "a worker cannot set its own goal" };
+  const body = clear ? CLEAR_GOAL : goalCondition(g.condition);
+  if (!body) return { ok: false, error: "empty goal condition" };
+  const id = newId("m");
+  store.insertMessage({
+    id,
+    from_name: g.from,
+    to_name: g.to,
+    time: Date.now(),
+    body,
+    reply_to: null,
+    thread_id: newId("t"),
+    hops: 1,
+    status: "queued",
+    kind: "goal",
+  });
+  return { ok: true, id };
 }

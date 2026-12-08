@@ -64,8 +64,8 @@ export const COMMANDS: Command[] = [
     about: [
       "One row per worker: STATE (\"BUSY (compacting)\" while the SDK compacts, e.g. an auto-compaction",
       "mid-turn), INBOX (queued messages), CONTEXT (colored against T2 while the cache is warm, else T1),",
-      "LAST API call, CACHE warm/cold, BG (background tasks), TODAY's spend and SESSION id. Then pool mail,",
-      "spend against dailyBudgetUsd, shutdown mode, peers, and API outages.",
+      "LAST API call, CACHE warm/cold, BG (background tasks), TODAY's spend and SESSION id. Then goals,",
+      "pool mail, spend against dailyBudgetUsd, shutdown mode, peers, and API outages.",
     ],
   },
   {
@@ -82,6 +82,29 @@ export const COMMANDS: Command[] = [
     notes: [
       "Workers use their send_message tool; this is for you and for jobs a worker started in the background.",
       "A thread longer than maxHops messages is stopped and escalated to the human.",
+    ],
+  },
+  {
+    name: "goal",
+    group: "Messages",
+    usage: "awm goal [<worker|pool> [<condition...> | --clear]]",
+    summary: "Make a worker keep working until a condition holds (Claude Code's /goal)",
+    about: [
+      "The goal is queued like a message and sent to the worker's session alone, as a bare /goal command.",
+      "Each time the worker stops, a separate evaluator checks the condition and, while it does not hold,",
+      "sends the worker back to work: one long turn. Whoever set the goal gets a message when it is met, or",
+      "when the worker stops short (it gave a reason, or the turn was interrupted or failed). A goal that",
+      "stopped short stays set: any message to the worker makes it continue.",
+    ],
+    args: [
+      ["<worker|pool>", "Who gets the goal (for a pool, a free member). Without a condition: show its goal."],
+      ["<condition...>", "What must hold, written so the evaluator can check it from the conversation, e.g. \"npm test exits 0\"."],
+      ["--clear", "Drop the worker's goal (sends /goal clear)."],
+    ],
+    notes: [
+      "With no arguments: every worker's goal. awm status shows them too.",
+      "Reports go to $AWM_WORKER when a worker runs this command, else to the human.",
+      "A goal's turn may run up to goalTimeoutSec instead of busyTimeoutSec, and is interrupted when dailyBudgetUsd is reached.",
     ],
   },
   {
@@ -319,6 +342,7 @@ const CONFIG_KEYS: [keyof typeof DEFAULTS | "dailyBudgetUsd" | "shutdownScript" 
   ["preempt", "At maxOpen, close the least-recently-used idle worker (context < t1) for one with mail"],
   ["maxHops", "Messages per thread before it is stopped and escalated to the human"],
   ["busyTimeoutSec", "A turn running longer is interrupted and the human told"],
+  ["goalTimeoutSec", "The same for a worker with a goal (awm goal), whose turn runs until the goal is met"],
   ["maxRetries", "Delivery attempts per message (and failed starts per worker) before giving up"],
   ["notify", "Windows toast + beep for each message to the human"],
   ["dailyBudgetUsd", "Stop starting turns once today's spend (all workers) reaches this. Unset = no limit"],

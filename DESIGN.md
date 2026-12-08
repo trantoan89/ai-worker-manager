@@ -72,6 +72,7 @@ Validation at startup:
 | `idle_since` | When the current `IDLE` period started. |
 | `turn_started_at` | Used for `BUSY_TIMEOUT`. |
 | `compacting_since` | Set while the SDK reports it is compacting (`system/status` `compacting`), e.g. an auto-compaction mid-turn; cleared by the next status, the compact boundary, the turn's result, or close. Shown only by `awm status`. |
+| `goal` | The goal set with `awm goal` and its last state (§18), or empty. |
 
 ### Message
 
@@ -88,6 +89,7 @@ Validation at startup:
 | `status` | `queued`, `in_flight`, `done`, `failed`, `blocked` (§10), or `outbound` (for another machine, waiting for the relay, §17). |
 | `attempts` | Number of delivery attempts. |
 | `pool` | For a message sent to a pool: the pool's name, kept after assignment. |
+| `kind` | `goal` for `awm goal` (§18): delivered alone as a bare `/goal` command. Otherwise empty. |
 
 An **inbox** is all messages with `to = worker` and `status = queued`, ordered by `time`.
 
@@ -417,7 +419,7 @@ awm detach planner             # manager: state = CLOSED; queued messages are de
   - In `dontAsk`, anything that would prompt is denied instead of waiting.
   - Never use `bypassPermissions`: `allowed_tools` does not limit it.
   - `BUSY_TIMEOUT` catches anything that still hangs.
-- **A read-only role cannot run ad-hoc code.** A reviewer allowed only `npm test` cannot run `node -e` or a script, and allowing any interpreter (`Bash(node:*)`) would let it run anything, including file writes and `git commit`, in the coder's tree. So a reviewer that needs to run code to check something asks the coder for a test that shows it, then runs that test through `npm test` (pilot finding; see the reviewer in `awm.config.example.json`). A reviewer with full `Bash` in its own worktree is future work (§18).
+- **A read-only role cannot run ad-hoc code.** A reviewer allowed only `npm test` cannot run `node -e` or a script, and allowing any interpreter (`Bash(node:*)`) would let it run anything, including file writes and `git commit`, in the coder's tree. So a reviewer that needs to run code to check something asks the coder for a test that shows it, then runs that test through `npm test` (pilot finding; see the reviewer in `awm.config.example.json`). A reviewer with full `Bash` in its own worktree is future work (§19).
 - **Extra MCP servers per worker** (`mcpServers` on a worker entry, JSON: stdio `command`/`args`/`env`, or `type` `http`/`sse` with `url`). They are passed to the SDK next to the in-process `awm` server, whose name is reserved. Giving a worker a server is the opt-in to its tools, so `mcp__<server>` is added to that worker's allowlist; `disallowedTools` can still deny single tools (`mcp__<server>__<tool>`). Other workers get no such server. Example: a QA worker with a browser (`@playwright/mcp`, headless, isolated profile) for manual testing of a web app.
 - **The notes file is always writable.** A `PreToolUse` hook (`src/hooks.ts`) returns `permissionDecision: "allow"` for `Read`/`Write`/`Edit` of the worker's own notes file, whatever the role's `allowed_tools`. Without it, a read-only role (a reviewer with only `Read`/`Grep`) is denied in `dontAsk` mode and loses its only recovery path (§13). Every other path falls through to the normal rules. Verified by probe t8 (§16.4).
 
@@ -499,7 +501,7 @@ Notes:
 
 ### 15.2 Manager CLI
 
-`awm start`, `awm supervise`, `awm stop`, `awm send`, `awm status`, `awm cost`, `awm context`, `awm inbox`, `awm log`, `awm events`, `awm watch`, `awm attach`, `awm detach`, `awm adopt`, `awm reset` (§11), `awm shutdown-mode` (§15.5), `awm sync`/`awm relay` (§17).
+`awm start`, `awm supervise`, `awm stop`, `awm send`, `awm status`, `awm cost`, `awm context`, `awm inbox`, `awm log`, `awm events`, `awm watch`, `awm attach`, `awm detach`, `awm adopt`, `awm reset` (§11), `awm shutdown-mode` (§15.5), `awm sync`/`awm relay` (§17), `awm goal` (§18).
 
 `awm watch [<worker|pool>...] [-f]` (`src/watch.ts`) shows what workers are doing, step by step: mail received, tool calls, assistant text, errors, compactions. The daemon does not report this; Claude Code appends every step to the session transcript as the turn runs, so `watch` reads the transcript of each worker's `session_id` (from the DB). It only reads files, so it works mid-turn, while a worker is attached, and with no daemon. The history comes from the end of the file, read backwards in growing chunks (transcripts can be hundreds of MB); `-f` then polls for appended lines, reading only complete ones, and moves to the new transcript when the worker's `session_id` changes. Subagents write their own files (`<session>/subagents/`), which are not read: only the `Agent` call shows.
 
@@ -632,6 +634,7 @@ Tested on 2026-12-05 with `probe/sdk-probe.ts` (Agent SDK 0.3.337, Claude Code 2
 | 7 | SDK session → `claude -p --resume <id>` → SDK `resume` again | **Works, and the session id stays the same.** The final SDK turn recalled facts from both the SDK turn and the CLI turn, and all of them are in one transcript file. Interactive `claude --resume` was then checked by hand through `awm attach`/`detach`: the human's turns went into the same transcript file under the same session id, and the manager's next turn recalled a code word given in the interactive session. |
 | 8 | Can a `PreToolUse` hook let a `dontAsk` worker with no `Read`/`Write`/`Edit` allowed write and edit one specific file? | **Yes.** `permissionDecision: "allow"` for the notes path let `Write` and `Edit` succeed; a `Write` to another path in the same turn was still denied. |
 | 9 | What does a turn look like when the API refuses every request? (A local fake API answered 429, 529, 401, or nothing was listening; no real API calls.) | After the SDK's own retries (`api_retry` messages, `CLAUDE_CODE_MAX_RETRIES=2` in the test): a synthetic assistant message with `error` = `rate_limit` (429), `authentication_failed` (401), `server_error` (529, and also connection refused), then a `result` with subtype `success`, `is_error: true`, `terminal_reason: "api_error"`, `api_error_status` = the HTTP status (`null` when the connection was refused), `total_cost_usd: 0`. The session stays open. No `rate_limit_event` was sent (API key). |
+| 10 | How does `/goal` behave in an SDK session? (probe t10, 2026-12-08) | `/goal <condition>` as the whole prompt sets the goal (a synthetic assistant message "Goal set: …") and starts working toward it in the **same turn**. Each evaluator check that fails shows up mid-turn as a synthetic user message "Stop hook feedback: [condition]: reason", and the worker goes on: 3 checks were still **one `init` and one `result`**. No `active_goal` message was emitted. The state is recorded only in the transcript, as `goal_status` attachments (set: `met:false, sentinel:true`; check: `met`, `reason`, and once met `iterations`; clear: `met:true, sentinel:true`). After close and resume, `/goal` showed the goal still active; `/goal` and `/goal clear` ran with no API call (`num_turns: 0`, cost 0). §18. |
 
 Later measurement (2026-12-07, Claude Code 2.1.337, `claude -p` with Haiku):
 - A session started with `--append-system-prompt "The codeword is ALPHA."` and resumed with `--append-system-prompt "The codeword is BETA."` still answered ALPHA.
@@ -691,7 +694,51 @@ Teams on several computers, each run by its own `awm` daemon with its own databa
 - On the connecting side, outbound mail for a reachable peer is unfinished work: the computer stays on until it is sent. Mail for a peer whose last round failed does not hold it (it goes the next time both are on), nor does mail for a passive peer, which fetches it itself.
 - A round under way delays the power-off until it ends, since it may bring mail, but a round alone never arms shutdown mode (it runs every `pollSec`).
 
-## 18. Future work
+## 18. Goals
+
+`awm goal <worker|pool> <condition>` makes a worker keep working until a condition holds, using Claude Code's `/goal` (`src/goal.ts`). While a goal is set, a separate evaluator model checks the condition each time the worker stops. If the condition does not hold yet, the evaluator gives its reason as "Stop hook feedback" and the worker goes on. Without a goal, a worker ends its turn whenever it thinks it is done.
+
+**How Claude Code runs `/goal` in an SDK session** (probe t10, §16.4):
+- The command runs only when it is the whole prompt. Inside a delivery batch (§7) it is just text, which is why a goal sent with `awm send` never took effect.
+- `/goal <condition>` sets the goal and at once starts working toward it, in the same turn. All evaluator checks happen **within that one turn**: one `init`, one `result`. So a goal run is one long `BUSY` turn.
+- When the condition is met, the goal clears itself and the turn ends.
+- The SDK stream carries no goal state: the `active_goal` messages in `sdk.d.ts` were never emitted. The transcript does record it, as `goal_status` attachments:
+
+  | Record | Fields |
+  |---|---|
+  | set | `met: false, sentinel: true` |
+  | check | `met`, `reason`; once met also `iterations`, `durationMs` |
+  | clear | `met: true, sentinel: true` |
+
+- The goal is kept in the transcript: after close and resume, `/goal` (status, no API call) still shows it.
+- `/goal` (status) and `/goal clear` are local commands: one `init` and one `result`, no API call, no cost.
+- When the worker stops with a reason the evaluator accepts as a blocker, or the API refuses a request, the goal **pauses**. The next message continues it (strings in the Claude Code binary; not probed).
+
+**Delivery.** A goal is a message with `kind = goal`, so it is scheduled like any mail: slots, budget, outages, pools (a free member gets it).
+- It is delivered **alone, as the bare command** `/goal <condition>`; mail queued before it goes first, in a batch of its own (`deliver()`). The condition is put on one line.
+- If the session has a note pending (§9: transcript lost, instructions changed), the note goes first, as a turn of its own (`live.prep`; its result is awaited like `/compact`), because a slash command cannot carry it.
+- The condition `clear` (`awm goal <worker> --clear`) sends `/goal clear`. A clear must name a worker, not a pool.
+- Once the `/goal` has run (a `goal_status` record newer than the delivery), the message is `done` however the turn ended. Sending it again would start the goal over. A goal whose turn failed before the command ran is retried like any message.
+
+**Tracking** (`workers.goal`, JSON `WorkerGoal`: condition, setter, goal message id, when set, last reason, when it last stopped short). It is set when the goal is delivered. After every turn of a worker that has a goal, the manager reads the last `goal_status` record (backwards from the end of the transcript, at most 8 MB):
+- **met**: the goal is cleared and the setter gets a message from the worker: "met its goal after N check(s)", the last check's reason, and the turn's final text. Event `goal-met`.
+- **still active**: the turn ended with the goal unmet. The worker stopped short (gave a reason and the goal paused), or the turn was interrupted or failed. The goal stays set with `stoppedAt` and the last reason, and the setter is told the same way, with how to continue (any message) or drop it (`--clear`). Event `goal-stopped`.
+- **cleared**: forgotten, no report. Event `goal-cleared`.
+- `/goal` did not set anything (no new record, e.g. a condition Claude Code refuses): the setter is told, with the turn's text. Event `goal-not-set`.
+
+More details:
+- Reports go to whoever set the goal: the human, or a worker (`awm goal` run by a worker reads `$AWM_WORKER`). They answer the goal message (`reply_to`), so a reply continues the thread.
+- A goal message from the human gets no auto-reply (§11); the report replaces it.
+- **On open** (`syncGoal`):
+  - A resumed session follows its transcript: a goal set with `/goal` while attached is picked up as set by the human (event `goal-found`), and one cleared there is forgotten.
+  - A new session replacing one that had a goal (its transcript was lost or the instructions changed) gets the goal queued again after the mail that opened it (event `goal-requeued`).
+  - `awm reset` forgets the goal with the session (`Store.dropSession`).
+- **Time and money.** A worker with a goal may run one turn up to `goalTimeoutSec` (default 4 h) instead of `busyTimeoutSec`. Its turn is also interrupted once `dailyBudgetUsd` is reached, since `dailyBudgetUsd` otherwise only stops new turns and a goal's turn could run on for hours. Interrupting pauses the goal, and the setter is told.
+- `awm goal` without a condition shows goals (set, stopped short, queued); `awm status` lists them under the worker table.
+
+**Writing conditions.** The evaluator judges from the conversation, not by running anything. Write conditions it can check from what the worker showed, e.g. "`npm test` exits 0 and its output is shown". In probe t10 the evaluator refused "the file has 3 lines" until the worker ran `wc -l`.
+
+## 19. Future work
 
 - Message priorities.
 - Turn-count time slices for fairness (§6).

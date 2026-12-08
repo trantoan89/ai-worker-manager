@@ -157,6 +157,14 @@ export class FakeSession implements SessionLike {
     this.hooks.onBackgroundTasks(tasks.length);
   }
 
+  /**
+   * Claude Code records a goal's state in the transcript only (probe t10): a set
+   * (met false, sentinel), each evaluator check (met, reason), a clear (met, sentinel).
+   */
+  goalStatus(a: { condition: string; met: boolean; sentinel?: boolean; reason?: string; iterations?: number }) {
+    this.h.appendTranscript(this.sessionId!, { type: "attachment", timestamp: new Date().toISOString(), attachment: { type: "goal_status", ...a } });
+  }
+
   /** The session process dies. */
   crash(error = "boom") {
     this.end(false, new Error(error));
@@ -240,6 +248,7 @@ export class Harness {
       preempt: false,
       maxHops: 20,
       busyTimeoutSec: 60,
+      goalTimeoutSec: 120,
       maxRetries: 3,
       notify: true,
       shutdownScriptTimeoutSec: 30,
@@ -310,11 +319,20 @@ export class Harness {
     fs.rmSync(this.dir, { recursive: true, force: true });
   }
 
-  /** Simulates Claude Code writing a transcript, so resume finds it. */
+  transcriptPath(sessionId: string) {
+    return path.join(this.cfg.claudeConfigDir!, "projects", "test", `${sessionId}.jsonl`);
+  }
+
+  /** Simulates Claude Code writing a transcript, so resume finds it. A resumed session appends to its transcript. */
   writeTranscript(sessionId: string) {
-    const p = path.join(this.cfg.claudeConfigDir!, "projects", "test");
-    fs.mkdirSync(p, { recursive: true });
-    fs.writeFileSync(path.join(p, `${sessionId}.jsonl`), "{}\n");
+    const file = this.transcriptPath(sessionId);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    if (!fs.existsSync(file)) fs.writeFileSync(file, "{}\n");
+  }
+
+  appendTranscript(sessionId: string, record: object) {
+    this.writeTranscript(sessionId);
+    fs.appendFileSync(this.transcriptPath(sessionId), JSON.stringify(record) + "\n");
   }
 
   send(to: string, body: string, from = "human", replyTo?: string): string {

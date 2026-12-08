@@ -4,6 +4,7 @@ import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   AWM_SERVER,
+  claudeConfigDir,
   DEFAULT_ALLOWED_TOOLS,
   pools,
   readUserAuth,
@@ -12,7 +13,8 @@ import {
   type Config,
   type WorkerConfig,
 } from "./config.ts";
-import { formatBatch, sendMessage } from "./messages.ts";
+import { goalCommand, goalCondition, goalState, isClear, lastGoalRecord, parseGoal, type GoalRecord, type WorkerGoal } from "./goal.ts";
+import { formatBatch, sendGoal, sendMessage } from "./messages.ts";
 import { createNotifier, type Notifier } from "./notify.ts";
 import { promptHash, systemPromptAppend } from "./prompt.ts";
 import { WorkerSession, type SessionFactory, type SessionHooks, type SessionLike } from "./session.ts";
@@ -21,6 +23,7 @@ import { relayRound, sshTransport, type RelayTransport } from "./peers.ts";
 import { runScript, SHUTDOWN_DELAY_SEC, shutdownCommand, shutdownComputer } from "./power.ts";
 import { newId, startOfToday, type MessageRow, type Store, type TurnKind, type WorkerRow } from "./store.ts";
 import { SEND_MESSAGE_TOOL, awmServer } from "./tools.ts";
+import { transcriptFile } from "./watch.ts";
 
 /** Injectable dependencies and timings (tests shrink the timings and fake the sessions). */
 export interface ManagerDeps {
@@ -121,6 +124,11 @@ interface PowerOff {
   at?: number;
 }
 
+/** Transcript timestamps vs Date.now(): the same clock, but written a moment apart. */
+const CLOCK_SLACK_MS = 2_000;
+
+const resultText = (res: SDKResultMessage) => ("result" in res && typeof res.result === "string" ? res.result.trim() : "");
+
 /** In-memory state of an open worker. The DB row holds the durable part. */
 interface Live {
   session: SessionLike;
@@ -151,6 +159,8 @@ interface Live {
   idleCompactFor?: number;
   /** When the current turn's system/init arrived (the usage row's start_time). */
   turnStart?: number;
+  /** deliver() sent a note as a turn of its own before a goal, and awaits its result itself. */
+  prep?: boolean;
 }
 
 /** The scheduler daemon (DESIGN.md §5–§8). */
@@ -263,8 +273,9 @@ export class Manager {
     this.printHumanMessages();
     await this.handleRequests();
     this.relayPeers(now);
-    await this.checkStuck(now);
-    const paused = this.poweringOff(now) || this.budgetPaused(now);
+    const overBudget = this.budgetPaused(now);
+    await this.checkStuck(now, overBudget);
+    const paused = this.poweringOff(now) || overBudget;
     // How many deliveries may start this tick: none while paused, one at a time while probing an outage.
     let slots = paused ? 0 : this.deliverySlots(now);
     // While nothing may start, pool mail stays in its pool, for whichever member is free later.
@@ -685,6 +696,7 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
         `Your notes file ${notes} holds notes from earlier work: read it before continuing.)`;
     }
     if (r.session_id && !resume) this.store.updateWorker(name, { session_id: null, context_tokens: null });
+    this.syncGoal(name, r, resume);
 
     let session: SessionLike;
     try {
@@ -715,8 +727,12 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
   private async deliver(name: string) {
     const live = this.live.get(name);
     if (!live || !this.ready(live, Date.now())) return;
-    const msgs = this.store.queued(name);
-    if (!msgs.length) return;
+    const queued = this.store.queued(name);
+    if (!queued.length) return;
+    // A goal goes alone, as a bare /goal command; the mail queued before it goes first (DESIGN.md §18).
+    const goal = queued[0].kind === "goal" ? queued[0] : undefined;
+    const cut = queued.findIndex((m) => m.kind === "goal");
+    const msgs = goal ? [goal] : cut < 0 ? queued : queued.slice(0, cut);
     const ids = msgs.map((m) => m.id);
     const s = live.session;
 
@@ -742,16 +758,34 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
         this.store.updateWorker(name, { state: "BUSY" });
       }
 
+      if (goal && live.preface) {
+        // A slash command cannot carry the note (e.g. "read your notes file"), so it goes first, as a turn of its own.
+        live.prep = true;
+        s.send(`${live.preface}\n\n(A goal is set for you right after this. Reply with just: OK)`);
+        const pr = await s.nextResult(this.cfg.busyTimeoutSec * 1000);
+        live.prep = false;
+        if (!pr || s.ended || live.closing) throw new Error("the note before the goal got no answer");
+        if (pr.is_error) throw new Error(`the note before the goal failed: ${"result" in pr ? pr.result : pr.subtype}`);
+        live.preface = undefined;
+      }
+
       if (s.ended || live.closing) throw new Error("session ended before delivery");
-      s.send(formatBatch(msgs, live.preface));
+      if (goal) {
+        s.send(goalCommand(goal.body));
+        if (!isClear(goal.body)) {
+          const g: WorkerGoal = { condition: goalCondition(goal.body), from: goal.from_name, msgId: goal.id, setAt: Date.now() };
+          this.store.updateWorker(name, { goal: JSON.stringify(g) });
+        }
+      } else s.send(formatBatch(msgs, live.preface));
       live.preface = undefined;
       if (live.promptHash) {
         this.store.updateWorker(name, { prompt_hash: live.promptHash });
         live.promptHash = undefined;
       }
-      this.info(name, "deliver", `${ids.length} message(s): ${ids.join(",")}`);
+      this.info(name, "deliver", goal ? `goal ${goal.id}: ${goalCommand(goal.body)}` : `${ids.length} message(s): ${ids.join(",")}`);
     } catch (e) {
       live.compacting = false;
+      live.prep = false;
       this.finishDelivery(name, false, String((e as Error)?.message ?? e), live.lastOutage ?? undefined);
       if (!s.ended && !live.closing) this.store.updateWorker(name, { state: "IDLE", idle_since: Date.now(), turn_started_at: null });
       this.kick();
@@ -867,7 +901,10 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
    * as its reply. A turn that sent anything (e.g. passed the work on) is left alone.
    */
   private checkHumanReply(name: string, ids: string[], since: number, text: string) {
-    const fromHuman = this.store.messages(ids).filter((m) => m.from_name === "human" || m.from_name.endsWith("/human"));
+    // A goal gets its own report (afterGoalTurn), not the final text as a reply.
+    const fromHuman = this.store
+      .messages(ids)
+      .filter((m) => m.kind !== "goal" && (m.from_name === "human" || m.from_name.endsWith("/human")));
     if (!fromHuman.length || this.store.sentSince(name, since) > 0) return;
     const last = fromHuman.at(-1)!;
     if (!text.trim()) {
@@ -878,6 +915,102 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
       `(Forwarded by AI Worker Manager: ${name} ended its turn without calling send_message. This is the final text of that turn.)\n\n` + text.trim();
     const r = sendMessage(this.store, this.cfg, { from: name, to: "human", body, replyTo: last.id });
     this.info(name, "auto-reply", r.ok ? `final text forwarded to human as ${r.id} (reply_to=${last.id})` : `could not forward the final text: ${r.error}`);
+  }
+
+  // ------------------------------------------------------------ goals (DESIGN.md §18)
+
+  /** The last goal_status record of a session's transcript (Claude Code writes the goal's state only there). */
+  private goalRecord(name: string, sessionId: string | undefined): GoalRecord | null {
+    if (!sessionId) return null;
+    try {
+      const file = transcriptFile(claudeConfigDir(this.cfg), this.workerConfig(name).workdir, sessionId);
+      return file ? lastGoalRecord(file) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** After the turn of a goal message. `rec`: the record its /goal wrote; null if the command did not run. */
+  private afterGoalMessage(name: string, res: SDKResultMessage, msg: MessageRow, rec: GoalRecord | null) {
+    if (rec) return this.afterGoalTurn(name, res, rec);
+    // The turn failed before the command ran (the message is tried again), or Claude Code refused it.
+    if (this.store.message(msg.id)?.status === "queued") return;
+    const text = resultText(res) || res.subtype;
+    if (isClear(msg.body)) return this.info(name, "goal-clear", `no goal was cleared: ${text}`);
+    this.store.updateWorker(name, { goal: null });
+    this.info(name, "goal-not-set", text);
+    this.goalReport(name, msg.from_name, msg.id, `(AI Worker Manager: the goal for ${name} was not set.)\n\n${text}`);
+  }
+
+  /**
+   * After a turn of a worker with a goal. Its stop check keeps the turn going until
+   * the goal is met, so a turn that ended with the goal unmet means the worker
+   * stopped short: it gave a reason, or the turn was interrupted or failed. Both
+   * outcomes are reported to whoever set the goal.
+   */
+  private afterGoalTurn(name: string, res: SDKResultMessage, rec: GoalRecord) {
+    const tracked = parseGoal(this.store.worker(name)?.goal);
+    const state = goalState(rec);
+    if (state === "cleared") {
+      if (tracked) this.store.updateWorker(name, { goal: null });
+      this.info(name, "goal-cleared", rec.condition);
+      return;
+    }
+    if (!tracked) return;
+    const text = resultText(res);
+    const final = text ? `\n\nThe final text of its turn:\n${text}` : "";
+    if (state === "met") {
+      this.store.updateWorker(name, { goal: null });
+      const checks = rec.iterations ? ` after ${rec.iterations} check(s)` : "";
+      this.info(name, "goal-met", `${rec.condition}${checks}`);
+      this.goalReport(name, tracked.from, tracked.msgId, `(AI Worker Manager: ${name} met its goal${checks}.)\n\nGoal: ${rec.condition}\nLast check: ${rec.reason ?? "-"}${final}`);
+      return;
+    }
+    const goal: WorkerGoal = { ...tracked, stoppedAt: Date.now(), ...(rec.reason ? { reason: rec.reason } : {}) };
+    this.store.updateWorker(name, { goal: JSON.stringify(goal) });
+    this.info(name, "goal-stopped", rec.reason ?? "not checked yet");
+    this.goalReport(
+      name,
+      tracked.from,
+      tracked.msgId,
+      `(AI Worker Manager: ${name} ended its turn before its goal was met.)\n\nGoal: ${rec.condition}\nLast check: ${rec.reason ?? "none yet"}${final}\n\n` +
+        `The goal stays set: any message to ${name} makes it continue. To drop the goal: awm goal ${name} --clear`,
+    );
+  }
+
+  /** A report on a goal, from the worker to whoever set it, as an answer to the goal message. */
+  private goalReport(name: string, to: string, replyTo: string | null, body: string) {
+    if (to !== "human" && !this.cfg.workers.some((w) => w.name === to)) to = "human";
+    const r = sendMessage(this.store, this.cfg, { from: name, to, body, replyTo: replyTo && this.store.message(replyTo) ? replyTo : null });
+    if (!r.ok) this.info(name, "goal-report-failed", r.error);
+  }
+
+  /**
+   * On open. A resumed session: follow its transcript, where the human may have set
+   * or cleared a goal with /goal while attached. A new session (the transcript was
+   * lost, or the instructions changed): the goal lived in the old conversation, so
+   * it is queued again.
+   */
+  private syncGoal(name: string, r: WorkerRow, resume: string | undefined) {
+    const tracked = parseGoal(r.goal);
+    if (!resume) {
+      if (!tracked) return;
+      this.store.updateWorker(name, { goal: null });
+      const res = sendGoal(this.store, this.cfg, { from: tracked.from, to: name, condition: tracked.condition });
+      this.info(name, "goal-requeued", res.ok ? `${res.id}: the new session gets the goal again` : res.error);
+      return;
+    }
+    const rec = this.goalRecord(name, resume);
+    if (!rec) return;
+    const active = goalState(rec) === "active";
+    if (!active && tracked) {
+      this.store.updateWorker(name, { goal: null });
+      this.info(name, "goal-cleared", `${tracked.condition} (no longer set in the session)`);
+    } else if (active && tracked?.condition !== rec.condition) {
+      const g: WorkerGoal = { condition: rec.condition, from: "human", msgId: null, setAt: rec.time };
+      this.store.updateWorker(name, { goal: JSON.stringify(g) });
+      this.info(name, "goal-found", `${rec.condition} (set in the session, e.g. while attached)`);
+    }
   }
 
   private async closeWorker(name: string, reason: string) {
@@ -950,12 +1083,19 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
         live.lastOutage = outage;
         if (outage) this.enterOutage(name, outage);
         else if (ok) this.endOutage(name);
-        if (live.compacting) return; // deliver() awaits the compaction result itself
+        // deliver() awaits the result of its /compact, or of the note it sends before a goal, itself.
+        if (live.compacting || live.prep) return;
         const why = ok ? undefined : "result" in res && res.result ? `${res.subtype}: ${res.result.slice(0, 200)}` : res.subtype;
         const batch = live.inFlight;
+        const since = live.deliveredAt ?? 0;
+        const goalMsg = batch ? this.store.messages(batch).find((m) => m.kind === "goal") : undefined;
+        // The goal's state, from the transcript (DESIGN.md §18); read only while there is one to follow.
+        const goalRec = goalMsg || this.store.worker(name)?.goal ? this.goalRecord(name, res.session_id) : null;
+        // A /goal that ran did its job however the turn ended: sent again, it would start the goal over.
+        const goalRan = !!goalMsg && !!goalRec && goalRec.time >= since - CLOCK_SLACK_MS;
         if (batch) {
-          this.finishDelivery(name, ok, why, outage ?? undefined);
-          if (ok) this.checkHumanReply(name, batch, live.deliveredAt ?? 0, "result" in res ? res.result : "");
+          this.finishDelivery(name, ok || goalRan, why, goalRan ? undefined : (outage ?? undefined));
+          if (ok) this.checkHumanReply(name, batch, since, "result" in res ? res.result : "");
         } else this.info(name, "self-turn-done", res.subtype);
         live.interruptedAt = null;
         this.store.updateWorker(name, {
@@ -965,6 +1105,8 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
           session_id: res.session_id,
           last_api_time: live.session.lastApiTime ?? null,
         });
+        if (goalMsg) this.afterGoalMessage(name, res, goalMsg, goalRan ? goalRec : null);
+        else if (goalRec) this.afterGoalTurn(name, res, goalRec);
         this.kick();
       },
       onRateLimit: (status: string, resetsAt: number | undefined) => {
@@ -1019,15 +1161,27 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
 
   // ------------------------------------------------------------ stuck turns, attach/detach (DESIGN.md §6, §11)
 
-  private async checkStuck(now: number) {
+  /**
+   * Interrupts a turn running past busyTimeoutSec (goalTimeoutSec for a worker with a
+   * goal), and closes the session if that does not end it. A goal's turn is also
+   * interrupted when the daily budget is reached: it would run on until the goal is met.
+   */
+  private async checkStuck(now: number, overBudget: boolean) {
     for (const [name, live] of this.live) {
       const r = this.store.worker(name);
       if (r?.state !== "BUSY" || !r.turn_started_at) continue;
-      if (now - r.turn_started_at <= this.cfg.busyTimeoutSec * 1000) continue;
+      const goal = !!r.goal;
+      const limit = goal ? this.cfg.goalTimeoutSec : this.cfg.busyTimeoutSec;
+      const budgetStop = goal && overBudget;
+      if (now - r.turn_started_at <= limit * 1000 && !budgetStop) continue;
       if (!live.interruptedAt) {
         live.interruptedAt = now;
-        this.info(name, "interrupt", `turn running for ${Math.round((now - r.turn_started_at) / 60_000)} min`);
-        this.notifyHuman(`Worker ${name} exceeded BUSY_TIMEOUT (${this.cfg.busyTimeoutSec}s); its turn was interrupted.`);
+        this.info(name, "interrupt", `turn running for ${Math.round((now - r.turn_started_at) / 60_000)} min${budgetStop ? ", daily budget reached" : ""}`);
+        this.notifyHuman(
+          budgetStop
+            ? `Worker ${name} was working toward its goal when the daily budget was reached; its turn was interrupted.`
+            : `Worker ${name} exceeded ${goal ? "goalTimeoutSec" : "BUSY_TIMEOUT"} (${limit}s); its turn was interrupted.`,
+        );
         void live.session.interrupt();
       } else if (now - live.interruptedAt > this.deps.interruptGraceMs) {
         await this.closeWorker(name, "stuck after interrupt");

@@ -30,17 +30,17 @@ export function findTranscripts(configDir: string, sessionId: string): string[] 
 }
 
 /**
- * The session's running total cost: `totalCostUSD` of the last `cost-state` record in the transcript.
- * Claude Code appends that record and continues the total from it on resume (DESIGN.md §14).
- * Reads backwards from the end in chunks, so large transcripts are not read whole.
+ * The last record of a transcript whose line contains `needle` and that `accept` maps to a
+ * value (not undefined). Reads backwards from the end in chunks, at most `maxBytes`, so
+ * large transcripts are not read whole.
  */
-export function transcriptCost(file: string): number | null {
+export function lastRecord<T>(file: string, needle: string, accept: (rec: Record<string, unknown>) => T | undefined, maxBytes = TAIL_MAX): T | null {
   const fd = fs.openSync(file, "r");
   try {
     const size = fs.fstatSync(fd).size;
     let end = size;
     let carry = "";
-    while (end > 0 && size - end < TAIL_MAX) {
+    while (end > 0 && size - end < maxBytes) {
       const start = Math.max(0, end - TAIL_CHUNK);
       const buf = Buffer.alloc(end - start);
       fs.readSync(fd, buf, 0, buf.length, start);
@@ -49,10 +49,10 @@ export function transcriptCost(file: string): number | null {
       // The first piece may be the tail of a line that starts in the previous chunk.
       carry = start > 0 ? lines.shift()! : "";
       for (let i = lines.length - 1; i >= 0; i--) {
-        if (!lines[i].includes('"cost-state"')) continue;
+        if (!lines[i].includes(needle)) continue;
         try {
-          const rec = JSON.parse(lines[i]);
-          if (rec.type === "cost-state" && typeof rec.totalCostUSD === "number") return rec.totalCostUSD;
+          const v = accept(JSON.parse(lines[i]));
+          if (v !== undefined) return v;
         } catch {
           // a half-written last line; keep looking
         }
@@ -63,6 +63,16 @@ export function transcriptCost(file: string): number | null {
   } finally {
     fs.closeSync(fd);
   }
+}
+
+/**
+ * The session's running total cost: `totalCostUSD` of the last `cost-state` record in the transcript.
+ * Claude Code appends that record and continues the total from it on resume (DESIGN.md §14).
+ */
+export function transcriptCost(file: string): number | null {
+  return lastRecord(file, '"cost-state"', (rec) =>
+    rec.type === "cost-state" && typeof rec.totalCostUSD === "number" ? (rec.totalCostUSD as number) : undefined,
+  );
 }
 
 export interface AdoptResult {

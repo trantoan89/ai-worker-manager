@@ -112,6 +112,11 @@ export interface Config {
   preempt: boolean;
   maxHops: number;
   busyTimeoutSec: number;
+  /**
+   * Like busyTimeoutSec, for a worker with a goal (DESIGN.md §18): its stop check keeps
+   * one turn going until the goal is met, so that turn may run much longer.
+   */
+  goalTimeoutSec: number;
   maxRetries: number;
   /** Desktop notification (Windows toast + beep) for each message to the human. */
   notify: boolean;
@@ -154,6 +159,7 @@ export const DEFAULTS = {
   preempt: false,
   maxHops: 20,
   busyTimeoutSec: 3600,
+  goalTimeoutSec: 14_400,
   maxRetries: 3,
   notify: true,
   shutdownScriptTimeoutSec: 30,
@@ -215,6 +221,9 @@ export function loadConfig(file = configPath()): Config {
   }
   if (!(typeof c.shutdownScriptTimeoutSec === "number" && c.shutdownScriptTimeoutSec > 0)) {
     throw new Error(`shutdownScriptTimeoutSec must be a positive number, got ${JSON.stringify(c.shutdownScriptTimeoutSec)}`);
+  }
+  if (!(typeof c.goalTimeoutSec === "number" && c.goalTimeoutSec > 0)) {
+    throw new Error(`goalTimeoutSec must be a positive number, got ${JSON.stringify(c.goalTimeoutSec)}`);
   }
   if (!(c.cacheTtlSec > 0)) throw new Error(`cacheTtlSec must be a positive number, got ${JSON.stringify(c.cacheTtlSec)}`);
   if (!(c.cacheMarginSec >= 0 && c.cacheMarginSec < c.cacheTtlSec)) {
