@@ -9,7 +9,7 @@ import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { adoptSession } from "./adopt.ts";
-import { CLI_PATH, loadConfig, parsePeerAddress, pools, type Config } from "./config.ts";
+import { claudeConfigDir, CLI_PATH, loadConfig, parsePeerAddress, pools, type Config } from "./config.ts";
 import { contextReport, parseWhen } from "./context-report.ts";
 import { ktok, paint, stateLabel, tableLines, usd, type Cell, type Style } from "./format.ts";
 import { COMMANDS, HELP_TOPICS, helpText } from "./help.ts";
@@ -19,6 +19,7 @@ import { shutdownCommand, SHUTDOWN_DELAY_SEC } from "./power.ts";
 import { sendMessage } from "./messages.ts";
 import { supervise } from "./supervise.ts";
 import { startOfToday, Store, type MessageRow, type WorkerRow } from "./store.ts";
+import { printer, watch } from "./watch.ts";
 
 const HEARTBEAT_STALE_MS = 5_000;
 
@@ -348,6 +349,37 @@ total: ${usd(total)}`);
       for (const e of store.events(Number(values.n ?? 40), positionals[0])) {
         console.log(`[${time(e.time)}] ${e.worker ? `${e.worker}: ` : ""}${e.kind}${e.detail ? ` - ${e.detail}` : ""}`);
       }
+      return;
+    }
+
+    case "watch": {
+      const { values, positionals } = parseArgs({
+        args,
+        allowPositionals: true,
+        options: { follow: { type: "boolean", short: "f" }, n: { type: "string", short: "n" }, verbose: { type: "boolean", short: "v" } },
+      });
+      const count = Number(values.n ?? 20);
+      if (!Number.isInteger(count) || count < 0) fail("watch: -n must be a whole number");
+      const groups = pools(cfg);
+      const names: string[] = [];
+      for (const p of positionals) {
+        const members = groups.get(p)?.map((m) => m.name) ?? [needWorker(p).name];
+        for (const m of members) if (!names.includes(m)) names.push(m);
+      }
+      const workers = cfg.workers.filter((w) => (names.length ? names.includes(w.name) : true));
+      const stop = new AbortController();
+      process.on("SIGINT", () => stop.abort());
+      const width = values.verbose || !process.stdout.isTTY ? Infinity : process.stdout.columns;
+      await watch({
+        store,
+        configDir: claudeConfigDir(cfg),
+        workers: workers.map((w) => ({ name: w.name, workdir: w.workdir })),
+        count,
+        follow: values.follow,
+        verbose: values.verbose,
+        signal: stop.signal,
+        out: printer((l) => console.log(l), workers.length > 1 ? Math.max(...workers.map((w) => w.name.length)) : 0, width),
+      });
       return;
     }
 

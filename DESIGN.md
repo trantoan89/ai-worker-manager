@@ -499,7 +499,9 @@ Notes:
 
 ### 15.2 Manager CLI
 
-`awm start`, `awm supervise`, `awm stop`, `awm send`, `awm status`, `awm cost`, `awm context`, `awm inbox`, `awm log`, `awm events`, `awm attach`, `awm detach`, `awm adopt`, `awm reset` (§11), `awm shutdown-mode` (§15.5), `awm sync`/`awm relay` (§17).
+`awm start`, `awm supervise`, `awm stop`, `awm send`, `awm status`, `awm cost`, `awm context`, `awm inbox`, `awm log`, `awm events`, `awm watch`, `awm attach`, `awm detach`, `awm adopt`, `awm reset` (§11), `awm shutdown-mode` (§15.5), `awm sync`/`awm relay` (§17).
+
+`awm watch [<worker|pool>...] [-f]` (`src/watch.ts`) shows what workers are doing, step by step: mail received, tool calls, assistant text, errors, compactions. The daemon does not report this; Claude Code appends every step to the session transcript as the turn runs, so `watch` reads the transcript of each worker's `session_id` (from the DB). It only reads files, so it works mid-turn, while a worker is attached, and with no daemon. The history comes from the end of the file, read backwards in growing chunks (transcripts can be hundreds of MB); `-f` then polls for appended lines, reading only complete ones, and moves to the new transcript when the worker's `session_id` changes. Subagents write their own files (`<session>/subagents/`), which are not read: only the `Agent` call shows.
 
 `awm help` (`src/help.ts`) lists the commands, the environment variables and the config keys with their defaults; it works without a config. `awm help <command>` (or `awm <command> --help`) shows a command's options and defaults, `awm help config` every config key with its default and the value in the current config.
 

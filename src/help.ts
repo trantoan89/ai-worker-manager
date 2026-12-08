@@ -138,6 +138,24 @@ export const COMMANDS: Command[] = [
     ],
   },
   {
+    name: "watch",
+    group: "Reports",
+    usage: "awm watch [<worker|pool>...] [-f] [-n <count>] [-v]",
+    summary: "What workers are doing: mail, tool calls, text, errors, from their transcripts",
+    about: [
+      "Reads each worker's session transcript, which Claude Code writes as the turn runs, and shows",
+      "one line per step: ← mail or prompt received, → tool call, • assistant text, ✗ error,",
+      "! API error being retried, ─ compaction. It only reads files: it works during a turn, while a",
+      "worker is attached, and without a daemon. Subagents' own steps are not shown, only their launch.",
+    ],
+    args: [
+      ["<worker|pool>...", "Only these workers (a pool means all its members). Default: all, with a name column."],
+      ["-f, --follow", "Keep showing new steps until Ctrl+C; follows a worker to its new session after a reset."],
+      ["-n <count>", "How many past steps to show first. Default: 20."],
+      ["-v, --verbose", "Full text: every line of assistant text and commands, and the start of each tool result."],
+    ],
+  },
+  {
     name: "attach",
     group: "Sessions",
     usage: "awm attach <worker> [--interrupt]",
