@@ -48,7 +48,15 @@ const stamp = (t: number) => {
   return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${hm(d)}:${pad2(d.getSeconds())}`;
 };
 
-type Limits = Pick<Config, "t1" | "t2" | "turnHeadroom">;
+/** A turn's run time: "8s", "2m05s", "1h02m". */
+const took = (ms: number) => {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m${pad2(s % 60)}s`;
+  return `${Math.floor(s / 3600)}h${pad2(Math.floor(s / 60) % 60)}m`;
+};
+
+type Limits =Pick<Config, "t1" | "t2" | "turnHeadroom">;
 
 /** Green under T1, yellow from T1 (the next delivery compacts if the cache is cold), red from T2 (it compacts anyway). */
 function level(tokens: number, c: Limits): Style {
@@ -182,11 +190,13 @@ export function contextReport(rows: TurnContextRow[], c: Limits, o: ContextRepor
         `last ${paint(level(s.last, c), ktok(s.last))}  avg ${paint(level(s.avg, c), ktok(s.avg))}  ` +
         `peak ${paint(level(s.peak, c), ktok(s.peak))}  compactions ${paint(compactionsStyle(s), compactionsText(s))}  ${usd(s.cost)}`,
     );
-    const table: Cell[][] = [["TIME", "KIND", "CONTEXT", "CHANGE", "COST", ""].map((h): Cell => [h, "bold"])];
+    const table: Cell[][] = [["TIME", "TOOK", "KIND", "CONTEXT", "CHANGE", "COST", ""].map((h): Cell => [h, "bold"])];
     wr.forEach((r, i) => {
       const kind = r.kind ?? "turn";
+      // When the turn began; rows recorded before start_time existed only have their end.
       table.push([
-        [stamp(r.time), "gray"],
+        [stamp(r.start_time ?? r.time), "gray"],
+        r.start_time === null ? ["-", "gray"] : took(r.time - r.start_time),
         [kind, KIND_STYLE[kind]],
         [ktok(r.context_tokens), level(r.context_tokens, c)],
         changeCell(r, wr[i - 1], c),
@@ -194,7 +204,7 @@ export function contextReport(rows: TurnContextRow[], c: Limits, o: ContextRepor
         bar(r.context_tokens, scale, c),
       ]);
     });
-    out.push(...tableLines(table, [2, 3, 4]).map((l) => `  ${l}`));
+    out.push(...tableLines(table, [1, 3, 4, 5]).map((l) => `  ${l}`));
   }
   if (idle.length) out.push("", paint("gray", `no turns in this period: ${idle.join(", ")}`));
   return out;

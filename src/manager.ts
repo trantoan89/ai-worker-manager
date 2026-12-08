@@ -147,6 +147,8 @@ interface Live {
   autoCompacted?: boolean;
   /** last_api_time of the idle period an idle compaction was tried for: one try per idle period. */
   idleCompactFor?: number;
+  /** When the current turn's system/init arrived (the usage row's start_time). */
+  turnStart?: number;
 }
 
 /** The scheduler daemon (DESIGN.md §5–§8). */
@@ -909,6 +911,7 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
       onTurnStart: () => {
         const live = this.live.get(name);
         const r = this.store.worker(name);
+        if (live) live.turnStart = Date.now();
         // Persist the id as soon as it is known (not only at the end of the turn), so attach works mid-turn.
         const sid = live?.session.sessionId;
         if (sid && r && r.session_id !== sid) this.store.updateWorker(name, { session_id: sid });
@@ -1153,8 +1156,13 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
       cache_read_input_tokens?: number;
       cache_creation_input_tokens?: number;
     };
+    const now = Date.now();
+    // The turn's init; failing that, the SDK's own wall-clock duration of the turn.
+    const start = live.turnStart ?? (typeof res.duration_ms === "number" ? now - res.duration_ms : null);
+    live.turnStart = undefined;
     return this.store.addUsage({
-      time: Date.now(),
+      time: now,
+      start_time: start,
       worker: name,
       session_id: res.session_id ?? null,
       cost_usd: cost,

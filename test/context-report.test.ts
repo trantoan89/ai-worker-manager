@@ -48,6 +48,8 @@ describe("turn context recording", () => {
       ],
     );
     assert.ok(rows.every((r) => r.cost_usd === 0.25 && r.session_id === s.sessionId));
+    assert.ok(rows.every((r) => r.start_time !== null && r.start_time <= r.time), "each turn's start is recorded");
+    assert.ok(rows[0].start_time! < rows[1].start_time!);
     assert.equal(h.worker("alice").context_tokens, 14_000);
   });
 
@@ -111,6 +113,7 @@ describe("contextReport", () => {
   const t0 = new Date(2026, 11, 6, 10, 0, 0).getTime();
   const row = (min: number, worker: string, context_tokens: number, kind: TurnContextRow["kind"] = "turn", session_id = "s1"): TurnContextRow => ({
     time: t0 + min * 60_000,
+    start_time: null,
     worker,
     session_id,
     kind,
@@ -138,6 +141,26 @@ describe("contextReport", () => {
     assert.match(turn(4), /compact +10K +-80K /);
     assert.match(turn(5), /turn +12K +new /, "a new session is not a change");
     assert.equal(out[out.length - 1], "no turns in this period: bob");
+  });
+
+  test("TIME is when the turn began, TOOK how long it ran; old rows show their end and no TOOK", () => {
+    const at = (min: number, sec: number) => t0 + min * 60_000 + sec * 1000;
+    const out = plain(
+      contextReport(
+        [
+          { ...row(1, "alice", 20_000), start_time: at(0, 52) },
+          { ...row(9, "alice", 30_000), start_time: at(6, 55) },
+          { ...row(80, "alice", 40_000), start_time: at(10, 0) },
+          row(81, "alice", 41_000),
+        ],
+        limits,
+        opts,
+      ),
+    );
+    assert.match(out.find((l) => l.includes("12-06 10:00:52"))!, /10:00:52 +8s +turn +20K/);
+    assert.match(out.find((l) => l.includes("12-06 10:06:55"))!, /10:06:55 +2m05s +turn +30K/);
+    assert.match(out.find((l) => l.includes("12-06 10:10:00"))!, /10:10:00 +1h10m +turn +40K/);
+    assert.match(out.find((l) => l.includes("12-06 11:21:00"))!, /11:21:00 +- +turn +41K/);
   });
 
   test("the bar scale is T2 + turn headroom, or the peak when that is higher", () => {

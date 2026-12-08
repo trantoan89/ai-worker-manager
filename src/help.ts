@@ -119,7 +119,11 @@ export const COMMANDS: Command[] = [
       ["--until <when>", "End of the period. Default: now."],
       ["-s, --summary", "One summary row per worker instead of every turn."],
     ],
-    notes: [`<when>: ${WHEN}.`, "Sizes are colored against T1/T2; see `awm help config`."],
+    notes: [
+      `<when>: ${WHEN}.`,
+      "TIME is when the turn began and TOOK how long it ran (turns recorded by older versions show their end time and no TOOK).",
+      "Sizes are colored against T1/T2; see `awm help config`.",
+    ],
   },
   {
     name: "events",

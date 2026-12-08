@@ -31,7 +31,10 @@ export interface WorkerRow {
 
 /** One finished turn (including /compact turns) and what it cost. */
 export interface UsageRow {
+  /** When the turn ended (its result arrived). */
   time: number;
+  /** When the turn began (its system/init); null on rows from before this column. */
+  start_time?: number | null;
   worker: string;
   session_id: string | null;
   cost_usd: number;
@@ -54,6 +57,7 @@ export type TurnKind = "turn" | "self" | "compact" | "auto-compact";
 /** One turn's end, for `awm context`. */
 export interface TurnContextRow {
   time: number;
+  start_time: number | null;
   worker: string;
   session_id: string | null;
   kind: TurnKind | null;
@@ -186,7 +190,8 @@ export class Store {
         cache_read_tokens INTEGER NOT NULL,
         cache_write_tokens INTEGER NOT NULL,
         kind TEXT,
-        context_tokens INTEGER
+        context_tokens INTEGER,
+        start_time INTEGER
       );
       CREATE INDEX IF NOT EXISTS usage_time ON usage (time);
       CREATE TABLE IF NOT EXISTS peers (
@@ -207,6 +212,7 @@ export class Store {
     const ucols = this.db.prepare("PRAGMA table_info(usage)").all() as unknown as { name: string }[];
     if (!ucols.some((c) => c.name === "kind")) this.db.exec("ALTER TABLE usage ADD COLUMN kind TEXT");
     if (!ucols.some((c) => c.name === "context_tokens")) this.db.exec("ALTER TABLE usage ADD COLUMN context_tokens INTEGER");
+    if (!ucols.some((c) => c.name === "start_time")) this.db.exec("ALTER TABLE usage ADD COLUMN start_time INTEGER");
   }
 
   tx<T>(fn: () => T): T {
@@ -442,8 +448,8 @@ export class Store {
   addUsage(u: UsageRow): number {
     const r = this.db
       .prepare(
-        `INSERT INTO usage (time, worker, session_id, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, kind, context_tokens)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO usage (time, worker, session_id, cost_usd, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, kind, context_tokens, start_time)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         u.time,
@@ -456,6 +462,7 @@ export class Store {
         u.cache_write_tokens,
         u.kind ?? null,
         u.context_tokens ?? null,
+        u.start_time ?? null,
       );
     return Number(r.lastInsertRowid);
   }
@@ -469,7 +476,7 @@ export class Store {
     if (!workers.length) return [];
     return this.db
       .prepare(
-        `SELECT time, worker, session_id, kind, context_tokens, cost_usd FROM usage
+        `SELECT time, start_time, worker, session_id, kind, context_tokens, cost_usd FROM usage
          WHERE time >= ? AND time < ? AND context_tokens IS NOT NULL AND worker IN (${workers.map(() => "?").join(", ")})
          ORDER BY worker, time, id`,
       )
