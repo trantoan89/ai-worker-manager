@@ -65,8 +65,9 @@ export const COMMANDS: Command[] = [
     about: [
       "One row per worker: STATE (\"BUSY (compacting)\" while the SDK compacts, e.g. an auto-compaction",
       "mid-turn), INBOX (queued messages), CONTEXT (colored against T2 while the cache is warm, else T1),",
-      "LAST API call, CACHE warm/cold, BG (background tasks), TODAY's spend and SESSION id. Then goals,",
-      "pool mail, spend against dailyBudgetUsd, shutdown mode, peers, and API outages.",
+      "LAST API call, CACHE warm/cold, BG (background tasks in the session), JOBS (detached jobs it",
+      "started with `awm job`), TODAY's spend and SESSION id. Then goals, running jobs, pool mail, spend",
+      "against dailyBudgetUsd, shutdown mode, peers, and API outages.",
     ],
   },
   {
@@ -87,7 +88,7 @@ export const COMMANDS: Command[] = [
     ],
     notes: [
       "If the message is refused after you wrote it in the editor, the draft file is kept and its path shown.",
-      "Workers use their send_message tool; this is for you and for jobs a worker started in the background.",
+      "Workers use their send_message tool; this is for you and for scripts. Jobs started with `awm job` report by themselves.",
       "A thread longer than maxHops messages is stopped and escalated to the human.",
     ],
   },
@@ -183,6 +184,40 @@ export const COMMANDS: Command[] = [
       ["-f, --follow", "Keep showing new steps until Ctrl+C; follows a worker to its new session after a reset."],
       ["-n <count>", "How many past steps to show first. Default: 20."],
       ["-v, --verbose", "Full text: every line of assistant text and commands, and the start of each tool result."],
+    ],
+  },
+  {
+    name: "job",
+    group: "Jobs",
+    usage: "awm job [--log <file>] <name> <command...>",
+    summary: "Run a long command detached; its owner gets a message when it ends",
+    about: [
+      "For test suites, builds, pushes: anything a worker would otherwise leave running in the",
+      "background. Returns at once. The command runs through the shell (/bin/sh; Git Bash on Windows)",
+      "in the current directory, in a process group of its own, so closing the worker's session does",
+      "not stop it. Its output goes to the log file. When it ends, its owner (the worker in",
+      "$AWM_WORKER, else the human) gets a message from system with the exit code and the log.",
+      "While a job runs, the team does not count as done: shutdown mode and todo reminders wait.",
+    ],
+    args: [
+      ["<name>", 'A short label: letters, digits, ".", "_", "-".'],
+      ["<command...>", "The rest of the line. Quote it as one argument when it has shell syntax (>, |, &&, ;)."],
+      ["--log <file>", "Where its output goes. Default: <dataDir>/jobs/<id>-<name>.log"],
+    ],
+    notes: [
+      "A job whose runner disappears (a reboot, a kill) is reported to its owner as lost by the daemon.",
+      "Example: awm job unit-tests 'npm test -- --run'",
+    ],
+  },
+  {
+    name: "jobs",
+    group: "Jobs",
+    usage: "awm jobs [--all] | awm jobs stop <id|name>",
+    summary: "List detached jobs, or stop one",
+    about: ["Lists running jobs and those that ended in the last 24 h: owner, state, command, log."],
+    args: [
+      ["--all, -a", "Every job ever recorded."],
+      ["stop <id|name>", "Kill a running job's process group (command and all) and tell its owner."],
     ],
   },
   {

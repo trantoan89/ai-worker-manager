@@ -33,6 +33,14 @@ export function tableLines(rows: Cell[][], right: number[] = []): string[] {
   );
 }
 
+/** A span of time, e.g. "45s", "4m30s", "2h05m". */
+export function duration(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m${String(s % 60).padStart(2, "0")}s`;
+  return `${Math.floor(s / 3600)}h${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}m`;
+}
+
 export const ktok = (n: number | null) => (n == null ? "-" : `${Math.round(n / 1000)}K`);
 export const usd = (n: number) => `$${n.toFixed(2)}`;
 

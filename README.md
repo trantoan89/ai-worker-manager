@@ -46,7 +46,9 @@ Add `bin/` to your PATH, or call `bin/awm` (bash) or `bin\awm.cmd` (cmd/PowerShe
 | `awm start` | Run the scheduler daemon in the foreground. Stop it with Ctrl+C or `awm stop`. |
 | `awm send --to <worker> "text"` | Send a message as the human (`--reply-to <id>` to answer one). Plain `awm send` lets you pick the recipient from a list and write the message in an editor (`$EDITOR`; default Notepad on Windows, vim elsewhere). |
 | `awm goal <worker|pool> "condition"` | Make a worker keep working until the condition holds (Claude Code's `/goal`): an evaluator checks it each time the worker stops and sends it back while it does not hold. You get a message when the goal is met, or when the worker stops short (any message then makes it continue). `--clear` drops the goal; with no condition it shows goals. Write a condition the evaluator can check from the conversation, e.g. `"npm test exits 0 and its output is shown"`. A goal sent with `awm send "/goal ..."` does nothing: it arrives as text. |
-| `awm status` | Each worker's state, inbox size, context size, cache warmth, background tasks and today's spend. |
+| `awm status` | Each worker's state, inbox size, context size, cache warmth, background tasks, detached jobs and today's spend. |
+| `awm job <name> '<command>'` | Run a long command detached (its own process group, output in a log file). It survives the worker's session closing; when it ends, its owner (the worker that ran it, else you) gets a message with the exit code and log. Workers are told to use it for test suites, builds and pushes. While a job runs, shutdown mode and todo reminders wait. |
+| `awm jobs [--all]`, `awm jobs stop <id\|name>` | List running and recent jobs; stop one (kills its process group, tells its owner). |
 | `awm cost [-d 7]` | Spend, turns and output tokens per day and worker. |
 | `awm context [worker\|pool...] [--since 24h] [--until <when>] [-s]` | Context size at the end of each turn, per worker, with its change, cost and a bar colored against T1/T2. `<when>`: `30m`, `6h`, `2d`, `1w`, `today`, `14:00`, `2026-12-05 14:00`. `-s`: one summary row per worker. |
 | `awm inbox [--peek]` | Read messages addressed to you (marks them read). |
@@ -56,7 +58,7 @@ Add `bin/` to your PATH, or call `bin/awm` (bash) or `bin\awm.cmd` (cmd/PowerShe
 | `awm detach <worker>` | Give the worker back to the manager. |
 | `awm adopt <worker> <session-id> [--force]` | Make a session you started in Claude Code the worker's session (daemon stopped). The worker's `workdir` must be the directory the session was started in. Its earlier spend is not counted. |
 | `awm supervise` | Run the daemon and restart it after a crash; output goes to `<dataDir>/logs/awm.log`. |
-| `awm shutdown-mode [on\|off]` | Shut the computer down (60 s countdown, cancel with `shutdown /a`) once the workers have finished and are all closed with no mail waiting. It fires once, then turns itself off. With no argument it prints the current setting. To run something first (backup, push, report), set `"shutdownScript"` in the config: a command line run from the config's directory, killed after `"shutdownScriptTimeoutSec"` (default 30); the computer shuts down even if it fails. |
+| `awm shutdown-mode [on\|off]` | Shut the computer down (60 s countdown, cancel with `shutdown /a`) once the workers have finished and are all closed with no mail waiting and no `awm job` running. It fires once, then turns itself off. With no argument it prints the current setting. To run something first (backup, push, report), set `"shutdownScript"` in the config: a command line run from the config's directory, killed after `"shutdownScriptTimeoutSec"` (default 30); the computer shuts down even if it fails. |
 | `awm sync [<peer>]` | Run one relay round with a peer machine now (see below). Shows what was sent and received and whom you may message there. |
 
 ### Running unattended (Windows)
@@ -134,7 +136,7 @@ To limit the relay key to the relay, give it a forced command in the passive mac
 command="AWM_CONFIG=/data/proj/awm.config.json /data/ai_worker_manager/bin/awm relay --peer pc",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty ssh-ed25519 AAAA... awm-relay
 ```
 
-Workers send messages with their `send_message` tool. Detached jobs started by a worker report back with `awm send --to <worker> "..."`. The sender is taken from the worker's environment.
+Workers send messages with their `send_message` tool. Jobs a worker starts with `awm job` report back to it by themselves; the owner is taken from the worker's environment (`AWM_WORKER`).
 
 ## Development
 

@@ -126,12 +126,12 @@ Record goals, decisions, current state and open items there. Update it at milest
 ${todoSection(cfg, w)}
 ## Long-running jobs
 
-Do not leave background shells running when you end your turn: they are not tracked once your session closes.
-Run long jobs detached, with output going to a log file, and have the job message you when it finishes. In Bash:
+Do not leave background shells running when you end your turn: they are stopped when your session closes.
+Run long jobs (test suites, builds, pushes) with awm job. In Bash:
 
-  nohup sh -c '<command> > <log> 2>&1; code=$?; ${awm} send --to ${w.name} "job <name> finished, exit=$code, log=<log>"' > /dev/null 2>&1 &
+  ${awm} job <name> '<command>'
 
-You will be woken by that message.
+It returns at once and prints the job's log file. The job keeps running when your session closes, and when it ends you get a message from system with its exit code and log. Do not wait or poll for it: end your turn, and go on when that message arrives. \`${awm} jobs\` lists your jobs; \`${awm} jobs stop <name>\` stops one.
 
 ## Workspace
 

@@ -12,8 +12,9 @@ import { adoptSession } from "./adopt.ts";
 import { editMessage, pickTarget, sendTargets } from "./compose.ts";
 import { claudeConfigDir, CLI_PATH, loadConfig, parsePeerAddress, pools, type Config } from "./config.ts";
 import { contextReport, parseWhen } from "./context-report.ts";
-import { ktok, paint, stateLabel, tableLines, usd, type Cell, type Style } from "./format.ts";
+import { duration, ktok, paint, stateLabel, tableLines, usd, type Cell, type Style } from "./format.ts";
 import { COMMANDS, HELP_TOPICS, helpText } from "./help.ts";
+import { runJob, startJob, stopJob } from "./jobs.ts";
 import { Manager } from "./manager.ts";
 import { relayRound, remoteCommand, serveRelay, sshTransport } from "./peers.ts";
 import { shutdownCommand, SHUTDOWN_DELAY_SEC } from "./power.ts";
@@ -21,7 +22,7 @@ import { CLEAR_GOAL, parseGoal } from "./goal.ts";
 import { sendGoal, sendMessage } from "./messages.ts";
 import { supervise } from "./supervise.ts";
 import { nudgesFor, parseNudgeState, parseTodo, readTodo, todoHash } from "./todo.ts";
-import { startOfToday, Store, type MessageRow, type WorkerRow } from "./store.ts";
+import { startOfToday, Store, type JobRow, type MessageRow, type WorkerRow } from "./store.ts";
 import { printer, watch } from "./watch.ts";
 
 const HEARTBEAT_STALE_MS = 5_000;
@@ -74,14 +75,14 @@ function todoLine(cfg: Config, store: Store): string {
   return `todo (${t.file}, kept by ${t.worker}): ${parts.join(", ")}`;
 }
 
-const ago = (t: number | null) => {
-  if (!t) return "-";
-  const s = Math.round((Date.now() - t) / 1000);
-  if (s < 60) return `${s}s`;
-  if (s < 3600) return `${Math.floor(s / 60)}m${String(s % 60).padStart(2, "0")}s`;
-  return `${Math.floor(s / 3600)}h${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}m`;
-};
+const ago = (t: number | null) => (t ? duration(Date.now() - t) : "-");
 const time = (t: number) => new Date(t).toLocaleString();
+
+/** `awm status`: one line per running job. */
+function jobLines(jobs: JobRow[]): string[] {
+  const short = (c: string) => (c.length > 60 ? `${c.slice(0, 57)}...` : c);
+  return tableLines(jobs.map((j): Cell[] => [[j.owner, "bold"], j.name, [ago(j.started), "cyan"], [short(j.command), "gray"]]));
+}
 const table = (rows: Cell[][]) => tableLines(rows).forEach((l) => console.log(l));
 
 const STATE_STYLE: Record<string, Style> = {
@@ -155,7 +156,8 @@ async function main() {
   if (!cmd) help(undefined, 1);
   if (cmd === "help") help(args[0]);
   if (isHelpFlag(cmd)) help();
-  if (!COMMANDS.some((c) => c.name === cmd)) {
+  // job-run is the runner `awm job` starts, not a command for people.
+  if (!COMMANDS.some((c) => c.name === cmd) && cmd !== "job-run") {
     console.error(`awm: unknown command "${cmd}". Run \`awm help\` for the list.`);
     process.exit(1);
   }
@@ -300,7 +302,8 @@ async function main() {
       const counts = store.queuedCounts();
       const warmMs = (cfg.cacheTtlSec - cfg.cacheMarginSec) * 1000;
       const today = store.costByWorkerSince(startOfToday());
-      const header = ["WORKER", "STATE", "INBOX", "CONTEXT", "LAST API", "CACHE", "BG", "TODAY", "SESSION"];
+      const header = ["WORKER", "STATE", "INBOX", "CONTEXT", "LAST API", "CACHE", "BG", "JOBS", "TODAY", "SESSION"];
+      const running = store.runningJobs();
       const rows: Cell[][] = [header.map((h): Cell => [h, "bold"])];
       for (const w of store.workers().filter((x) => workerNames.has(x.name))) {
         const warm = !!w.last_api_time && Date.now() - w.last_api_time < warmMs;
@@ -314,6 +317,7 @@ async function main() {
           ago(w.last_api_time),
           w.last_api_time ? (warm ? ["warm", "green"] : ["cold", "gray"]) : "-",
           [String(w.bg_tasks), w.bg_tasks ? "cyan" : "gray"],
+          ((n) => [String(n), n ? "cyan" : "gray"] as Cell)(running.filter((j) => j.owner === w.name).length),
           [usd(spentToday), spentToday ? undefined : "gray"],
           [w.session_id?.slice(0, 8) ?? "-", "gray"],
         ]);
@@ -321,6 +325,7 @@ async function main() {
       table(rows);
       const goals = store.workers().filter((w) => workerNames.has(w.name)).map(goalLine).filter((l) => l !== null);
       if (goals.length) console.log(["", "goals:", ...goals.map((l) => `  ${l}`)].join("\n"));
+      if (running.length) console.log(["", "jobs (awm jobs):", ...jobLines(running).map((l) => `  ${l}`)].join("\n"));
       for (const [pool, members] of pools(cfg)) {
         const n = counts.get(pool) ?? 0;
         if (n) {
@@ -338,7 +343,7 @@ async function main() {
         console.log(`\nspent today: ${usd(spent)} (no dailyBudgetUsd)`);
       }
       if (store.getMeta("shutdown_mode"))
-        console.log(`shutdown mode: ${paint(["yellow", "bold"], "ON")} (the computer shuts down once all workers are closed)`);
+        console.log(`shutdown mode: ${paint(["yellow", "bold"], "ON")} (the computer shuts down once all workers are closed and no job runs)`);
       if (cfg.todo) console.log(todoLine(cfg, store));
       const powerOff = alive ? store.getMeta("power_off") : null;
       if (powerOff) {
@@ -546,6 +551,90 @@ total: ${usd(total)}`);
       return;
     }
 
+    case "job": {
+      // Options go before the command; everything after the name and options is the command.
+      let name: string | undefined;
+      let log: string | undefined;
+      let i = 0;
+      for (; i < args.length; i++) {
+        const a = args[i];
+        if (a === "--") {
+          i++;
+          break;
+        }
+        if (a === "--log") {
+          log = args[++i];
+          if (!log) fail("job: --log needs a file");
+        } else if (a.startsWith("--log=")) {
+          log = a.slice("--log=".length);
+        } else if (name === undefined) {
+          name = a;
+        } else {
+          break;
+        }
+      }
+      if (name === undefined && i < args.length) name = args[i++];
+      const command = args.slice(i).join(" ");
+      if (!name || !command.trim()) fail("usage: awm job [--log <file>] <name> <command...>. See: awm help job");
+      const owner = process.env.AWM_WORKER ?? "human";
+      if (owner !== "human" && !workerNames.has(owner)) fail(`job: unknown worker "${owner}" in AWM_WORKER`);
+      let job: JobRow;
+      try {
+        job = startJob(store, cfg, { owner, name, command, cwd: process.cwd(), log });
+      } catch (e) {
+        fail(`job: ${(e as Error).message}`);
+      }
+      console.log(`started job ${job.name} (${job.id}, pid ${job.pid})`);
+      console.log(`log: ${job.log}`);
+      console.log(
+        owner === "human"
+          ? "The report goes to your inbox when it ends (awm inbox)."
+          : "It runs on when your session closes. You get a message with its exit code when it ends: do not wait or poll for it.",
+      );
+      return;
+    }
+
+    case "job-run": {
+      await runJob(store, cfg, args[0] ?? "");
+      return;
+    }
+
+    case "jobs": {
+      if (args[0] === "stop") {
+        const key = args[1];
+        if (!key) fail("usage: awm jobs stop <id|name>");
+        const running = store.runningJobs();
+        const byId = running.find((j) => j.id === key);
+        const byName = running.filter((j) => j.name === key);
+        if (!byId && byName.length > 1) fail(`jobs: ${byName.length} running jobs are named "${key}"; give the id: ${byName.map((j) => j.id).join(", ")}`);
+        const job = byId ?? byName[0];
+        if (!job) fail(`jobs: no running job "${key}"${store.job(key) ? " (it has already ended)" : ""}`);
+        const by = process.env.AWM_WORKER ?? "human";
+        const r = stopJob(store, cfg, job, by);
+        if (!r) fail(`jobs: ${job.name} (${job.id}) ended meanwhile`);
+        store.event(job.owner, "job-stopped", `${job.id} ${job.name}: stopped by ${by}`);
+        console.log(`stopped job ${job.name} (${job.id}); ${job.owner === "human" ? "the human" : job.owner} is told`);
+        return;
+      }
+      const { values } = parseArgs({ args, options: { all: { type: "boolean", short: "a" } } });
+      const list = store.jobs(values.all ? 0 : Date.now() - 24 * 3600_000);
+      if (!list.length) {
+        console.log(values.all ? "no jobs" : "no jobs running or ended in the last 24 h (awm jobs --all for older ones)");
+        return;
+      }
+      for (const j of list) {
+        const state =
+          j.status === "running"
+            ? paint(["cyan", "bold"], `running ${ago(j.started)}`)
+            : `${paint(j.status === "done" && j.exit_code === 0 ? "green" : "red", j.status === "done" ? (j.exit_code === null ? (j.detail ?? "done") : `exit ${j.exit_code}`) : j.status)} after ${duration((j.ended ?? 0) - j.started)}, ${ago(j.ended)} ago`;
+        console.log(`${paint("bold", j.name)} ${paint("gray", j.id)} ${j.owner}: ${state}`);
+        console.log(`  $ ${j.command}`);
+        console.log(paint("gray", `  in ${j.cwd}, log ${j.log}${j.pid ? `, pid ${j.pid}` : ""}`));
+        if (j.status !== "running" && j.status !== "done" && j.detail) console.log(paint("gray", `  ${j.detail}`));
+      }
+      return;
+    }
+
     case "shutdown-mode": {
       const arg = args[0];
       if (arg && arg !== "on" && arg !== "off") fail("usage: awm shutdown-mode [on|off]");
@@ -553,7 +642,7 @@ total: ${usd(total)}`);
       const on = !!store.getMeta("shutdown_mode");
       console.log(`shutdown mode: ${on ? "on" : "off"}`);
       if (on) {
-        const lines = ["Once the workers have worked and are all closed again, with no mail waiting for any of them, the daemon"];
+        const lines = ["Once the workers have worked and are all closed again, with no mail waiting for any of them and no job running, the daemon"];
         if (cfg.shutdownScript) lines.push(`runs the shutdown script (timeout ${cfg.shutdownScriptTimeoutSec} s): ${cfg.shutdownScript}`);
         lines.push(
           `${cfg.shutdownScript ? "and then " : ""}shuts the computer down after ${SHUTDOWN_DELAY_SEC} s (cancel then with: ${shutdownCommand().cancel}) and turns this mode off.`,

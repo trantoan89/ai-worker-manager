@@ -48,6 +48,7 @@ bin/awm supervise                         # daemon with crash restarts + rotatin
 | CLI command | How it reaches the daemon |
 |---|---|
 | `send` | inserts a message row |
+| `job` / `jobs stop` | inserts / ends a `jobs` row; the detached runner (`job-run`) ends it and queues the report (DESIGN.md §8) |
 | `attach` / `detach` | sets `workers.request` |
 | `stop` | sets `meta.stop` |
 | `shutdown-mode on\|off` | sets/clears `meta.shutdown_mode` (DESIGN.md §15.5) |
@@ -67,7 +68,7 @@ The daemon writes `meta.heartbeat` every tick. The CLI treats a heartbeat older 
 3. Deliver to open `IDLE` workers that have mail.
 4. Open `CLOSED` workers that have mail, oldest waiting message first. When `M` is reached and `preempt` is on (default off), close the least-recently-used idle worker with context below T1 ("preempted for <name>"); otherwise wait for step 5 to free a slot.
 5. Close idle workers whose last API call is older than the cache TTL. A worker with live background tasks is held open for up to `bgHoldMaxSec`. In the last `cacheMarginSec` before that, an idle worker at or over T1 is compacted while its cache is still warm and then closed (`compactIdle`; it stays open if mail arrived meanwhile or background tasks run). This only happens when deliveries may start, and once per idle period (DESIGN.md §7).
-6. Todo list (`checkTodo`, `src/todo.ts`): when the team has been done (`teamDone()`: all workers `CLOSED`, no worker/pool/peer mail) for `todo.quietSec` and the list has `[ ]` items, queue a `system` reminder to `todo.worker`. After `maxNudges` reminders with the file's hash unchanged (`meta.todo_nudge`), tell the human once and stop until it changes (DESIGN.md §19).
+6. Todo list (`checkTodo`, `src/todo.ts`): when the team has been done (`teamDone()`: all workers `CLOSED`, no worker/pool/peer mail, no running `awm job`) for `todo.quietSec` and the list has `[ ]` items, queue a `system` reminder to `todo.worker`. After `maxNudges` reminders with the file's hash unchanged (`meta.todo_nudge`), tell the human once and stop until it changes (DESIGN.md §19).
 7. Shutdown mode (`checkShutdownMode`): if it is on and the team has gone from busy to done (`teamDone()`, and no todo items still to be reminded of), clear the mode and start `powerOffComputer` outside the tick: the optional `shutdownScript` (`src/power.ts`, 30 s timeout), then the OS shutdown command. New turns stay paused until the countdown is over (DESIGN.md §15.5).
 
 `deliver()` claims the batch (`inFlight` plus DB `in_flight`) **synchronously, before its first `await`**. That is what stops a concurrent tick from delivering the same batch twice.
@@ -89,7 +90,9 @@ The daemon writes `meta.heartbeat` every tick. The CLI treats a heartbeat older 
 - Per-model `autoCompactWindow` / `effortLevel` go in through the inline `settings` option.
 - `workerEnv` strips the parent's `CLAUDECODE` / `CLAUDE_CODE_*` variables. This matters when the daemon is started from inside a Claude Code session.
 - `workerEnv` applies the top-level `env`, then the worker's own `env` (`null` removes a key), then `AWM_WORKER`/`AWM_CONFIG`, which no `env` may set (DESIGN.md §12).
-- `workerEnv` sets `AWM_WORKER`, which `awm send` uses as the sender. That is how detached jobs report back as their worker.
+- `workerEnv` sets `AWM_WORKER`, which `awm send` uses as the sender and `awm job` as the job's owner.
+
+**Detached jobs** (`src/jobs.ts`, DESIGN.md §8). `awm job <name> '<cmd>'` records a `jobs` row and starts `awm job-run <id>` detached (own process group / session), which runs the command with output to a log, then ends the row and mails the owner in one transaction (`endJob`; only the first end counts, so a stop, a sweep and the runner cannot both report). The daemon's `sweepJobs` (every `jobSweepMs`) marks jobs whose runner died `lost`. Running jobs make `teamDone()` false. Tests fake runner liveness via `ManagerDeps.jobAlive`.
 
 **Messaging.** The `send_message` tool (`src/tools.ts`) creates **one in-process MCP server per worker**, with the worker's name built into the handler. The SDK does not tell a tool handler which session called it. `src/messages.ts` holds the shared send rules (threads, hop budget with escalation to `human`, batch formatting), used by both the tool and the CLI. A worker entry with `count` is expanded by `expandPools` (src/config.ts) into members `<name>-1..N` with `pool` set; the pool name is an address, and `pools(cfg)` maps it to its members.
 

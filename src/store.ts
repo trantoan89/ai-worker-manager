@@ -81,6 +81,28 @@ export interface TurnContextRow {
   compact_post: number | null;
 }
 
+/** running until the runner records the end; lost: the runner disappeared without recording it (DESIGN.md §8). */
+export type JobStatus = "running" | "done" | "stopped" | "lost";
+
+/** A detached job started with `awm job` (src/jobs.ts, DESIGN.md §8). */
+export interface JobRow {
+  id: string;
+  /** Who started it and gets the report: a worker, or human. */
+  owner: string;
+  name: string;
+  command: string;
+  cwd: string;
+  log: string;
+  /** The runner's pid (the leader of the job's process group); null until it is spawned. */
+  pid: number | null;
+  started: number;
+  ended: number | null;
+  status: JobStatus;
+  exit_code: number | null;
+  /** How it ended, when not by an exit code: a signal, a spawn error, who stopped it, why it is lost. */
+  detail: string | null;
+}
+
 export interface MessageRow {
   id: string;
   from_name: string;
@@ -226,6 +248,21 @@ export class Store {
         last_error_time INTEGER,
         failures INTEGER NOT NULL DEFAULT 0
       );
+      CREATE TABLE IF NOT EXISTS jobs (
+        id TEXT PRIMARY KEY,
+        owner TEXT NOT NULL,
+        name TEXT NOT NULL,
+        command TEXT NOT NULL,
+        cwd TEXT NOT NULL,
+        log TEXT NOT NULL,
+        pid INTEGER,
+        started INTEGER NOT NULL,
+        ended INTEGER,
+        status TEXT NOT NULL,
+        exit_code INTEGER,
+        detail TEXT
+      );
+      CREATE INDEX IF NOT EXISTS jobs_status ON jobs (status, started);
     `);
     // Migrations for databases created by older versions.
     const cols = this.db.prepare("PRAGMA table_info(workers)").all() as unknown as { name: string }[];
@@ -539,6 +576,43 @@ export class Store {
          FROM usage WHERE time >= ? GROUP BY day, worker ORDER BY day DESC, worker`,
       )
       .all(since) as unknown as { day: string; worker: string; cost: number; turns: number; output_tokens: number }[];
+  }
+
+  // ------------------------------------------------------------ jobs (DESIGN.md §8)
+
+  insertJob(j: JobRow) {
+    this.db
+      .prepare(
+        "INSERT INTO jobs (id, owner, name, command, cwd, log, pid, started, ended, status, exit_code, detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run(j.id, j.owner, j.name, j.command, j.cwd, j.log, j.pid, j.started, j.ended, j.status, j.exit_code, j.detail);
+  }
+
+  job(id: string): JobRow | undefined {
+    return this.db.prepare("SELECT * FROM jobs WHERE id = ?").get(id) as JobRow | undefined;
+  }
+
+  setJobPid(id: string, pid: number) {
+    this.db.prepare("UPDATE jobs SET pid = ? WHERE id = ?").run(pid, id);
+  }
+
+  /** Records a running job's end. Only the first end counts: returns false when it had already ended. */
+  finishJob(id: string, end: { status: Exclude<JobStatus, "running">; exitCode: number | null; detail: string | null; time: number }): boolean {
+    const r = this.db
+      .prepare("UPDATE jobs SET status = ?, exit_code = ?, detail = ?, ended = ? WHERE id = ? AND status = 'running'")
+      .run(end.status, end.exitCode, end.detail, end.time, id);
+    return Number(r.changes) === 1;
+  }
+
+  runningJobs(): JobRow[] {
+    return this.db.prepare("SELECT * FROM jobs WHERE status = 'running' ORDER BY started").all() as unknown as JobRow[];
+  }
+
+  /** Running jobs, and jobs that ended at or after `since`, oldest first. */
+  jobs(since: number): JobRow[] {
+    return this.db
+      .prepare("SELECT * FROM jobs WHERE status = 'running' OR ended >= ? ORDER BY started")
+      .all(since) as unknown as JobRow[];
   }
 
   // ------------------------------------------------------------ events / meta

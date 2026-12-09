@@ -263,11 +263,7 @@ You have 2 new messages.
 
 ## 8. Closing and background work
 
-- **Recommended pattern:** workers do not keep long jobs as in-session background shells. They run them **detached**, with output going to a log file, and when the job finishes it calls:
-  ```
-  awm send --to <self> "job <name> finished, exit=<code>, log=<path>"
-  ```
-  The worker can then be closed while the job runs and is woken by its inbox when the job finishes.
+- **Recommended pattern:** workers do not keep long jobs as in-session background shells. They run them **detached** with `awm job <name> '<command>'` (`src/jobs.ts`), and the job's end arrives as mail. The worker can then be closed while the job runs and is woken by its inbox when the job finishes. See *Detached jobs* below.
 - **Safety net:** if a worker still has an in-session background shell running, the manager keeps it open (it is not chosen as a victim in step 2) for up to `BG_HOLD_MAX` after it became idle. After that it is closed and the shell dies.
 - **The manager never prompts a worker to ask whether it can stop.** With a cold cache, that question costs a full uncached context pass, and asking it again every `C` minutes repeats the cost.
 - Closing means the session process exits and `session_id` is kept. Opening resumes from `session_id`.
@@ -280,6 +276,18 @@ You have 2 new messages.
   - keep the worker open (up to `BG_HOLD_MAX`), or
   - call `stopTask(task_id)` for each task and wait for its `task_notification`, then close.
 - These findings are why detached jobs that post to the inbox are the recommended pattern.
+
+### Detached jobs (`awm job`)
+
+Before `awm job`, the prompt told workers to run `nohup sh -c '<command> > <log> 2>&1; ...; awm send --to <self> "job finished"' &`. That worked, but the manager could not see the job: `awm status` showed the worker `IDLE` with `BG 0` while a push or a test suite ran, and the team counted as done, so shutdown mode could power off mid-job (§15.5) and the todo keeper could be reminded (§19). `awm job` keeps the pattern and records the job.
+
+- `awm job [--log <file>] <name> <command...>` inserts a `jobs` row (owner = `$AWM_WORKER`, else `human`; `status = running`), starts the runner `awm job-run <id>` **detached** (its own session and process group via `setsid` on Linux/macOS, its own hidden console on Windows; stdio ignored), records the runner's pid, prints the id and the log path, and returns. The Bash call that ran it ends at once.
+- The runner appends a header, the command's output and a footer to the log (default `<dataDir>/jobs/<id>-<name>.log`). It runs the command through `/bin/sh -c` in the caller's directory; on Windows through the Git Bash found on `PATH` (the shell a worker's Bash tool uses; the WSL launcher in System32 is skipped), else `cmd.exe`. It ignores SIGHUP and SIGTERM, so a hangup or a plain kill of the runner leaves the command to finish and be reported.
+- When the command exits, the runner records the end (`finishJob`: only when the row is still `running`) and queues a message from `system` to the owner with the exit code (or signal), the duration and the log path, in one transaction (`endJob`). The owner is woken like any mail. An owner no longer in the config gets it as `human`.
+- `awm jobs stop <id|name>` kills the runner's process group (`taskkill /t /f` on Windows), then records the job `stopped` and tells the owner. `awm jobs [--all]` lists running jobs and those that ended in the last 24 h.
+- **Lost jobs.** Every `jobSweepMs` (10 s) the daemon checks each running job's runner (`runnerAlive`: the pid exists and, on Linux, its `/proc/<pid>/cmdline` holds the job id, so a pid reused after a reboot does not count). A job whose runner is gone without recording an end (a reboot, `kill -9`), or whose pid was never recorded after 60 s, becomes `lost`, and its owner is told that the command's outcome is unknown (`job-lost` event).
+- A running job is **work**: `teamDone()` is false while any job runs, so shutdown mode (§15.5) and todo reminders (§19) wait for it. It does not hold the owner's session open: the worker closes on the normal schedule, which is the point.
+- `awm status` shows a `JOBS` column (running jobs per worker) next to `BG` (in-session background tasks), and lists the running jobs.
 
 ## 9. Messaging tool and worker system prompt
 
@@ -329,8 +337,9 @@ Rules:
   "please wait" messages.
 - Keep <notes_path> up to date with goals, decisions, current state and open
   items, at milestones rather than after every message.
-- Run long jobs detached, with output to a log file, and make them run
-  `awm send --to <name> "..."` when done. Do not leave background shells running.
+- Run long jobs with `awm job <name> '<command>'`: it returns at once, the job
+  survives the session closing, and its end arrives as a message (§8). Do not
+  leave background shells running.
 - Work only inside <workdir>.
 ```
 
@@ -506,7 +515,7 @@ Notes:
 
 ### 15.2 Manager CLI
 
-`awm start`, `awm supervise`, `awm stop`, `awm send`, `awm status`, `awm cost`, `awm context`, `awm inbox`, `awm log`, `awm events`, `awm watch`, `awm attach`, `awm detach`, `awm adopt`, `awm reset` (§11), `awm shutdown-mode` (§15.5), `awm sync`/`awm relay` (§17), `awm goal` (§18).
+`awm start`, `awm supervise`, `awm stop`, `awm send`, `awm job`/`awm jobs` (§8), `awm status`, `awm cost`, `awm context`, `awm inbox`, `awm log`, `awm events`, `awm watch`, `awm attach`, `awm detach`, `awm adopt`, `awm reset` (§11), `awm shutdown-mode` (§15.5), `awm sync`/`awm relay` (§17), `awm goal` (§18).
 
 `awm send` with no `--to` in a terminal shows the workers, pools and the workers peers have listed, and the human picks one with the arrow keys (`src/compose.ts`). With no text, it creates an empty Markdown draft (`<tmp>/awm-send-<time>.md`) and opens it in `$VISUAL`, else `$EDITOR`, else Notepad on Windows and vim elsewhere. When the editor exits, the file's text, trimmed, is the message. An empty draft or a non-zero exit (vim's `:cq`) sends nothing. If `sendMessage` refuses the message, the draft is kept and its path printed, so the text is not lost.
 
@@ -547,7 +556,7 @@ Notes:
 
 `awm shutdown-mode on|off` (no argument prints the current setting) turns the computer off when the team has finished: for example, start a long job in the evening and let the machine power off when it is done. The CLI sets or clears `meta.shutdown_mode`, so the daemon picks it up on its next tick. `awm status` shows it while it is on.
 
-- **Done** means: every configured worker is `CLOSED` with no attach/detach request, no session is open, and no queued message is addressed to a worker or a pool, and no message waits for a reachable peer machine this one connects to (§17). Mail for `human` does not count; it stays in `awm inbox`. So an `ATTACHED` worker, mail held back by the daily budget or an API outage, or mail waiting for a worker's open backoff all keep the computer on. Open todo items the keeper will still be reminded of count as work too (§19).
+- **Done** means: every configured worker is `CLOSED` with no attach/detach request, no session is open, no queued message is addressed to a worker or a pool, no message waits for a reachable peer machine this one connects to (§17), and no job started with `awm job` runs (§8). Mail for `human` does not count; it stays in `awm inbox`. So an `ATTACHED` worker, mail held back by the daily budget or an API outage, or mail waiting for a worker's open backoff all keep the computer on. Open todo items the keeper will still be reminded of count as work too (§19).
 - **Armed first.** The daemon powers off only when the team becomes done after it saw the team not done while the mode was on (`Manager.shutdownArmed`, in memory). Turning the mode on while everything is already closed, and a daemon start (startup marks every worker `CLOSED`), therefore never power off by themselves; the next work that finishes does.
 - Workers close on the normal schedule (idle past the cache lifetime, §8; a worker over `T1` is compacted and closed slightly earlier, §7), so the power-off comes about `cacheTtlSec` after the last turn.
 - **One-shot.** When it fires, the daemon clears the mode, logs a `shutdown-computer` event, runs the shutdown script if one is configured, and then runs `shutdown.exe /s /t 60`. On Linux it runs `shutdown -h +1` directly as root. Otherwise it tries `sudo -n /usr/sbin/shutdown -h +1` first, which works when a sudoers rule allows exactly that (`ntt ALL=(root) NOPASSWD: /usr/sbin/shutdown -h +1, /usr/sbin/shutdown -c`; `-n` fails at once instead of prompting). If sudo refuses, it runs plain `shutdown -h +1`, which logind allows for a user logged in at the machine but not over SSH or from a service. The human gets a `system` message (and a toast on Windows) saying how to cancel: `shutdown /a` (Linux: `sudo shutdown -c`, or `shutdown -c` as root). If the command fails (every attempt, on Linux), the daemon logs `shutdown-failed` and tells the human, with each attempt's error and, when sudo was tried, the sudoers rule to add; the mode stays off.
@@ -768,10 +777,10 @@ Sometimes every worker stops before the work is finished. Each one ended its tur
 | `[!]` | waiting for the human | no |
 | `[x]` | done | no |
 
-The two waiting states solve what the manager cannot see by itself. An idle team that waits for a detached job (§8) or for the human's answer looks the same as a stalled one, so the keeper marks those items and the manager leaves them alone.
+The two waiting states solve what the manager cannot see by itself. An idle team that waits for the human's answer, a job on another machine, or a job not started with `awm job` looks the same as a stalled one, so the keeper marks those items and the manager leaves them alone. (A running `awm job` already keeps the team from counting as done, §8.)
 
 **When it reminds.** `checkTodo` runs each tick, before shutdown mode:
-- The team is **done**, as shutdown mode defines it (§15.5): every worker `CLOSED` without a request, no session open, no mail for a worker, pool or reachable peer, and no relay round under way. Workers close on the normal schedule (§8), so this is about `cacheTtlSec` after the last turn.
+- The team is **done**, as shutdown mode defines it (§15.5): every worker `CLOSED` without a request, no session open, no mail for a worker, pool or reachable peer, no `awm job` running, and no relay round under way. Workers close on the normal schedule (§8), so this is about `cacheTtlSec` after the last turn.
 - It has been done for `quietSec` without a break.
 - The file has at least one `[ ]` item. A missing file has none. A file that cannot be read is logged once (`todo-unreadable`).
 - New turns may start: no daily budget pause, outage pause or power-off. Like any mail, the reminder waits.

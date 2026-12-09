@@ -19,6 +19,7 @@ import { createNotifier, type Notifier } from "./notify.ts";
 import { promptHash, systemPromptAppend } from "./prompt.ts";
 import { WorkerSession, type SessionFactory, type SessionHooks, type SessionLike } from "./session.ts";
 import { notesFileHook } from "./hooks.ts";
+import { runnerAlive, sweepJobs, type JobAlive } from "./jobs.ts";
 import { relayRound, sshTransport, type RelayTransport } from "./peers.ts";
 import { runScript, SHUTDOWN_DELAY_SEC, shutdownCommand, shutdownComputer } from "./power.ts";
 import { newId, startOfToday, type MessageRow, type Store, type TurnKind, type WorkerRow } from "./store.ts";
@@ -50,6 +51,10 @@ export interface ManagerDeps {
   powerOffWaitMs: number;
   /** One relay round trip with a peer machine (DESIGN.md §17). Default: over ssh. */
   relay: RelayTransport;
+  /** Whether a detached job's runner still runs (DESIGN.md §8). Default: `runnerAlive`. */
+  jobAlive: JobAlive;
+  /** How often running jobs are checked for a runner that disappeared. */
+  jobSweepMs: number;
 }
 
 /**
@@ -103,6 +108,8 @@ const DEFAULT_DEPS: Omit<ManagerDeps, "notify"> = {
   runScript,
   powerOffWaitMs: (SHUTDOWN_DELAY_SEC + 30) * 1000,
   relay: sshTransport,
+  jobAlive: runnerAlive,
+  jobSweepMs: 10_000,
 };
 
 /** Relay state of a peer this machine connects to (DESIGN.md §17). */
@@ -198,6 +205,8 @@ export class Manager {
   private todoQuietSince: number | null = null;
   /** The last error reading the todo file, logged once. */
   private todoError: string | null = null;
+  /** Last check of running jobs for a runner that disappeared (sweepJobs). */
+  private jobsSweptAt = 0;
   /** resetsAt of the last "rejected" rate_limit_event (claude.ai sign-ins only), in ms. */
   private rateLimitResetsAt: number | undefined;
 
@@ -278,6 +287,7 @@ export class Manager {
     this.printHumanMessages();
     await this.handleRequests();
     this.relayPeers(now);
+    this.sweepJobs(now);
     const overBudget = this.budgetPaused(now);
     await this.checkStuck(now, overBudget);
     const paused = this.poweringOff(now) || overBudget;
@@ -386,15 +396,24 @@ export class Manager {
 
   /**
    * The team is done (DESIGN.md §15.5): every worker is CLOSED with no
-   * attach/detach request, no session is open, and no message waits for a
-   * worker, a pool or a reachable peer. Mail for the human does not count.
+   * attach/detach request, no session is open, no message waits for a
+   * worker, a pool or a reachable peer, and no detached job runs (§8). Mail
+   * for the human does not count.
    */
   private teamDone(): boolean {
     const { cfg, store } = this;
     const names = new Set([...cfg.workers.map((w) => w.name), ...pools(cfg).keys()]);
     const rows = store.workers().filter((r) => names.has(r.name));
     const mail = [...store.queuedCounts().keys()].some((to) => names.has(to));
-    return !this.live.size && !mail && !this.outboundPending() && rows.every((r) => r.state === "CLOSED" && !r.request);
+    if (this.live.size || mail || this.outboundPending() || store.runningJobs().length) return false;
+    return rows.every((r) => r.state === "CLOSED" && !r.request);
+  }
+
+  /** Detached jobs whose runner disappeared: their owners are told (DESIGN.md §8). */
+  private sweepJobs(now: number) {
+    if (now - this.jobsSweptAt < this.deps.jobSweepMs) return;
+    this.jobsSweptAt = now;
+    for (const j of sweepJobs(this.store, this.cfg, this.deps.jobAlive, now)) this.info(j.owner, "job-lost", `${j.id} ${j.name}: ${j.detail}`);
   }
 
   private relayRunning(): boolean {
