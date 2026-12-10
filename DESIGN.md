@@ -146,6 +146,7 @@ idleCompact(w) = state == IDLE and not hasMail(w)
                  and w.context_tokens >= T1
                  and deliveries may start (no budget, outage or power-off pause)
                  and not tried yet for this idle period
+                 and keep-warm will not refresh w's cache first (§20)
 hasMail(w)     = exists message to w with status = queued
 openCount      = count of workers with state != CLOSED
 
@@ -168,6 +169,11 @@ on wake:
           else:
               break                     # no slot; wait for next event (step 3 frees one)
 
+  # 3a. Keep caches warm (§20, keepWarm on): a resting worker whose last request is
+  #     about to leave the cache -> replay it with max_tokens 0 (no slot needed).
+  #     When the refreshes stop with the cache still warm, a closed worker at or
+  #     over T1 is opened and compacted if a slot is free (§7)
+
   # 3. Close idle workers (compacting first if the cache is about to expire, §7)
   for w in workers where idleCompact(w):
       compact(w)                       # in the background, like deliver
@@ -178,9 +184,6 @@ on wake:
       if no running bg shell
          or now - w.idle_since > BG_HOLD_MAX:
           close(w)
-
-  # 3b. Keep caches warm (§20, keepWarm on): a resting worker whose last request is
-  #     about to leave the cache -> replay it with max_tokens 0 (no slot needed)
 
   # 4. Stuck turns
   for w in workers where state == BUSY
@@ -263,6 +266,7 @@ You have 2 new messages.
   - It starts only when a delivery could (not during a daily-budget, outage or power-off pause), never for an `ATTACHED` worker or one with a pending attach request. An attach request made during it waits until it ends.
   - A human who attaches later sees the compacted conversation.
   - It assumes `/compact` reuses the main thread's cache prefix, which the `T1`/`T2` reasoning above assumes too. The `usage` row of a warm compaction (`kind = compact`) shows it: `cache_read_tokens` should be close to the context size.
+  - **With keep-warm (§20)** the cache expires only when the refreshes stop, so that is when it is compacted. While keep-warm will refresh the worker's cache before it expires (`Manager.keptWarm`), idle compaction waits, and the worker closes at its own cache lifetime as usual. When the refreshes stop at a due point (horizon reached, or the team is done) with under `CACHE_MARGIN` left on the last refresh's cache, an open worker is compacted by step 3, measured from that refresh. A closed one at or over `T1` is opened, compacted and closed again (`Manager.compactClosed`), but only into a free slot that no closed worker with mail waits for, and only if it would resume the same session (transcript present, own instructions unchanged). Without a free slot it is not compacted; its next delivery compacts cold. Where keep-warm does not refresh the worker (unknown price, below `minContextTokens`, team done from the start, a failed refresh), idle compaction runs as above.
 
 ## 8. Closing and background work
 
@@ -847,7 +851,7 @@ A short prompt sent into the session instead was rejected:
 
 ### Which worker, for how long
 
-Each tick, after idle close and idle compaction (§6 step 3), the manager refreshes a worker whose stored request (or last refresh) started `cacheTtlSec − cacheMarginSec` ago, if all of these hold:
+Each tick, just before idle close and idle compaction (§6 step 3, which needs to know which caches keep-warm holds), the manager refreshes a worker whose stored request (or last refresh) started `cacheTtlSec − cacheMarginSec` ago, if all of these hold:
 - New turns may start: no daily budget pause, outage pause or shutdown power-off. A cache that expires during a pause is let go.
 - The worker is closed, or open and idle with nothing in flight (not busy, compacting, closing or attached), and has no attach/reset request. Mail waiting for a slot does not stop it: that worker needs its cache soon.
 - The stored request belongs to the worker's current session (`x-claude-code-session-id`, which is the SDK session id). A fresh session (reset, changed prompt, lost transcript) does not start from it.
@@ -861,7 +865,7 @@ Each tick, after idle close and idle compaction (§6 step 3), the manager refres
 **Events.** `keep-warm-start` at a request's first refresh (tokens read, price per refresh, horizon); `keep-warm-end` when it stops: the worker worked again (the refreshes paid off), the horizon was reached, the team is done, or the context changed; `keep-warm-failed`; `keep-warm-miss` when a refresh wrote more than it read (the prefix had left the cache).
 
 **Interactions.**
-- Idle compaction (§7) is unchanged and comes first: a worker at or over `T1` is compacted before it closes. Any compaction (manual, idle or auto) invalidates the stored request: the compacted prefix is cached only by the next real turn, so the worker is not kept warm until then. Attach and reset invalidate it too.
+- Idle compaction (§7) waits while keep-warm holds the cache and runs when the refreshes stop, before the last refresh's cache expires (a closed worker is opened for it if a slot is free). Measured from the stored request's start, a refresh is due a little before the session's own cache margin. Before this, idle compaction ran a few seconds after the first refresh, on a cache with 5 more minutes to live. Any compaction (manual, idle or auto) invalidates the stored request: the compacted prefix is cached only by the next real turn, so the worker is not kept warm until then. Attach and reset invalidate it too.
 - A refresh sets `workers.last_api_time` to its start (never back). That is what it is: an API call on this session's cache. So warm or cold (`T1`/`T2` in `deliver()`, which takes the later of the session's and the row's time; `awm status`) still comes from the timestamp alone.
 - Idle close (§6 step 3) keeps using the open session's own last API time. Otherwise refreshes would hold the slot.
 - Each refresh adds a `usage` row (`kind = keep-warm`, no `context_tokens`, so `awm context` leaves it out), priced from the response's `usage` with the per-model price table, because the SDK does not price these requests. It counts toward `dailyBudgetUsd`. `awm cost` shows the refreshes' share in a KEEP-WARM column and does not count them as turns.

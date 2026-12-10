@@ -260,10 +260,12 @@ class FakeProxy implements CacheProxyLike {
   fail?: { status: number; error: string };
   started = false;
   stopped = false;
+  /** How long before the response the stored request started (the real proxy keeps the request's start). */
+  lead = 0;
   private id = 1;
 
   attach(h: Harness) {
-    h.onApi = (s) => this.entries.set(s.worker, { id: this.id++, sessionId: s.sessionId, model: this.model, startedAt: Date.now() });
+    h.onApi = (s) => this.entries.set(s.worker, { id: this.id++, sessionId: s.sessionId, model: this.model, startedAt: Date.now() - this.lead });
   }
   async start() {
     this.started = true;
@@ -369,16 +371,60 @@ describe("keeping caches warm", () => {
     if (n) assert.match(h.events("keep-warm-end", "alice")[0].detail ?? "", /the team is done/);
   });
 
-  test("idle compaction drops the stored request: nothing to keep warm", async () => {
+  test("idle compaction waits while refreshes go on, then compacts on the last refresh's cache", async () => {
     const { h, proxy } = setup();
-    // The turn leaves 60K: over t1, so it is compacted in the last cacheMarginSec.
+    // The request starts before its response: keep-warm is due a little before the session's own cache margin.
+    proxy.lead = 30;
+    // The turn leaves 60K: over t1.
     h.behaviors.set("alice", (s, text) => (text === "/compact" ? s.compact(10_000) : s.turn({ text: "done", during: () => (s.tokens = 59_000) })));
     h.start();
     h.send("alice", "hi");
     await h.until(() => h.events("compact-done", "alice").length === 1, "idle compaction", 4_000);
-    assert.ok(proxy.invalidated.includes("alice"), h.logs.join("\n"));
+
+    assert.equal(proxy.refreshes.length, 3, h.logs.join("\n"));
+    const at = (kind: string) => h.events(kind, "alice")[0].time;
+    assert.ok(at("compact-start") >= at("keep-warm-end"), "no compaction before keep-warm stops");
+    // Due one (ttl - margin) after the last refresh: 200 ms of its 400 ms cache are left.
+    assert.ok(at("compact-start") - proxy.refreshes[2].at >= 190, `${at("compact-start") - proxy.refreshes[2].at} ms`);
+    assert.match(h.events("compact-start", "alice")[0].detail ?? "", /T1 \(50000\), idle, cache expires in/);
+    // Closed at its own cache lifetime while kept warm, then opened again just to compact.
+    assert.deepEqual(
+      h.events("close", "alice").map((e) => e.detail),
+      ["idle past cache lifetime", "compacted while idle, before the cache expired"],
+    );
+    assert.equal(h.sessionsOf("alice").length, 2);
+    assert.equal(h.session("alice").options.resume, h.sessionsOf("alice")[0].sessionId, "the same session, resumed");
+    assert.ok(proxy.invalidated.includes("alice"), "the compaction drops the stored request");
     await sleep(700);
-    assert.equal(proxy.refreshes.length, 0, h.logs.join("\n"));
+    assert.equal(proxy.refreshes.length, 3, "nothing to keep warm after it");
+  });
+
+  test("when the team is done, a kept-warm worker is compacted before the cache expires", async () => {
+    const { h, proxy } = setup({ keepWarm: { enabled: true, minContextTokens: 0, maxIdleMin: 1 } });
+    // alice's answer goes to nobody: once she closes, the team is done.
+    h.behaviors.set("alice", (s, text) => (text === "/compact" ? s.compact(10_000) : s.turn({ text: "done", during: () => (s.tokens = 59_000) })));
+    h.start();
+    h.send("alice", "do this", "bob");
+    await h.until(() => h.events("compact-done", "alice").length === 1, "idle compaction", 4_000);
+    assert.match(h.events("keep-warm-end", "alice")[0].detail ?? "", /the team is done/);
+    assert.ok(proxy.refreshes.length >= 1);
+    assert.equal(h.events("close", "alice").at(-1)?.detail, "compacted while idle, before the cache expired");
+    await h.until(() => h.worker("alice").state === "CLOSED", "closed again");
+  });
+
+  test("without a free slot, a closed worker is not opened to compact", async () => {
+    const { h, proxy } = setup({ maxOpen: 1 });
+    h.behaviors.set("alice", (s, text) => (text === "/compact" ? s.compact(10_000) : s.turn({ text: "done", during: () => (s.tokens = 59_000) })));
+    // bob works the whole time: he holds the only slot.
+    h.behaviors.set("bob", (s) => s.turn({ text: "done", delayMs: 2_000 }));
+    h.start();
+    h.send("alice", "hi");
+    await h.until(() => h.worker("alice").state === "CLOSED" && proxy.refreshes.length >= 1, "alice closed and kept warm", 4_000);
+    h.send("bob", "work");
+    await h.until(() => h.events("keep-warm-end", "alice").length === 1, "keep-warm ends", 4_000);
+    await sleep(100);
+    assert.equal(h.events("compact-start", "alice").length, 0, h.logs.join("\n"));
+    assert.equal(h.sessionsOf("alice").length, 1);
   });
 
   test("no refreshes while the daily budget is spent", async () => {

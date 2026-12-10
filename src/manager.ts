@@ -367,27 +367,39 @@ export class Manager {
       if (this.open(w.name)) void this.deliver(w.name);
     }
 
-    // 3. Close idle workers past the cache lifetime. In the last CACHE_MARGIN before
-    //    that, a worker at or over T1 is compacted while its cache is still warm, then closed.
+    // Keep resting workers' caches warm (DESIGN.md §20), only while new API calls may start
+    // (slots is Infinity only when no pause or outage holds them back). Before step 3, so
+    // idle compaction sees which caches keep-warm holds.
+    this.keepWarm(now, slots === Infinity);
+
+    // 3. Close idle workers past the cache lifetime. In the last CACHE_MARGIN before the
+    //    cache goes cold, a worker at or over T1 is compacted while it is still warm, then closed.
     for (const [name, live] of this.live) {
       const r = store.worker(name);
       if (!r || r.state !== "IDLE" || oldest.has(name) || live.inFlight || live.closing || live.compacting) continue;
-      const lastApi = live.session.lastApiTime ?? r.last_api_time ?? r.idle_since ?? now;
-      if (now - lastApi <= cfg.cacheTtlSec * 1000) {
-        const cooling = now - lastApi >= (cfg.cacheTtlSec - cfg.cacheMarginSec) * 1000;
-        // slots is Infinity only when no pause or outage holds back new API calls.
-        if (cooling && slots === Infinity && !r.request && (r.context_tokens ?? 0) >= cfg.t1 && live.idleCompactFor !== lastApi && this.ready(live, now)) {
-          void this.compactIdle(name, lastApi);
-        }
+      // Idle close goes by the session's own last API call: keep-warm refreshes do not hold the slot (DESIGN.md §20).
+      const own = live.session.lastApiTime ?? r.last_api_time ?? r.idle_since ?? now;
+      // The cache goes cold after the later of that and the last refresh, unless keep-warm refreshes it again first.
+      const lastApi = Math.max(own, r.last_api_time ?? 0);
+      const left = lastApi + cfg.cacheTtlSec * 1000 - now;
+      if (
+        left >= 0 &&
+        left <= cfg.cacheMarginSec * 1000 &&
+        slots === Infinity &&
+        !r.request &&
+        (r.context_tokens ?? 0) >= cfg.t1 &&
+        live.idleCompactFor !== lastApi &&
+        !this.keptWarm(name) &&
+        this.ready(live, now)
+      ) {
+        void this.compactIdle(name, lastApi);
         continue;
       }
+      if (now - own <= cfg.cacheTtlSec * 1000) continue;
       const bg = live.session.bgTasks.length;
       if (bg && now - (r.idle_since ?? now) <= cfg.bgHoldMaxSec * 1000) continue;
       await this.closeWorker(name, bg ? `idle, ${bg} background task(s) held past BG_HOLD_MAX` : "idle past cache lifetime");
     }
-
-    // Keep resting workers' caches warm (DESIGN.md §20), only while new API calls may start.
-    this.keepWarm(now, slots === Infinity);
 
     // 4. Todo list: remind its keeper when the team has stopped with open items.
     this.checkTodo(now, mayStart);
@@ -967,7 +979,8 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
   /**
    * Idle compaction (DESIGN.md §7): an idle worker at or over T1 whose cache is
    * about to expire is compacted now, while reading its context is still cheap,
-   * instead of cold at its next delivery. Then it is closed: holding the slot
+   * instead of cold at its next delivery. With keep-warm, that is when the
+   * refreshes stop (`keptWarm`, `compactClosed`). Then it is closed: holding the slot
    * for the small compacted context's cache is not worth it. It stays open when
    * mail arrived meanwhile (delivered next, warm) or background tasks run
    * (closing would stop them; step 3 closes it as usual).
@@ -1560,16 +1573,49 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
       }
       if (st.count >= st.max) {
         this.warmEnded(w.name, st, `horizon reached (${st.max} refreshes)`);
+        this.compactClosed(w.name, r, lastAt);
         continue;
       }
       done ??= this.teamDone();
       if (done && !this.waitsForHuman(w.name)) {
-        if (st.count) this.warmEnded(w.name, st, "the team is done");
-        else st.ended = true;
+        if (st.count) {
+          this.warmEnded(w.name, st, "the team is done");
+          this.compactClosed(w.name, r, lastAt);
+        } else st.ended = true;
         continue;
       }
       void this.refreshCache(w.name, st, entry, price!, r.context_tokens);
     }
+  }
+
+  /** Keep-warm holds this worker's cache: a refresh runs, or comes before the cache expires. Idle compaction waits (DESIGN.md §7). */
+  private keptWarm(name: string): boolean {
+    const st = this.warm.get(name);
+    return !!st && !st.ended && st.entryId === this.proxy?.last(name)?.id;
+  }
+
+  /**
+   * Keep-warm stopped with under cacheMarginSec left on the cache it refreshed
+   * last (started at `lastApi`). An open worker is left to idle compaction
+   * (step 3). A closed one at or over T1 is opened and compacted on that cache,
+   * as idle compaction would have done had it not been kept warm, then closed
+   * again (DESIGN.md §7, §20). Only into a free slot that no closed worker with
+   * mail waits for, and only when it would resume this session.
+   */
+  private compactClosed(name: string, r: WorkerRow, lastApi: number) {
+    const { cfg, store } = this;
+    if (r.state !== "CLOSED" || !r.session_id || (r.context_tokens ?? 0) < cfg.t1) return;
+    if ((this.openBackoff.get(name)?.until ?? 0) > Date.now()) return;
+    const oldest = store.oldestQueued();
+    if (oldest.has(name) || this.openCount() >= cfg.maxOpen) return;
+    const configured = new Set(cfg.workers.map((w) => w.name));
+    if (store.workers().some((w) => configured.has(w.name) && w.state === "CLOSED" && oldest.has(w.name))) return;
+    // open() would start a fresh session here (no transcript, own instructions changed): nothing to compact.
+    const own = (h: string | null) => h?.split(":")[0];
+    if (!transcriptExists(cfg, r.session_id)) return;
+    if (r.prompt_hash && own(r.prompt_hash) !== own(promptHash(cfg, this.workerConfig(name)))) return;
+    if (!this.open(name)) return;
+    void this.compactIdle(name, lastApi);
   }
 
   /** The worker's newest message is one it sent to the human: an answer may wake it. */
