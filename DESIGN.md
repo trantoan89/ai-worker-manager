@@ -432,7 +432,7 @@ awm detach planner             # manager: state = CLOSED; queued messages are de
   - In `dontAsk`, anything that would prompt is denied instead of waiting.
   - Never use `bypassPermissions`: `allowed_tools` does not limit it.
   - `BUSY_TIMEOUT` catches anything that still hangs.
-- **A read-only role cannot run ad-hoc code.** A reviewer allowed only `npm test` cannot run `node -e` or a script, and allowing any interpreter (`Bash(node:*)`) would let it run anything, including file writes and `git commit`, in the coder's tree. So a reviewer that needs to run code to check something asks the coder for a test that shows it, then runs that test through `npm test` (pilot finding; see the reviewer in `awm.config.example.json`). A reviewer with full `Bash` in its own worktree is future work (§20).
+- **A read-only role cannot run ad-hoc code.** A reviewer allowed only `npm test` cannot run `node -e` or a script, and allowing any interpreter (`Bash(node:*)`) would let it run anything, including file writes and `git commit`, in the coder's tree. So a reviewer that needs to run code to check something asks the coder for a test that shows it, then runs that test through `npm test` (pilot finding; see the reviewer in `awm.config.example.json`). A reviewer with full `Bash` in its own worktree is future work (§21).
 - **Extra MCP servers per worker** (`mcpServers` on a worker entry, JSON: stdio `command`/`args`/`env`, or `type` `http`/`sse` with `url`). They are passed to the SDK next to the in-process `awm` server, whose name is reserved. Giving a worker a server is the opt-in to its tools, so `mcp__<server>` is added to that worker's allowlist; `disallowedTools` can still deny single tools (`mcp__<server>__<tool>`). Other workers get no such server. Example: a QA worker with a browser (`@playwright/mcp`, headless, isolated profile) for manual testing of a web app.
 - **Per-worker environment** (`env` on a worker entry). The worker's process gets the daemon's environment (minus Claude Code session variables), then the top-level `env`, then the worker's own `env` over it; a `null` value removes the key, so e.g. one worker can drop the team's `CLAUDE_CODE_SUBAGENT_MODEL` and get Claude Code's default. The SDK's `env` option replaces the process environment rather than merging with it, so a removed key is really unset. `AWM_WORKER` and `AWM_CONFIG` are applied last, and `loadConfig` rejects them in any `env`. Options are rebuilt at every open, so a changed `env` applies at the next open; it is not part of `prompt_hash` (§9), so the session is resumed.
 - **The notes file is always writable.** A `PreToolUse` hook (`src/hooks.ts`) returns `permissionDecision: "allow"` for `Read`/`Write`/`Edit` of the worker's own notes file (and, for the worker that keeps it, the todo list, §19), whatever the role's `allowed_tools`. Without it, a read-only role (a reviewer with only `Read`/`Grep`) is denied in `dontAsk` mode and loses its only recovery path (§13). Every other path falls through to the normal rules. Verified by probe t8 (§16.4).
@@ -652,6 +652,7 @@ Tested on 2026-12-05 with `probe/sdk-probe.ts` (Agent SDK 0.3.337, Claude Code 2
 | 9 | What does a turn look like when the API refuses every request? (A local fake API answered 429, 529, 401, or nothing was listening; no real API calls.) | After the SDK's own retries (`api_retry` messages, `CLAUDE_CODE_MAX_RETRIES=2` in the test): a synthetic assistant message with `error` = `rate_limit` (429), `authentication_failed` (401), `server_error` (529, and also connection refused), then a `result` with subtype `success`, `is_error: true`, `terminal_reason: "api_error"`, `api_error_status` = the HTTP status (`null` when the connection was refused), `total_cost_usd: 0`. The session stays open. No `rate_limit_event` was sent (API key). |
 | 10 | How does `/goal` behave in an SDK session? (probe t10, 2026-12-08) | `/goal <condition>` as the whole prompt sets the goal (a synthetic assistant message "Goal set: …") and starts working toward it in the **same turn**. Each evaluator check that fails shows up mid-turn as a synthetic user message "Stop hook feedback: [condition]: reason", and the worker goes on: 3 checks were still **one `init` and one `result`**. No `active_goal` message was emitted. The state is recorded only in the transcript, as `goal_status` attachments (set: `met:false, sentinel:true`; check: `met`, `reason`, and once met `iterations`; clear: `met:true, sentinel:true`). After close and resume, `/goal` showed the goal still active; `/goal` and `/goal clear` ran with no API call (`num_turns: 0`, cost 0). §18. |
 | 11 | Can a hook or an allow rule let a `dontAsk` worker write under `.claude/`? (seen on the heron team, 2026-12-08, Claude Code 2.1.337) | **No.** The todo keeper's `Edit` of `<repo>/.claude/todo/<x>/TODO.md` was refused ("Permission to use Edit has been denied because Claude Code is running in don't ask mode") despite the §12 hook and explicit `Edit(//<path>/**)` allow rules. Claude Code's file-edit safety check treats writes in `.git`, `.vscode`, `.idea`, `.claude`, `.husky`, `.cargo`, `.devcontainer`, `.yarn`, `.mvn` and `.claude-science` as sensitive and asks a person, and no rule or hook overrides it; `.claude/commands`, `.claude/agents` and `.claude/skills` are exempt. So `loadConfig` rejects a todo list or notes file in one of them (`protectedDir`, `src/hooks.ts`). |
+| 12 | Can the manager keep a session's prompt cache warm by replaying its last request? (probe t11, 2026-12-10, real calls through a recording localhost proxy set as `ANTHROPIC_BASE_URL`) | **Yes.** See §20. Claude Code kept the per-worker path prefix (`http://127.0.0.1:<port>/w/probe` → `/w/probe/v1/messages?beta=true`). Every request carries `x-claude-code-session-id`. Main-thread requests have the tools and the appended system prompt; the helper request of each turn has neither. The last main request, re-sent as is with `stream` removed and `max_tokens: 0` (its `context_management`, `thinking: adaptive` and `output_config` included), returned 200 with `content: []`, `stop_reason: "max_tokens"`, a cache read of the whole prefix (19,085 tokens), no cache write and no output. Replays at 2 s, 242 s and 512 s after the turn all read the whole prefix, so a replay restarts the 5-minute TTL. A session resumed after the replays, both at once and at 335 s (when Claude Code itself takes the cache for cold), sent the same prefix and read all of it (cache write 15 tokens). Claude Code's tool-result clearing (`[KEEP-RECENT MC]`) runs when the API rejects a request for its context size, not when the cache is cold. |
 
 Later measurement (2026-12-07, Claude Code 2.1.337, `claude -p` with Haiku):
 - A session started with `--append-system-prompt "The codeword is ALPHA."` and resumed with `--append-system-prompt "The codeword is BETA."` still answered ALPHA.
@@ -797,7 +798,72 @@ The reminder is a message from `system` to the keeper, delivered like any mail. 
 
 `awm status` shows the counts (open, waiting, done) and the reminders sent since the file last changed.
 
-## 20. Future work
+## 20. Keeping caches warm (proposal, not built yet)
+
+A worker idle for longer than the cache lifetime starts its next turn cold: the whole context is written to the cache again. Re-sending the worker's last request with `max_tokens: 0` before the cache expires keeps it warm for the price of one cache read.
+
+### When it pays
+
+Opus 5.5 and Sonnet 5.5 price a cache read at 0.05× the input price and a 5-minute cache write at 1.25×. For a context of `C` tokens:
+
+| | Cost |
+|---|---|
+| Next turn cold | write `C` at 1.25× |
+| Next turn warm | read `C` at 0.05× |
+| One refresh | read `C` at 0.05× |
+
+One cold start costs as much as (1.25 − 0.05) / 0.05 = **24 refreshes, whatever `C` is**. With one refresh every `cacheTtlSec − cacheMarginSec` (270 s), keeping warm pays if mail comes within about 108 minutes. On models with 0.1× reads the limit is 11.5 refreshes (about 52 minutes).
+
+**Rule:** keep refreshing until the refreshes have cost one cold start, then let the cache expire. Whenever the mail comes, this costs at most twice what the best choice in hindsight would have cost (the "ski rental" bound).
+
+**Measured on a real team** (heron, 4 workers, `M = 2`, 2026-12-07 to 12-10, $824 spent):
+- About 300 turns started cold after an idle gap of 5–60 minutes; most gaps were 5–15 minutes. That cost about $155 more than warm starts.
+- Replaying those 3 days, "refresh up to `H`" would have saved $146 (`H` = 15 min), $167 (30 min), $189 (60 min) or $195 (120 min) net of refresh cost. These figures are an upper bound, because they count every gap over 5 minutes as a full cold start.
+- Every worker came out ahead at 60 minutes: coder +$96, reviewer +$60, planner +$17, qa +$16.
+- Gaps that began while the worker waited on something (it had sent mail to another worker in its last turn, or owned a running `awm job`) gave $155 of the $189. The rest still gave +$34.
+- The 1-hour cache TTL (Claude Code's `promptCacheTtl: "1h"` setting) would have saved only $57 net. It prices every cache write at 2× instead of 1.25×, and active workers write a lot.
+
+### How: a replaying proxy
+
+- The daemon runs an HTTP proxy on localhost. `workerEnv` sets `ANTHROPIC_BASE_URL=http://127.0.0.1:<port>/w/<worker>`.
+- The proxy forwards everything unchanged to the real upstream (the `ANTHROPIC_BASE_URL` copied from the user's settings, else `api.anthropic.com`).
+- It keeps each worker's last main-thread request in memory: the body plus the auth headers, never written to disk. A main-thread request has `tools` and the worker's appended system prompt; subagent and helper requests are skipped.
+- A refresh re-sends that request with `stream` removed and `max_tokens: 0`. The prefix is the same, so the refresh costs one cache read, no output, and leaves the transcript alone (§16.4, test 12).
+- A refresh needs no session and no slot. A closed worker is kept warm too: the cache lives on the server, and a resumed session sends the same prefix.
+
+A short prompt sent into the session instead was rejected:
+- it needs an open session, which takes one of `M` slots;
+- it adds text to the context;
+- it pays for output and thinking;
+- the model may act on it.
+
+### Which worker, for how long
+
+Each tick, the manager refreshes a worker whose last API call is `cacheTtlSec − cacheMarginSec` old, if all of these hold:
+- New turns may start: no daily budget pause, outage pause or shutdown power-off.
+- The worker is idle or closed (not busy, compacting or attached), and has no mail. Mail warms it anyway.
+- Its context is at least `minContextTokens`.
+- It has been idle for less than its horizon `H`.
+- The team is not done (§15.5), or the worker is waiting on something: a running `awm job` it owns, or mail it sent to another worker that has not answered yet.
+
+**The horizon `H`.** By default it is the break-even point above (24 refreshes). With `"auto"`, the manager picks `H` per worker by replaying that worker's recent idle gaps through the same calculation, from the `usage`, `messages` and `jobs` tables. A worker that usually rests for hours gets `H = 0` and is never kept warm.
+
+**Interactions.**
+- Idle compaction (§7) is unchanged. A worker at or over `T1` is still compacted before it closes, so refreshes then read the smaller compacted context.
+- A refresh sets `workers.last_api_time`. That is what it is: an API call on this session's cache. So warm or cold (`T1`/`T2`, `awm status`) still comes from the timestamp alone.
+- Idle close (§8) keeps using the open session's own last API time. Otherwise refreshes would hold the slot.
+- Each refresh adds a `usage` row (`kind = keep-warm`), priced from the response's `usage` with a per-model price table, because the SDK does not price these requests. It counts toward `dailyBudgetUsd`.
+- A 4xx answer, such as expired auth from `apiKeyHelper`, stops refreshing that worker until its next real request (event `keep-warm-failed`).
+
+**Config** (off by default):
+
+```json
+"keepWarm": { "enabled": true, "maxIdleMin": "auto", "minContextTokens": 30000 }
+```
+
+A worker entry may override any of these keys, or set `"keepWarm": false`.
+
+## 21. Future work
 
 - Message priorities.
 - Turn-count time slices for fairness (§6).

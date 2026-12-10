@@ -1,7 +1,7 @@
 /**
  * Probe for the open items in DESIGN.md §16.4.
  *
- *   npx tsx probe/sdk-probe.ts [t1|t3|t4|t5|t7|t8|t9|t10|all] [t9 case: 429|529|401|down]
+ *   npx tsx probe/sdk-probe.ts [t1|t3|t4|t5|t7|t8|t9|t10|t11|all] [t9 case: 429|529|401|down] [t11: quick|cold]
  *
  * Every test runs in an isolated CLAUDE_CONFIG_DIR under .probe/, so the
  * human's ~/.claude (hooks, transcripts, settings) is never read or touched.
@@ -23,6 +23,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import https from "node:https";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -726,9 +727,301 @@ async function t10() {
   report("t10-goal", out);
 }
 
+// ---------------------------------------------------------------- t11: keep-warm
+
+type Usage = {
+  input_tokens?: number;
+  output_tokens?: number;
+  cache_read_input_tokens?: number;
+  cache_creation_input_tokens?: number;
+};
+type Seen = {
+  n: number;
+  at: number;
+  method: string;
+  path: string;
+  status?: number;
+  /** Header names only (values of auth headers never leave the proxy). */
+  headerNames: string[];
+  ids: Record<string, string>;
+  body?: Record<string, unknown>;
+  summary?: Record<string, unknown>;
+  usage?: Usage;
+};
+
+const SECRET_HEADERS = new Set(["authorization", "x-api-key", "cookie"]);
+/** Hop-by-hop or rewritten headers: not forwarded, not replayed. */
+const DROP_HEADERS = new Set(["host", "connection", "content-length", "accept-encoding", "transfer-encoding"]);
+
+function bodySummary(b: Record<string, unknown>) {
+  const sys = b.system;
+  const sysText = Array.isArray(sys)
+    ? sys.map((x: { text?: string }) => x.text ?? "").join("\n")
+    : typeof sys === "string"
+      ? sys
+      : "";
+  const msgs = (b.messages as { role: string; content: unknown }[] | undefined) ?? [];
+  const markers = JSON.stringify(b).match(/"cache_control":\{[^}]*\}/g) ?? [];
+  return {
+    keys: Object.keys(b).sort(),
+    model: b.model,
+    max_tokens: b.max_tokens,
+    stream: b.stream,
+    thinking: b.thinking,
+    output_config: b.output_config,
+    tools: Array.isArray(b.tools) ? b.tools.length : 0,
+    messages: msgs.length,
+    systemChars: sysText.length,
+    systemHead: sysText.slice(0, 120),
+    hasProbeMark: sysText.includes("AWM-T11-MARK"),
+    cacheMarkers: [...new Set(markers)],
+    metadataKeys: b.metadata && typeof b.metadata === "object" ? Object.keys(b.metadata) : [],
+  };
+}
+
+/**
+ * Pass-through proxy to the real upstream that records every request. Requests
+ * may arrive under a per-worker path prefix (/w/<name>), which is stripped.
+ */
+async function recordingProxy(upstream: URL) {
+  const seen: Seen[] = [];
+  const headersOf = new Map<number, Record<string, string>>();
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks);
+      const rec: Seen = {
+        n: seen.length,
+        at: Date.now(),
+        method: req.method ?? "",
+        path: req.url ?? "",
+        headerNames: Object.keys(req.headers).sort(),
+        ids: {},
+      };
+      for (const [k, v] of Object.entries(req.headers)) {
+        if (/session|request-id|x-app|user-agent|anthropic-beta|x-stainless-helper|query-source|source/i.test(k) && !SECRET_HEADERS.has(k)) {
+          rec.ids[k] = String(v).slice(0, 200);
+        }
+      }
+      const fwd: Record<string, string> = {};
+      for (const [k, v] of Object.entries(req.headers)) if (!DROP_HEADERS.has(k) && v !== undefined) fwd[k] = String(v);
+      headersOf.set(rec.n, fwd);
+      if (raw.length && (req.headers["content-type"] ?? "").includes("json")) {
+        try {
+          rec.body = JSON.parse(raw.toString("utf8"));
+          rec.summary = bodySummary(rec.body!);
+        } catch {
+          /* not JSON */
+        }
+      }
+      seen.push(rec);
+      const p = (req.url ?? "/").replace(/^\/w\/[^/]+/, "");
+      const target = new URL(upstream.pathname.replace(/\/$/, "") + p, upstream);
+      const lib = target.protocol === "https:" ? https : http;
+      const up = lib.request(target, { method: req.method, headers: { ...fwd, "content-length": String(raw.length) } }, (ur) => {
+        rec.status = ur.statusCode;
+        const h = { ...ur.headers };
+        res.writeHead(ur.statusCode ?? 502, h);
+        let text = "";
+        ur.on("data", (c: Buffer) => {
+          res.write(c);
+          if (text.length < 4_000_000) text += c.toString("utf8");
+        });
+        ur.on("end", () => {
+          res.end();
+          rec.usage = usageOf(text);
+        });
+      });
+      up.on("error", (e) => {
+        rec.status = -1;
+        res.writeHead(502).end(String(e));
+      });
+      up.end(raw);
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  return { server, port: (server.address() as { port: number }).port, seen, headersOf };
+}
+
+/** Usage from a JSON response or an SSE stream (message_start + message_delta). */
+function usageOf(text: string): Usage | undefined {
+  try {
+    const j = JSON.parse(text);
+    if (j?.usage) return j.usage;
+  } catch {
+    /* SSE */
+  }
+  let u: Usage | undefined;
+  for (const line of text.split("\n")) {
+    if (!line.startsWith("data:")) continue;
+    try {
+      const ev = JSON.parse(line.slice(5));
+      if (ev.type === "message_start") u = { ...ev.message?.usage };
+      if (ev.type === "message_delta" && ev.usage) u = { ...u, ...ev.usage };
+    } catch {
+      /* partial line */
+    }
+  }
+  return u;
+}
+
+/**
+ * Where two request bodies first differ, in prompt order (tools, system,
+ * messages; the cache is a prefix match in that order). cache_control
+ * markers are ignored: moving a marker does not change the prefix.
+ */
+function firstDifference(a: Record<string, unknown>, b: Record<string, unknown>) {
+  const strip = (x: unknown) => JSON.stringify(x, (k, v) => (k === "cache_control" ? undefined : v));
+  for (const key of ["model", "tools", "system", "thinking", "output_config", "context_management"]) {
+    if (strip(a[key]) !== strip(b[key])) return { at: key, a: strip(a[key])?.slice(0, 600), b: strip(b[key])?.slice(0, 600) };
+  }
+  const ma = a.messages as { role: string; content: unknown }[];
+  const mb = b.messages as { role: string; content: unknown }[];
+  for (let i = 0; i < Math.min(ma.length, mb.length); i++) {
+    const ca = Array.isArray(ma[i].content) ? (ma[i].content as unknown[]) : [ma[i].content];
+    const cb = Array.isArray(mb[i].content) ? (mb[i].content as unknown[]) : [mb[i].content];
+    for (let j = 0; j < Math.max(ca.length, cb.length); j++) {
+      const sa = strip(ca[j]);
+      const sb = strip(cb[j]);
+      if (sa === sb) continue;
+      let k = 0;
+      while (sa && sb && sa[k] === sb[k]) k++;
+      return { at: `messages[${i}].content[${j}]`, offset: k, a: sa?.slice(Math.max(0, k - 200), k + 400), b: sb?.slice(Math.max(0, k - 200), k + 400) };
+    }
+  }
+  return { at: "none: one is a prefix of the other" };
+}
+
+/** Re-sends a recorded request with max_tokens 0 and no streaming. */
+async function replay(upstream: URL, rec: Seen, headers: Record<string, string>, edit: (b: Record<string, unknown>) => void = () => {}) {
+  const body: Record<string, unknown> = structuredClone(rec.body!);
+  delete body.stream;
+  body.max_tokens = 0;
+  edit(body);
+  const p = rec.path.replace(/^\/w\/[^/]+/, "");
+  const url = new URL(upstream.pathname.replace(/\/$/, "") + p, upstream);
+  const t0 = Date.now();
+  const r = await fetch(url, { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(body) });
+  const text = await r.text();
+  let j: Record<string, unknown> = {};
+  try {
+    j = JSON.parse(text);
+  } catch {
+    /* keep raw */
+  }
+  return {
+    status: r.status,
+    ms: Date.now() - t0,
+    usage: j.usage,
+    stop_reason: j.stop_reason,
+    content: j.content,
+    error: r.ok ? undefined : (j.error ?? text.slice(0, 500)),
+  };
+}
+
+/**
+ * t11: can the manager keep a worker's prompt cache warm by replaying its last
+ * main-thread request with max_tokens 0, through a localhost proxy set as
+ * ANTHROPIC_BASE_URL with a per-worker path? Real API calls (cents).
+ *
+ * Steps: one turn through the proxy, close the session, then replay the last
+ * main request at about 4 min and 8.5 min after the turn (the second replay
+ * only reads the cache if the first one refreshed the 5-minute TTL), then resume
+ * the session and check its first request reads the cache.
+ * `t11 quick` replays once right away and skips the waits. `t11 cold` resumes at
+ * 5.5 min, when Claude Code takes the cache for cold although a replay kept it warm.
+ */
+async function t11() {
+  const mode = process.argv[3] ?? "full"; // quick | cold | full
+  const quick = mode === "quick";
+  const upstream = new URL(BASE_URL ?? "https://api.anthropic.com");
+  const proxy = await recordingProxy(upstream);
+  const configDir = path.join(PROBE, "t11-config");
+  fs.mkdirSync(configDir, { recursive: true });
+  const base = options({ configDir });
+  const env = { ...base.env, ANTHROPIC_BASE_URL: `http://127.0.0.1:${proxy.port}/w/probe` };
+  const opts: Options = { ...base, env, systemPrompt: { type: "preset", preset: "claude_code", append: "AWM-T11-MARK: you are a probe." } };
+  const out: Record<string, unknown> = {};
+  const mainOf = () =>
+    proxy.seen.filter((s) => s.method === "POST" && s.path.includes("/v1/messages") && !s.path.includes("count_tokens") && s.summary?.hasProbeMark);
+  try {
+    const p = new Probe(opts);
+    const r1 = await p.turn("Run `git log --oneline -5` with Bash, then reply with just the word: ready");
+    const sessionId = p.init()?.session_id;
+    out.turn1 = { result: resultText(r1).slice(0, 100), cost: (r1 as { total_cost_usd?: number }).total_cost_usd };
+    await sleep(2000);
+    p.close();
+    const turnEnd = Date.now();
+    const requests = proxy.seen.map((s) => ({ n: s.n, path: s.path, status: s.status, ids: s.ids, summary: s.summary, usage: s.usage }));
+    out.requests = requests;
+    out.headerNames = [...new Set(proxy.seen.flatMap((s) => s.headerNames))];
+    const main = mainOf();
+    out.mainRequests = main.map((s) => s.n);
+    const last = main.at(-1);
+    if (!last) throw new Error("no main-thread request seen");
+    fs.writeFileSync(path.join(PROBE, "t11-last-request.json"), JSON.stringify({ path: last.path, headers: last.headerNames, body: last.body }, null, 2));
+    const hdrs = proxy.headersOf.get(last.n)!;
+    out.authHeader = Object.keys(hdrs).filter((k) => SECRET_HEADERS.has(k));
+
+    const replays: Record<string, unknown>[] = [];
+    const doReplay = async (label: string, edit?: (b: Record<string, unknown>) => void) => {
+      const x = await replay(upstream, last, hdrs, edit);
+      replays.push({ label, afterTurnSec: Math.round((Date.now() - turnEnd) / 1000), ...x });
+      console.log(label, JSON.stringify(x));
+      return x;
+    };
+    let first = await doReplay("replay-as-is");
+    if (first.status === 400) {
+      // Find what max_tokens 0 rejects in Claude Code's body.
+      for (const key of ["context_management", "output_config", "tool_choice", "thinking"]) {
+        if (!(key in last.body!)) continue;
+        first = await doReplay(`replay-without-${key}`, (b) => delete b[key]);
+        if (first.status === 200) break;
+      }
+    }
+    if (!quick) {
+      const waitUntil = async (sec: number) => {
+        const ms = turnEnd + sec * 1000 - Date.now();
+        if (ms > 0) {
+          console.log(`waiting ${Math.round(ms / 1000)} s`);
+          await sleep(ms);
+        }
+      };
+      await waitUntil(240);
+      await doReplay("refresh-at-4min");
+      if (mode === "cold") {
+        // Claude Code now thinks the cache is cold (last response > 5 min ago); our replay kept it warm.
+        await waitUntil(330);
+      } else {
+        await waitUntil(510);
+        await doReplay("check-at-8.5min (reads only if the 4-min replay refreshed the TTL)");
+      }
+    }
+    // Resume after the last replay: the first request should read the cache.
+    const before = proxy.seen.length;
+    const p2 = new Probe({ ...opts, resume: sessionId });
+    const r2 = await p2.turn("Reply with just the word: again");
+    await sleep(2000);
+    p2.close();
+    const resumed = mainOf().filter((s) => s.n >= before);
+    out.resume = {
+      afterTurnSec: Math.round((Date.now() - turnEnd) / 1000),
+      result: resultText(r2).slice(0, 100),
+      requests: proxy.seen.slice(before).map((s) => ({ n: s.n, path: s.path, status: s.status, summary: s.summary && { model: s.summary.model, messages: s.summary.messages, hasProbeMark: s.summary.hasProbeMark }, usage: s.usage })),
+      firstDifference: resumed[0] && firstDifference(last.body!, resumed[0].body!),
+    };
+    for (const s of [last, ...resumed]) fs.writeFileSync(path.join(PROBE, `t11-main-${s.n}.json`), JSON.stringify(s.body, null, 2));
+    out.replays = replays;
+  } finally {
+    proxy.server.close();
+    report("t11-keep-warm", out);
+  }
+}
+
 // ---------------------------------------------------------------- main
 
-const tests: Record<string, () => Promise<void>> = { t1, t3, t4, t5, t7, t8, t9, t10 };
+const tests: Record<string, () => Promise<void>> = { t1, t3, t4, t5, t7, t8, t9, t10, t11 };
 const which = process.argv[2] ?? "all";
 fs.mkdirSync(WORK, { recursive: true });
 fs.mkdirSync(CONFIG, { recursive: true });
