@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { configPath, DEFAULT_ALLOWED_TOOLS, DEFAULTS, loadConfig, ROOT, type Config } from "./config.ts";
 import { paint } from "./format.ts";
+import { KEEP_WARM_DEFAULTS } from "./keepwarm.ts";
 import { TODO_DEFAULTS } from "./todo.ts";
 
 type Row = [term: string, text: string];
@@ -387,6 +388,7 @@ const CONFIG_KEYS: [keyof typeof DEFAULTS | "dailyBudgetUsd" | "shutdownScript" 
   ["turnHeadroom", "Tokens one turn may add past t2 before auto-compaction"],
   ["bgHoldMaxSec", "Keep an idle worker with running background tasks open up to this long"],
   ["preempt", "At maxOpen, close the least-recently-used idle worker (context < t1) for one with mail"],
+  ["keepWarm", "Keep resting workers' prompt caches warm (no slot used); see below. Off by default"],
   ["maxHops", "Messages per thread before it is stopped and escalated to the human"],
   ["busyTimeoutSec", "A turn running longer is interrupted and the human told"],
   ["goalTimeoutSec", "The same for a worker with a goal (awm goal), whose turn runs until the goal is met"],
@@ -416,6 +418,7 @@ const WORKER_KEYS: Row[] = [
   ["disallowedTools", 'Denied even if allowed, e.g. "Bash(git push:*)".'],
   ["mcpServers", "Extra MCP servers, as in .mcp.json; their tools are allowed."],
   ["env", "Env vars over the top-level env (its value wins); null drops a key.\nApplies at the worker's next session open."],
+  ["keepWarm", "true / false, or keepWarm keys over the top-level ones (see below)."],
   ["notes", "Its notes/handoff file. Default: <dataDir>/notes/<name>.md."],
   ["count", "Make a pool: workers <name>-1..<name>-N; put {name} in workdir."],
   ["sharedWorkdir", "With count: let the members share one workdir."],
@@ -427,6 +430,12 @@ const TODO_KEYS: Row[] = [
   ["prompt", "The reminder; {file}, {open}, {nudge} and {maxNudges} are filled in.\nDefault: asks it to continue and to update the file."],
   ["quietSec", `Remind only after the team has been done (all closed, no mail) this long.\nDefault: ${TODO_DEFAULTS.quietSec}.`],
   ["maxNudges", `Reminders while the file stays unchanged; then the human is told once.\nDefault: ${TODO_DEFAULTS.maxNudges}. Open items keep shutdown mode waiting until then.`],
+];
+
+const KEEP_WARM_KEYS: Row[] = [
+  ["enabled", `Route the worker's API calls through a local proxy and, while it rests,\nreplay its last request with max_tokens 0 shortly before the cache expires.\nEach refresh costs one cache read ($0.20 per million context tokens on Opus 5.5). Default: false.`],
+  ["maxIdleMin", "Stop refreshing after this many idle minutes.\nDefault: unset = the model's break-even point (24 refreshes, ~110 min, on Opus 5.5)."],
+  ["minContextTokens", `Do not keep a smaller context warm. Default: ${KEEP_WARM_DEFAULTS.minContextTokens}.`],
 ];
 
 const show = (v: unknown) => (v === undefined ? "unset" : JSON.stringify(v));
@@ -470,6 +479,7 @@ function configLines(full: boolean): string[] {
   out.push(...rows(table, 2, 28));
   out.push("", bold("Worker keys") + gray(" (each entry of `workers`)"), ...rows(WORKER_KEYS, 2, 16));
   out.push("", bold("Todo keys") + gray(" (the `todo` object; DESIGN.md §19)"), ...rows(TODO_KEYS, 2, 16));
+  out.push("", bold("Keep-warm keys") + gray(" (the `keepWarm` object, top level or per worker; DESIGN.md §20)"), ...rows(KEEP_WARM_KEYS, 2, 18));
   return out;
 }
 

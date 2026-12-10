@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { protectedDir } from "./hooks.ts";
+import { KEEP_WARM_DEFAULTS, type KeepWarmConfig } from "./keepwarm.ts";
 import { checkTodo, type TodoConfig } from "./todo.ts";
 
 export const ROOT = path.resolve(import.meta.dirname, "..");
@@ -49,6 +50,8 @@ export interface WorkerConfig {
    * null leaves the key out of the worker's environment. Applies at the next open.
    */
   env?: Record<string, string | null>;
+  /** Keep this worker's cache warm while it rests (DESIGN.md §20): true/false, or keys over the top-level `keepWarm`. */
+  keepWarm?: boolean | Partial<KeepWarmConfig>;
   /** Notes/handoff file. Default: <dataDir>/notes/<name>.md */
   notes?: string;
   /**
@@ -119,6 +122,8 @@ export interface Config {
    * with a cold cache.
    */
   preempt: boolean;
+  /** Keeping caches warm while workers rest (DESIGN.md §20); each worker may override it. */
+  keepWarm: KeepWarmConfig;
   maxHops: number;
   busyTimeoutSec: number;
   /**
@@ -168,6 +173,7 @@ export const DEFAULTS = {
   turnHeadroom: 50_000,
   bgHoldMaxSec: 1800,
   preempt: false,
+  keepWarm: KEEP_WARM_DEFAULTS,
   maxHops: 20,
   busyTimeoutSec: 3600,
   goalTimeoutSec: 14_400,
@@ -228,6 +234,11 @@ export function loadConfig(file = configPath()): Config {
   const todo = checkTodo(c.todo, base, c.workers);
   if (todo) c.todo = todo;
   else delete c.todo;
+  c.keepWarm = { ...KEEP_WARM_DEFAULTS, ...checkKeepWarm(c.keepWarm, "keepWarm") };
+  for (const w of c.workers) {
+    if (w.keepWarm === null) delete w.keepWarm;
+    if (w.keepWarm !== undefined && typeof w.keepWarm !== "boolean") w.keepWarm = checkKeepWarm(w.keepWarm, `${w.name}: keepWarm`);
+  }
   if (typeof c.preempt !== "boolean") throw new Error(`preempt must be true or false, got ${JSON.stringify(c.preempt)}`);
   if (typeof c.notify !== "boolean") throw new Error(`notify must be true or false, got ${JSON.stringify(c.notify)}`);
   if (c.dailyBudgetUsd !== undefined && c.dailyBudgetUsd !== null && !(typeof c.dailyBudgetUsd === "number" && c.dailyBudgetUsd > 0)) {
@@ -256,6 +267,34 @@ export function loadConfig(file = configPath()): Config {
     );
   }
   return c;
+}
+
+/** Validates a `keepWarm` block (all keys optional). */
+function checkKeepWarm(v: unknown, where: string): Partial<KeepWarmConfig> {
+  if (v === undefined || v === null) return {};
+  if (typeof v === "boolean") return { enabled: v };
+  if (typeof v !== "object" || Array.isArray(v)) throw new Error(`${where} must be true, false or an object, got ${JSON.stringify(v)}`);
+  const o = v as Record<string, unknown>;
+  for (const k of Object.keys(o)) {
+    if (!["enabled", "maxIdleMin", "minContextTokens"].includes(k)) throw new Error(`${where}: unknown key "${k}" (enabled, maxIdleMin, minContextTokens)`);
+  }
+  if (o.enabled !== undefined && typeof o.enabled !== "boolean") throw new Error(`${where}.enabled must be true or false, got ${JSON.stringify(o.enabled)}`);
+  if (o.maxIdleMin === null) delete o.maxIdleMin;
+  if (o.maxIdleMin !== undefined && !(typeof o.maxIdleMin === "number" && o.maxIdleMin > 0)) {
+    throw new Error(`${where}.maxIdleMin must be a positive number of minutes (unset = the break-even point), got ${JSON.stringify(o.maxIdleMin)}`);
+  }
+  if (o.minContextTokens !== undefined && !(typeof o.minContextTokens === "number" && o.minContextTokens >= 0)) {
+    throw new Error(`${where}.minContextTokens must be a number >= 0, got ${JSON.stringify(o.minContextTokens)}`);
+  }
+  return o as Partial<KeepWarmConfig>;
+}
+
+/** A worker's keep-warm settings: the top-level block, then the worker's own (DESIGN.md §20). */
+export function keepWarmFor(cfg: Pick<Config, "keepWarm">, w: Pick<WorkerConfig, "keepWarm">): KeepWarmConfig {
+  const own = w.keepWarm;
+  if (own === undefined) return cfg.keepWarm;
+  if (typeof own === "boolean") return { ...cfg.keepWarm, enabled: own };
+  return { ...cfg.keepWarm, ...own };
 }
 
 /**

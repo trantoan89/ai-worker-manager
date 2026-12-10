@@ -6,6 +6,7 @@ import {
   AWM_SERVER,
   claudeConfigDir,
   DEFAULT_ALLOWED_TOOLS,
+  keepWarmFor,
   pools,
   readUserAuth,
   transcriptExists,
@@ -20,6 +21,7 @@ import { promptHash, systemPromptAppend } from "./prompt.ts";
 import { WorkerSession, type SessionFactory, type SessionHooks, type SessionLike } from "./session.ts";
 import { notesFileHook } from "./hooks.ts";
 import { runnerAlive, sweepJobs, type JobAlive } from "./jobs.ts";
+import { breakEvenRefreshes, CacheProxy, priceOf, refreshCost, type CacheProxyLike, type Price, type WarmEntry } from "./keepwarm.ts";
 import { relayRound, sshTransport, type RelayTransport } from "./peers.ts";
 import { runScript, SHUTDOWN_DELAY_SEC, shutdownCommand, shutdownComputer } from "./power.ts";
 import { newId, startOfToday, type MessageRow, type Store, type TurnKind, type WorkerRow } from "./store.ts";
@@ -55,6 +57,8 @@ export interface ManagerDeps {
   jobAlive: JobAlive;
   /** How often running jobs are checked for a runner that disappeared. */
   jobSweepMs: number;
+  /** The proxy that keeps caches warm (DESIGN.md §20). Default: `CacheProxy` on localhost. */
+  cacheProxy: (log: (line: string) => void) => CacheProxyLike;
 }
 
 /**
@@ -110,7 +114,22 @@ const DEFAULT_DEPS: Omit<ManagerDeps, "notify"> = {
   relay: sshTransport,
   jobAlive: runnerAlive,
   jobSweepMs: 10_000,
+  cacheProxy: (log) => new CacheProxy(log),
 };
+
+/** Keep-warm progress of one stored request (DESIGN.md §20). In memory: a daemon restart starts over. */
+interface WarmState {
+  entryId: number;
+  /** Refreshes allowed for this request; 0 = not kept warm. */
+  max: number;
+  count: number;
+  cost: number;
+  /** Start of the last refresh (the cache lives from a request's start). */
+  lastAt: number;
+  refreshing: boolean;
+  /** No more refreshes for this request. */
+  ended: boolean;
+}
 
 /** Relay state of a peer this machine connects to (DESIGN.md §17). */
 interface PeerLink {
@@ -134,6 +153,9 @@ interface PowerOff {
 
 /** Transcript timestamps vs Date.now(): the same clock, but written a moment apart. */
 const CLOCK_SLACK_MS = 2_000;
+
+/** Dollars with cents of cents: keep-warm refreshes cost fractions of a cent. */
+const usdExact = (n: number) => `$${n.toFixed(4)}`;
 
 const resultText = (res: SDKResultMessage) => ("result" in res && typeof res.result === "string" ? res.result.trim() : "");
 
@@ -209,6 +231,11 @@ export class Manager {
   private jobsSweptAt = 0;
   /** resetsAt of the last "rejected" rate_limit_event (claude.ai sign-ins only), in ms. */
   private rateLimitResetsAt: number | undefined;
+  /** Keep-warm proxy (DESIGN.md §20); set while running when a worker has keepWarm on. */
+  private proxy?: CacheProxyLike;
+  private readonly warm = new Map<string, WarmState>();
+  /** Models without a known price, reported once. */
+  private readonly unpriced = new Set<string>();
 
   constructor(cfg: Config, store: Store, deps: Partial<ManagerDeps> = {}) {
     this.cfg = cfg;
@@ -233,6 +260,7 @@ export class Manager {
     store.setMeta("daemon_pid", String(process.pid));
     store.setMeta("heartbeat", String(Date.now()));
     this.info(null, "start", `pid=${process.pid} workers=${cfg.workers.map((w) => w.name).join(",")} M=${cfg.maxOpen}`);
+    await this.startProxy();
 
     const stopped = new Promise<void>((r) => (this.resolveStopped = r));
     this.timer = setInterval(() => this.kick(), this.deps.tickMs);
@@ -357,6 +385,9 @@ export class Manager {
       if (bg && now - (r.idle_since ?? now) <= cfg.bgHoldMaxSec * 1000) continue;
       await this.closeWorker(name, bg ? `idle, ${bg} background task(s) held past BG_HOLD_MAX` : "idle past cache lifetime");
     }
+
+    // Keep resting workers' caches warm (DESIGN.md §20), only while new API calls may start.
+    this.keepWarm(now, slots === Infinity);
 
     // 4. Todo list: remind its keeper when the team has stopped with open items.
     this.checkTodo(now, mayStart);
@@ -868,7 +899,8 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
     try {
       const r = this.store.worker(name)!;
       const tokens = (await s.contextTokens()) ?? r.context_tokens ?? 0;
-      const lastApi = s.lastApiTime ?? r.last_api_time ?? 0;
+      // The row's time also counts keep-warm refreshes (DESIGN.md §20), which the session does not see.
+      const lastApi = Math.max(s.lastApiTime ?? 0, r.last_api_time ?? 0);
       const warm = Date.now() - lastApi < (this.cfg.cacheTtlSec - this.cfg.cacheMarginSec) * 1000;
       const limit = warm ? this.cfg.t2 : this.cfg.t1;
       this.store.updateWorker(name, { context_tokens: tokens });
@@ -1242,6 +1274,8 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
         this.store.updateWorker(name, { context_tokens: tokens, last_api_time: live.session.lastApiTime ?? Date.now() });
       },
       onCompact: (trigger: "manual" | "auto", preTokens: number, postTokens?: number) => {
+        // The stored request has the context from before: nothing to keep warm until the next one.
+        this.proxy?.invalidate(name);
         const post = postTokens === undefined ? "" : ` post=${postTokens}`;
         this.info(name, trigger === "auto" ? "auto-compact" : "compact-boundary", `trigger=${trigger} pre=${preTokens}${post}`);
         const live = this.live.get(name);
@@ -1327,6 +1361,7 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
         else if (live && r.state === "IDLE" && !live.inFlight && !live.compacting) await this.closeWorker(r.name, "reset requested");
         // A busy worker finishes its turn first (no new delivery while a request is pending).
         const sid = this.store.worker(r.name)?.session_id;
+        this.proxy?.invalidate(r.name);
         if (this.store.dropSession(r.name)) this.info(r.name, "reset", `session ${sid ?? "-"} dropped; the next one starts from the notes file`);
         continue;
       }
@@ -1351,6 +1386,8 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
   }
 
   private attached(r: WorkerRow) {
+    // The human's session goes on from the transcript, without the proxy.
+    this.proxy?.invalidate(r.name);
     this.store.updateWorker(r.name, { state: "ATTACHED", request: null });
     this.info(r.name, "attach", `claude --resume ${r.session_id}`);
   }
@@ -1366,6 +1403,8 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
     const busy = () => [...this.live.values()].some((l) => l.inFlight || l.compacting) || [...this.links.values()].some((l) => l.running);
     while (busy() && Date.now() < until) await sleep(Math.min(500, this.deps.tickMs * 5));
     for (const name of [...this.live.keys()]) await this.closeWorker(name, "shutdown");
+    this.proxy?.stop();
+    this.proxy = undefined;
     this.store.setMeta("stop", null);
     this.store.setMeta("daemon_pid", null);
     this.store.setMeta("heartbeat", null);
@@ -1401,13 +1440,15 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
       },
     } as Settings;
     const todoFile = cfg.todo?.worker === w.name ? cfg.todo.file : undefined;
+    const env = workerEnv(cfg, w);
+    if (this.proxy && keepWarmFor(cfg, w).enabled) this.routeThroughProxy(w.name, env, settings);
     return {
       cwd: w.workdir,
       model,
       resume,
       settingSources: ["project"],
       settings,
-      env: workerEnv(cfg, w),
+      env,
       permissionMode: "dontAsk",
       allowedTools: [
         ...(w.allowedTools ?? DEFAULT_ALLOWED_TOOLS),
@@ -1427,6 +1468,161 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
         snapshot: true,
       },
     };
+  }
+
+  // ------------------------------------------------------------ keeping caches warm (DESIGN.md §20)
+
+  private async startProxy() {
+    if (!this.cfg.workers.some((w) => keepWarmFor(this.cfg, w).enabled)) return;
+    const proxy = this.deps.cacheProxy(this.deps.log);
+    try {
+      await proxy.start();
+      this.proxy = proxy;
+    } catch (e) {
+      this.info(null, "keep-warm-failed", `the cache proxy did not start (${String((e as Error)?.message ?? e)}); workers run without it`);
+    }
+  }
+
+  /**
+   * Points the worker's API base URL at the proxy, which forwards to the one it
+   * would have used. `settings.env` wins over the process env in Claude Code,
+   * so a base URL set there is replaced too.
+   */
+  private routeThroughProxy(name: string, env: Record<string, string | undefined>, settings: Settings) {
+    const settingsEnv = ((settings as { env?: Record<string, string> }).env ?? {}) as Record<string, string>;
+    const upstream = settingsEnv.ANTHROPIC_BASE_URL || env.ANTHROPIC_BASE_URL || "https://api.anthropic.com";
+    const url = this.proxy!.route(name, upstream);
+    env.ANTHROPIC_BASE_URL = url;
+    if (settingsEnv.ANTHROPIC_BASE_URL) (settings as { env?: Record<string, string> }).env = { ...settingsEnv, ANTHROPIC_BASE_URL: url };
+    // An HTTP(S) proxy in the environment must not get the requests to localhost.
+    if (env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy) {
+      const np = env.NO_PROXY ?? env.no_proxy;
+      env.NO_PROXY = np ? `${np},127.0.0.1` : "127.0.0.1";
+    }
+  }
+
+  /**
+   * Refreshes the cache of each resting worker (CLOSED, or open and IDLE) whose
+   * last request is about to leave the cache: within cacheMarginSec of its
+   * lifetime. Stops at the worker's horizon (maxIdleMin, else the model's
+   * break-even point), and when the team is done unless the worker waits for
+   * the human. Mail waiting for a slot does not stop it: that worker will
+   * need its cache soon. Not called with `mayCall` false (budget, outage,
+   * power-off): a cache that expires meanwhile is let go.
+   */
+  private keepWarm(now: number, mayCall: boolean) {
+    const proxy = this.proxy;
+    if (!proxy) return;
+    const { cfg, store } = this;
+    const dueMs = (cfg.cacheTtlSec - cfg.cacheMarginSec) * 1000;
+    let done: boolean | undefined;
+    for (const w of cfg.workers) {
+      const kw = keepWarmFor(cfg, w);
+      if (!kw.enabled) continue;
+      const entry = proxy.last(w.name);
+      let st = this.warm.get(w.name);
+      if (st && entry?.id !== st.entryId) {
+        // The worker made a new request (it works again), or the stored one was dropped.
+        if (st.count && !st.ended) {
+          this.warmEnded(w.name, st, entry ? "working again, on the warm cache" : "context changed (compaction, attach or reset)");
+        }
+        this.warm.delete(w.name);
+        st = undefined;
+      }
+      if (!entry || !mayCall || st?.refreshing || st?.ended) continue;
+      const r = store.worker(w.name);
+      if (!r || r.request || (r.state !== "CLOSED" && r.state !== "IDLE")) continue;
+      const live = this.live.get(w.name);
+      if (live && (live.inFlight || live.compacting || live.closing)) continue;
+      // A fresh session (reset, changed prompt, lost transcript) does not start from this request.
+      if (entry.sessionId && entry.sessionId !== (live?.session.sessionId ?? r.session_id)) continue;
+      const lastAt = Math.max(entry.startedAt, st?.lastAt ?? 0);
+      if (now - lastAt < dueMs) continue;
+      const price = priceOf(entry.model);
+      if (!st) {
+        st = { entryId: entry.id, max: 0, count: 0, cost: 0, lastAt, refreshing: false, ended: true };
+        this.warm.set(w.name, st);
+        if (!price) {
+          if (entry.model && !this.unpriced.has(entry.model)) {
+            this.unpriced.add(entry.model);
+            this.info(w.name, "keep-warm-skip", `no price known for ${entry.model}: its workers are not kept warm`);
+          }
+          continue;
+        }
+        if ((r.context_tokens ?? 0) < kw.minContextTokens) continue;
+        st.max = kw.maxIdleMin ? Math.max(1, Math.floor((kw.maxIdleMin * 60_000) / dueMs)) : Math.floor(breakEvenRefreshes(price));
+        st.ended = st.max <= 0;
+        if (st.ended) continue;
+      }
+      if (now - lastAt >= cfg.cacheTtlSec * 1000) {
+        this.warmEnded(w.name, st, "the cache expired before the next refresh could start");
+        continue;
+      }
+      if (st.count >= st.max) {
+        this.warmEnded(w.name, st, `horizon reached (${st.max} refreshes)`);
+        continue;
+      }
+      done ??= this.teamDone();
+      if (done && !this.waitsForHuman(w.name)) {
+        if (st.count) this.warmEnded(w.name, st, "the team is done");
+        else st.ended = true;
+        continue;
+      }
+      void this.refreshCache(w.name, st, entry, price!, r.context_tokens);
+    }
+  }
+
+  /** The worker's newest message is one it sent to the human: an answer may wake it. */
+  private waitsForHuman(name: string): boolean {
+    const last = this.store.log({ worker: name, limit: 1 })[0];
+    return !!last && last.from_name === name && last.to_name === "human";
+  }
+
+  private warmEnded(name: string, st: WarmState, why: string) {
+    st.ended = true;
+    if (st.count) this.info(name, "keep-warm-end", `${why}; ${st.count} refresh(es), ${usdExact(st.cost)}`);
+  }
+
+  private async refreshCache(name: string, st: WarmState, entry: WarmEntry, price: Price, context: number | null) {
+    // Claim synchronously.
+    st.refreshing = true;
+    const start = Date.now();
+    const res = await this.proxy!.refresh(name);
+    st.refreshing = false;
+    if (!res.ok) {
+      st.ended = true;
+      this.info(name, "keep-warm-failed", `${res.status || "no response"}: ${res.error}${st.count ? ` (after ${st.count} refresh(es), ${usdExact(st.cost)})` : ""}`);
+      return;
+    }
+    const u = res.usage;
+    const cost = refreshCost(price, u);
+    st.count++;
+    st.cost += cost;
+    st.lastAt = start;
+    this.store.addUsage({
+      time: Date.now(),
+      start_time: start,
+      worker: name,
+      session_id: entry.sessionId ?? null,
+      cost_usd: cost,
+      input_tokens: u.input_tokens ?? 0,
+      output_tokens: u.output_tokens ?? 0,
+      cache_read_tokens: u.cache_read_input_tokens ?? 0,
+      cache_write_tokens: u.cache_creation_input_tokens ?? 0,
+      kind: "keep-warm",
+      context_tokens: null,
+    });
+    // The cache is warm from this request's start: deliveries and `awm status` see that in last_api_time.
+    const r = this.store.worker(name);
+    if (r && (r.last_api_time ?? 0) < start) this.store.updateWorker(name, { last_api_time: start });
+    const read = u.cache_read_input_tokens ?? 0;
+    const written = u.cache_creation_input_tokens ?? 0;
+    if (st.count === 1) {
+      const mins = Math.round((st.max * (this.cfg.cacheTtlSec - this.cfg.cacheMarginSec) + this.cfg.cacheTtlSec) / 60);
+      this.info(name, "keep-warm-start", `${read + written} tokens (context ${context ?? "?"}), ${usdExact(cost)} per refresh, up to ${st.max} refreshes (~${mins} min idle)`);
+    }
+    // Most of the prefix written again: it had left the cache (or the request changed).
+    if (written > read) this.info(name, "keep-warm-miss", `read ${read}, wrote ${written} tokens`);
   }
 
   /**

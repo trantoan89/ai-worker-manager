@@ -384,15 +384,20 @@ async function main() {
         console.log(`no usage recorded in the last ${days} day(s)`);
         return;
       }
-      const rows = [["DAY", "WORKER", "TURNS", "OUTPUT", "COST"]];
+      // Keep-warm refreshes (DESIGN.md §20) are in COST; their share gets its own column once there are any.
+      const warm = data.some((d) => d.refreshes > 0);
+      const rows = [["DAY", "WORKER", "TURNS", "OUTPUT", ...(warm ? ["KEEP-WARM"] : []), "COST"]];
       let total = 0;
+      let warmTotal = 0;
       for (const d of data) {
-        rows.push([d.day, d.worker, String(d.turns), ktok(d.output_tokens), usd(d.cost)]);
+        const kw = d.refreshes ? `${usd(d.warm_cost)} (${d.refreshes})` : "-";
+        rows.push([d.day, d.worker, String(d.turns), ktok(d.output_tokens), ...(warm ? [kw] : []), usd(d.cost)]);
         total += d.cost;
+        warmTotal += d.warm_cost;
       }
       table(rows);
       console.log(`
-total: ${usd(total)}`);
+total: ${usd(total)}${warm ? ` (keep-warm refreshes: ${usd(warmTotal)})` : ""}`);
       return;
     }
 

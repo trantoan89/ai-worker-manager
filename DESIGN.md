@@ -179,6 +179,9 @@ on wake:
          or now - w.idle_since > BG_HOLD_MAX:
           close(w)
 
+  # 3b. Keep caches warm (§20, keepWarm on): a resting worker whose last request is
+  #     about to leave the cache -> replay it with max_tokens 0 (no slot needed)
+
   # 4. Stuck turns
   for w in workers where state == BUSY
                      and now - w.turn_started_at > BUSY_TIMEOUT:
@@ -798,7 +801,7 @@ The reminder is a message from `system` to the keeper, delivered like any mail. 
 
 `awm status` shows the counts (open, waiting, done) and the reminders sent since the file last changed.
 
-## 20. Keeping caches warm (proposal, not built yet)
+## 20. Keeping caches warm
 
 A worker idle for longer than the cache lifetime starts its next turn cold: the whole context is written to the cache again. Re-sending the worker's last request with `max_tokens: 0` before the cache expires keeps it warm for the price of one cache read.
 
@@ -825,11 +828,14 @@ One cold start costs as much as (1.25 − 0.05) / 0.05 = **24 refreshes, whateve
 
 ### How: a replaying proxy
 
-- The daemon runs an HTTP proxy on localhost. `workerEnv` sets `ANTHROPIC_BASE_URL=http://127.0.0.1:<port>/w/<worker>`.
-- The proxy forwards everything unchanged to the real upstream (the `ANTHROPIC_BASE_URL` copied from the user's settings, else `api.anthropic.com`).
-- It keeps each worker's last main-thread request in memory: the body plus the auth headers, never written to disk. A main-thread request has `tools` and the worker's appended system prompt; subagent and helper requests are skipped.
+Built in `src/keepwarm.ts` (`CacheProxy`) and `Manager.keepWarm`.
+
+- When any worker has `keepWarm` on, the daemon starts an HTTP proxy on 127.0.0.1 (a random port; if it fails to start, the workers run without it). Such a worker's `ANTHROPIC_BASE_URL` is `http://127.0.0.1:<port>/w/<worker>`. A base URL in the `settings.env` config is replaced too, because Claude Code applies it over the process env. With an HTTP(S) proxy in the environment, `127.0.0.1` is added to `NO_PROXY`.
+- The proxy forwards everything unchanged to the base URL the worker would have used (from the user's settings, `env` or `settings.env`), else `https://api.anthropic.com`. It does not itself go through an HTTP(S) proxy.
+- It keeps each worker's last successful main-thread `/v1/messages` request in memory: the body plus the headers (auth included), never written to disk. A main-thread request has `tools` and the worker's own system prompt ("run by AI Worker Manager"); subagent and helper requests are skipped. A request that started before the last `invalidate` (below) is not kept.
 - A refresh re-sends that request with `stream` removed and `max_tokens: 0`. The prefix is the same, so the refresh costs one cache read, no output, and leaves the transcript alone (§16.4, test 12).
 - A refresh needs no session and no slot. A closed worker is kept warm too: the cache lives on the server, and a resumed session sends the same prefix.
+- The stored requests live in the daemon's memory: after a restart, nothing is refreshed until each worker's next request.
 
 A short prompt sent into the session instead was rejected:
 - it needs an open session, which takes one of `M` slots;
@@ -839,29 +845,35 @@ A short prompt sent into the session instead was rejected:
 
 ### Which worker, for how long
 
-Each tick, the manager refreshes a worker whose last API call is `cacheTtlSec − cacheMarginSec` old, if all of these hold:
-- New turns may start: no daily budget pause, outage pause or shutdown power-off.
-- The worker is idle or closed (not busy, compacting or attached), and has no mail. Mail warms it anyway.
-- Its context is at least `minContextTokens`.
-- It has been idle for less than its horizon `H`.
-- The team is not done (§15.5), or the worker is waiting on something: a running `awm job` it owns, or mail it sent to another worker that has not answered yet.
+Each tick, after idle close and idle compaction (§6 step 3), the manager refreshes a worker whose stored request (or last refresh) started `cacheTtlSec − cacheMarginSec` ago, if all of these hold:
+- New turns may start: no daily budget pause, outage pause or shutdown power-off. A cache that expires during a pause is let go.
+- The worker is closed, or open and idle with nothing in flight (not busy, compacting, closing or attached), and has no attach/reset request. Mail waiting for a slot does not stop it: that worker needs its cache soon.
+- The stored request belongs to the worker's current session (`x-claude-code-session-id`, which is the SDK session id). A fresh session (reset, changed prompt, lost transcript) does not start from it.
+- The model's price is known (`PRICES`; event `keep-warm-skip` once per unknown model).
+- Its context (`workers.context_tokens`) is at least `minContextTokens`.
+- Fewer refreshes than its horizon have been made for this request.
+- The team is not done (§15.5), or the worker's newest message is one it sent to the human: an answer may come soon. When the team is done otherwise, nothing will wake the worker.
 
-**The horizon `H`.** By default it is the break-even point above (24 refreshes). With `"auto"`, the manager picks `H` per worker by replaying that worker's recent idle gaps through the same calculation, from the `usage`, `messages` and `jobs` tables. A worker that usually rests for hours gets `H = 0` and is never kept warm.
+**The horizon.** `maxIdleMin` minutes, as `floor(maxIdleMin · 60 / (cacheTtlSec − cacheMarginSec))` refreshes. Unset, it is the model's break-even point above (24 refreshes, about 110 minutes, on Opus 5.5 and Sonnet 5.5).
+
+**Events.** `keep-warm-start` at a request's first refresh (tokens read, price per refresh, horizon); `keep-warm-end` when it stops: the worker worked again (the refreshes paid off), the horizon was reached, the team is done, or the context changed; `keep-warm-failed`; `keep-warm-miss` when a refresh wrote more than it read (the prefix had left the cache).
 
 **Interactions.**
-- Idle compaction (§7) is unchanged. A worker at or over `T1` is still compacted before it closes, so refreshes then read the smaller compacted context.
-- A refresh sets `workers.last_api_time`. That is what it is: an API call on this session's cache. So warm or cold (`T1`/`T2`, `awm status`) still comes from the timestamp alone.
-- Idle close (§8) keeps using the open session's own last API time. Otherwise refreshes would hold the slot.
-- Each refresh adds a `usage` row (`kind = keep-warm`), priced from the response's `usage` with a per-model price table, because the SDK does not price these requests. It counts toward `dailyBudgetUsd`.
-- A 4xx answer, such as expired auth from `apiKeyHelper`, stops refreshing that worker until its next real request (event `keep-warm-failed`).
+- Idle compaction (§7) is unchanged and comes first: a worker at or over `T1` is compacted before it closes. Any compaction (manual, idle or auto) invalidates the stored request: the compacted prefix is cached only by the next real turn, so the worker is not kept warm until then. Attach and reset invalidate it too.
+- A refresh sets `workers.last_api_time` to its start (never back). That is what it is: an API call on this session's cache. So warm or cold (`T1`/`T2` in `deliver()`, which takes the later of the session's and the row's time; `awm status`) still comes from the timestamp alone.
+- Idle close (§6 step 3) keeps using the open session's own last API time. Otherwise refreshes would hold the slot.
+- Each refresh adds a `usage` row (`kind = keep-warm`, no `context_tokens`, so `awm context` leaves it out), priced from the response's `usage` with the per-model price table, because the SDK does not price these requests. It counts toward `dailyBudgetUsd`. `awm cost` shows the refreshes' share in a KEEP-WARM column and does not count them as turns.
+- Any failed refresh (an error status, such as expired auth from `apiKeyHelper`, or no answer within 60 s) stops refreshing that request until the worker's next one (event `keep-warm-failed`).
 
-**Config** (off by default):
+**Config** (off by default; `awm help config`):
 
 ```json
-"keepWarm": { "enabled": true, "maxIdleMin": "auto", "minContextTokens": 30000 }
+"keepWarm": { "enabled": true, "maxIdleMin": 60, "minContextTokens": 30000 }
 ```
 
-A worker entry may override any of these keys, or set `"keepWarm": false`.
+A worker entry may set `"keepWarm": true` / `false`, or an object whose keys override the top-level ones. Changing it takes effect at the worker's next session open (its base URL is set then).
+
+**Not built yet:** `"maxIdleMin": "auto"`, a horizon per worker from replaying its recent idle gaps (`usage`, `messages` and `jobs` tables), so a worker that usually rests for hours is never kept warm.
 
 ## 21. Future work
 

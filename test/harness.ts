@@ -119,6 +119,7 @@ export class FakeSession implements SessionLike {
         // a refused request warms no cache and adds no context
         this.lastApiTime = Date.now();
         this.tokens += 1_000;
+        this.h.onApi?.(this);
       }
       this.result(opts.subtype ?? "success", opts.apiError, opts.text);
     }, opts.delayMs ?? 5);
@@ -128,6 +129,7 @@ export class FakeSession implements SessionLike {
   apiCall(tokens: number) {
     this.tokens = tokens;
     this.lastApiTime = Date.now();
+    this.h.onApi?.(this);
     this.hooks.onApiCall(tokens);
   }
 
@@ -223,6 +225,8 @@ export class Harness {
   initialTokens = 20_000;
   /** What each fake result adds to its session's total_cost_usd (a power of two keeps sums exact). */
   turnCost = 0.25;
+  /** Called on each main-thread API response of a fake turn (not /compact): the keep-warm proxy's view (test/keepwarm.test.ts). */
+  onApi?: (s: FakeSession) => void;
   /** Workers whose session fails to open (createSession throws). */
   readonly failOpen = new Set<string>();
   private running?: Promise<void>;
@@ -246,6 +250,7 @@ export class Harness {
       turnHeadroom: 50_000,
       bgHoldMaxSec: 60,
       preempt: false,
+      keepWarm: { enabled: false, minContextTokens: 0 },
       maxHops: 20,
       busyTimeoutSec: 60,
       goalTimeoutSec: 120,

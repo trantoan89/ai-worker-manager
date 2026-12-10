@@ -64,9 +64,10 @@ export interface UsageRow {
 
 /**
  * turn: a delivery; self: a turn the worker started by itself (a background task finished);
- * compact: the manager's /compact; auto-compact: a turn during which the SDK compacted by itself.
+ * compact: the manager's /compact; auto-compact: a turn during which the SDK compacted by itself;
+ * keep-warm: a cache refresh while the worker rested (DESIGN.md §20), not a turn (no context_tokens).
  */
-export type TurnKind = "turn" | "self" | "compact" | "auto-compact";
+export type TurnKind = "turn" | "self" | "compact" | "auto-compact" | "keep-warm";
 
 /** One turn's end, for `awm context`. */
 export interface TurnContextRow {
@@ -567,15 +568,16 @@ export class Store {
   }
 
   /** Per local day and worker, newest day first, for the last `days` days. */
-  costByDay(days: number): { day: string; worker: string; cost: number; turns: number; output_tokens: number }[] {
+  costByDay(days: number): { day: string; worker: string; cost: number; turns: number; output_tokens: number; warm_cost: number; refreshes: number }[] {
     const since = startOfToday() - (days - 1) * 86_400_000;
     return this.db
       .prepare(
         `SELECT date(time / 1000, 'unixepoch', 'localtime') AS day, worker,
-                SUM(cost_usd) AS cost, COUNT(*) AS turns, SUM(output_tokens) AS output_tokens
+                SUM(cost_usd) AS cost, SUM(kind IS NOT 'keep-warm') AS turns, SUM(output_tokens) AS output_tokens,
+                SUM(CASE WHEN kind = 'keep-warm' THEN cost_usd ELSE 0 END) AS warm_cost, SUM(kind IS 'keep-warm') AS refreshes
          FROM usage WHERE time >= ? GROUP BY day, worker ORDER BY day DESC, worker`,
       )
-      .all(since) as unknown as { day: string; worker: string; cost: number; turns: number; output_tokens: number }[];
+      .all(since) as unknown as { day: string; worker: string; cost: number; turns: number; output_tokens: number; warm_cost: number; refreshes: number }[];
   }
 
   // ------------------------------------------------------------ jobs (DESIGN.md §8)
