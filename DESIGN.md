@@ -552,6 +552,7 @@ Notes:
   - `PATH` and the absolute `node` path are captured at `enable` time, because a user service gets only a minimal environment, and workers' Bash needs the human's tools;
   - `ExecStop` runs `awm stop` and waits for the supervisor (`$MAINPID`) to exit, with `TimeoutStopSec=120`. A plain SIGTERM goes to the whole cgroup, so it would also kill the workers' `claude` processes mid-turn. On SIGTERM `supervise` only stops restarting; it does not stop the daemon;
   - `Restart=on-failure` covers the supervisor itself crashing. After `awm stop` it exits 0, so systemd does not restart it;
+  - `OOMPolicy=continue`: the workers' tools (a Playwright browser, a test run) run in the service's cgroup. With the default policy (`stop`), the kernel OOM killer killing one of them makes systemd stop the whole unit with SIGTERM. The daemon then exits 0, as after `awm stop`, so neither the supervisor nor systemd restarts it. The same happens to a daemon started by hand in a terminal or tmux, whose scope systemd also stops;
   - the daemon's output is already in `awm.log`, so stdout goes to `/dev/null`, and stderr goes to the journal.
   `enable --dry-run` prints the unit without writing it. `disable` stops the daemon gracefully and leaves lingering as it was.
 

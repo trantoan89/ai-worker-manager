@@ -106,6 +106,10 @@ TimeoutStopSec=120
 # It exits 0 after awm stop, which is not restarted.
 Restart=on-failure
 RestartSec=30
+# When the kernel OOM killer kills one process here (a worker's browser, a test
+# run), keep the rest. The default (stop) SIGTERMs the whole unit, daemon
+# included, and it exits 0, so nothing restarts it.
+OOMPolicy=continue
 # The daemon's output is in <dataDir>/logs/awm.log; the journal gets errors only.
 StandardOutput=null
 StandardError=journal
