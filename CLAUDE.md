@@ -21,7 +21,8 @@ npm run typecheck                         # tsc -p . (noEmit); there is no linte
 npm test                                  # node:test, scheduler tests with fake sessions, no API calls (~7 s)
 node --no-warnings --test --test-name-pattern="preempt" "test/**/*.test.ts"   # run matching tests only
 npm run awm -- <command>                  # same as bin/awm (bash) or bin\awm.cmd
-npm run probe -- t1|t3|t4|t5|t7|t8|t9|t10|t11|all # SDK behaviour probes (probe/sdk-probe.ts); t9 uses a local fake API (free); t11 quick|cold|full (cache replay via a proxy)
+npm run probe -- t1|t3|t4|t5|t7|t8|t9|t10|t11|t12|all # SDK behaviour probes (probe/sdk-probe.ts); t9 uses a local fake API (free); t11 quick|cold|full (cache replay via a proxy); t12 [pairs] (keep-warm proxy latency, real API)
+node --no-warnings probe/proxy-bench.ts [reps]   # keep-warm proxy latency against a local fake API (free, ~1 min)
 AWM_CONFIG=examples/smoke/awm.config.json bin/awm start   # two-worker smoke setup: M=1, 60 s cache TTL, isolated CLAUDE_CONFIG_DIR
 bin/awm supervise                         # daemon with crash restarts + rotating log; scripts/autostart.ps1 (Windows logon task) or scripts/autostart.sh (systemd user service) runs it unattended (DESIGN.md §15.4)
 ```

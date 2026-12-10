@@ -836,6 +836,7 @@ Built in `src/keepwarm.ts` (`CacheProxy`) and `Manager.keepWarm`.
 - A refresh re-sends that request with `stream` removed and `max_tokens: 0`. The prefix is the same, so the refresh costs one cache read, no output, and leaves the transcript alone (§16.4, test 12).
 - A refresh needs no session and no slot. A closed worker is kept warm too: the cache lives on the server, and a resumed session sends the same prefix.
 - The stored requests live in the daemon's memory: after a restart, nothing is refreshed until each worker's next request.
+- Cost to the worker (measured 2026-12-10 on Windows; `probe/proxy-bench.ts` against a local fake API, probe t12 against the real one). The proxy reads the whole request before forwarding it and pipes the response through unbuffered, so it delays only the start of a turn's API call: about 1 ms with a 50 KB request, 3 ms at 1 MB, 17–28 ms at 3.9 MB (close to a full 967K context). Spacing between streamed events is unchanged. When other workers send near-full requests through the proxy at the same time, a stream can stall for up to about 10 ms. Against the real API (19K-token context, 15 pairs), direct and proxied calls had the same median time to first byte, within the 800–1,800 ms spread of the API's own latency.
 
 A short prompt sent into the session instead was rejected:
 - it needs an open session, which takes one of `M` slots;

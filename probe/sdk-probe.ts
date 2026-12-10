@@ -1,7 +1,7 @@
 /**
  * Probe for the open items in DESIGN.md §16.4.
  *
- *   npx tsx probe/sdk-probe.ts [t1|t3|t4|t5|t7|t8|t9|t10|t11|all] [t9 case: 429|529|401|down] [t11: quick|cold]
+ *   npx tsx probe/sdk-probe.ts [t1|t3|t4|t5|t7|t8|t9|t10|t11|t12|all] [t9 case: 429|529|401|down] [t11: quick|cold] [t12: pairs]
  *
  * Every test runs in an isolated CLAUDE_CONFIG_DIR under .probe/, so the
  * human's ~/.claude (hooks, transcripts, settings) is never read or touched.
@@ -26,7 +26,9 @@ import http from "node:http";
 import https from "node:https";
 import os from "node:os";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import { setTimeout as sleep } from "node:timers/promises";
+import { CacheProxy, MAIN_THREAD_MARK } from "../src/keepwarm.ts";
 
 // ---------------------------------------------------------------- config
 
@@ -1019,9 +1021,91 @@ async function t11() {
   }
 }
 
+// ---------------------------------------------------------------- t12: proxy latency
+
+/**
+ * t12: how much the keep-warm proxy (CacheProxy) adds to real API calls. One
+ * turn through a recording proxy captures a real main-thread request; it is
+ * then sent again, streaming, alternately direct and through a CacheProxy,
+ * timing the first byte and the end of the stream. Real API calls (cents).
+ * probe/proxy-bench.ts measures the same without the network.
+ */
+async function t12() {
+  const pairs = Number(process.argv[3] ?? 15);
+  const upstream = new URL(BASE_URL ?? "https://api.anthropic.com");
+  const rec = await recordingProxy(upstream);
+  const configDir = path.join(PROBE, "t12-config");
+  fs.mkdirSync(configDir, { recursive: true });
+  const base = options({ configDir });
+  const env = { ...base.env, ANTHROPIC_BASE_URL: `http://127.0.0.1:${rec.port}/w/probe` };
+  // The mark makes CacheProxy store (and so parse) every request, as for a real worker.
+  const opts: Options = { ...base, env, systemPrompt: { type: "preset", preset: "claude_code", append: `AWM-T12: you are a probe, ${MAIN_THREAD_MARK}.` } };
+  const cache = new CacheProxy();
+  await cache.start();
+  const out: Record<string, unknown> = {};
+  try {
+    const p = new Probe(opts);
+    await p.turn("Reply with just the word: ready");
+    await sleep(1000);
+    p.close();
+    const last = rec.seen.filter((s) => s.method === "POST" && /\/v1\/messages(\?|$)/.test(s.path.replace(/^\/w\/[^/]+/, "")) && s.summary?.systemHead !== undefined && JSON.stringify(s.body?.system ?? "").includes("AWM-T12")).at(-1);
+    if (!last) throw new Error("no main-thread request seen");
+    const headers = rec.headersOf.get(last.n)!;
+    const rest = last.path.replace(/^\/w\/[^/]+/, "");
+    const payload = JSON.stringify({ ...last.body, max_tokens: 1024, stream: true });
+    const arms = {
+      direct: new URL(upstream.pathname.replace(/\/$/, "") + rest, upstream).toString(),
+      proxy: cache.route("probe", upstream.toString()).replace(/\/$/, "") + rest,
+    };
+    const send = async (url: string) => {
+      const t0 = performance.now();
+      const r = await fetch(url, { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: payload });
+      const hdr = performance.now() - t0;
+      const reader = r.body!.getReader();
+      let first = 0;
+      let text = "";
+      const dec = new TextDecoder();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!first) first = performance.now() - t0;
+        text += dec.decode(value, { stream: true });
+      }
+      const u = usageOf(text);
+      return { status: r.status, hdr, first, end: performance.now() - t0, out: u?.output_tokens, read: u?.cache_read_input_tokens, write: u?.cache_creation_input_tokens };
+    };
+    await send(arms.direct); // writes the cache if it is cold
+    type R = Awaited<ReturnType<typeof send>>;
+    const res: Record<"direct" | "proxy", R[]> = { direct: [], proxy: [] };
+    for (let i = 0; i < pairs; i++) {
+      for (const a of i % 2 ? (["direct", "proxy"] as const) : (["proxy", "direct"] as const)) {
+        const x = await send(arms[a]);
+        res[a].push(x);
+        console.log(a.padEnd(6), x.status, `hdr ${x.hdr.toFixed(0)} first ${x.first.toFixed(0)} end ${x.end.toFixed(0)} ms, out ${x.out} read ${x.read} write ${x.write}`);
+      }
+    }
+    const med = (xs: number[]) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)];
+    const stats = (k: "hdr" | "first" | "end") => ({
+      direct: Math.round(med(res.direct.map((x) => x[k]))),
+      proxy: Math.round(med(res.proxy.map((x) => x[k]))),
+      directRange: [Math.round(Math.min(...res.direct.map((x) => x[k]))), Math.round(Math.max(...res.direct.map((x) => x[k])))],
+      proxyRange: [Math.round(Math.min(...res.proxy.map((x) => x[k]))), Math.round(Math.max(...res.proxy.map((x) => x[k])))],
+    });
+    out.requestBytes = payload.length;
+    out.contextTokens = res.direct[0] && (res.direct[0].read ?? 0) + (res.direct[0].write ?? 0);
+    out.medianMs = { headers: stats("hdr"), firstByte: stats("first"), end: stats("end") };
+    out.proxyStored = cache.last("probe") !== undefined;
+    out.samples = res;
+  } finally {
+    cache.stop();
+    rec.server.close();
+    report("t12-proxy-latency", out);
+  }
+}
+
 // ---------------------------------------------------------------- main
 
-const tests: Record<string, () => Promise<void>> = { t1, t3, t4, t5, t7, t8, t9, t10, t11 };
+const tests: Record<string, () => Promise<void>> = { t1, t3, t4, t5, t7, t8, t9, t10, t11, t12 };
 const which = process.argv[2] ?? "all";
 fs.mkdirSync(WORK, { recursive: true });
 fs.mkdirSync(CONFIG, { recursive: true });
