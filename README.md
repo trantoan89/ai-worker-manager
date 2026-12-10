@@ -150,3 +150,22 @@ npm run probe -- all     # SDK behaviour checks (DESIGN.md §16.4); makes a few 
 ```sh
 AWM_CONFIG=examples/smoke/awm.config.json bin/awm start
 ```
+
+## Analysis
+
+Run this from the repo root:
+
+```sh
+node reports/reply-times/build.mjs
+```
+
+It reads the heron DB over ssh, without changing anything there, and overwrites `reports/heron-replies.html`. It needs nothing installed on either machine.
+
+The scripts are in `reports/reply-times/`:
+- **`build.mjs`** is the one you run. It sends `export.js` over ssh to the Linux box, runs it with `node` against `/data/vsee_repo/.awm-heron/awm.db`, and fills the template. The options are listed at the top of the file:
+  - `--json <file>` rebuilds from a saved export.
+  - `--save-json <file>` keeps the exported data.
+  - `--local <db>` reads a DB on this machine.
+  - `--prefix`, `--name` and `--out` let you use it for another team.
+- **`export.js`** does the analysis: it matches each message to its answer and splits the time. You can also run it alone on the box: `node --no-warnings export.js <awm.db> heron-`.
+- **`template.html`** is the page without data. It has no heron-specific text left; the team name and worker list come from the data.
