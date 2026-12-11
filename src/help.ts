@@ -142,6 +142,7 @@ export const COMMANDS: Command[] = [
     args: [["-d, --days <days>", "How many days back, today included. Default: 7."]],
     notes: [
       "COST is what the SDK reported. CACHED INPUT (cache reads), NEW INPUT (cache writes and uncached input) and OUTPUT show the turns' tokens and their cost at list prices for the worker's model as configured now; KEEP-WARM the cache refreshes (count and cost); OTHER the rest of COST: subagents and helper calls, which the turns' tokens do not include.",
+      "With keep-warm on, SAVED counts the turns that started on a cache only a refresh had kept alive (more than cacheTtlSec after the previous turn, within cacheTtlSec of a refresh) and what a cold start would have cost them more, at most; a line under the total nets it against the refreshes.",
       "A worker whose model has no list price (an alias such as `opus`, Haiku 5.5, a worker no longer in the config) shows `?` in those columns.",
     ],
   },

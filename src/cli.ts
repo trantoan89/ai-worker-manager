@@ -386,7 +386,8 @@ async function main() {
         return;
       }
       const models = new Map(cfg.workers.map((w) => [w.name, w.model ?? cfg.model]));
-      for (const l of costReport(data, (w) => models.get(w))) console.log(l);
+      const kept = store.keptWarmByDay(days, cfg.cacheTtlSec * 1000);
+      for (const l of costReport(data, (w) => models.get(w), kept)) console.log(l);
       return;
     }
 

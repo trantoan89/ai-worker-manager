@@ -195,6 +195,15 @@ export interface CostDay {
   refreshes: number;
 }
 
+/** Turns that started on a cache only a keep-warm refresh had kept alive (`awm cost`, DESIGN.md §20). */
+export interface KeptWarmDay {
+  day: string;
+  worker: string;
+  turns: number;
+  /** Sum of the refreshed prefixes those turns read instead of writing again. */
+  prefix_tokens: number;
+}
+
 /** SQLite store shared by the daemon and the CLI (WAL mode, so both can use it at once). */
 export class Store {
   readonly db: DatabaseSync;
@@ -598,6 +607,48 @@ export class Store {
          FROM usage WHERE time >= ? GROUP BY day, worker ORDER BY day DESC, worker`,
       )
       .all(since) as unknown as CostDay[];
+  }
+
+  /**
+   * Turns that keep-warm saved a cold start (DESIGN.md §20), per local day and worker, for the last `days` days:
+   * the turn began more than `ttlMs` after the worker's previous turn ended (its cache would have expired)
+   * but within `ttlMs` of a refresh made since then. `prefix_tokens`: what those refreshes kept in the cache.
+   */
+  keptWarmByDay(days: number, ttlMs: number): KeptWarmDay[] {
+    const since = startOfToday() - (days - 1) * 86_400_000;
+    // The previous turn may lie before the period; a day back is far beyond any refresh chain.
+    const rows = this.db
+      .prepare(
+        `SELECT date(time / 1000, 'unixepoch', 'localtime') AS day, worker, kind, time, start_time,
+                cache_read_tokens + cache_write_tokens AS prefix
+         FROM usage WHERE time >= ? ORDER BY worker, COALESCE(start_time, time), id`,
+      )
+      .all(since - 86_400_000) as unknown as { day: string; worker: string; kind: string | null; time: number; start_time: number | null; prefix: number }[];
+    const out = new Map<string, KeptWarmDay>();
+    let worker = "";
+    let prevEnd: number | undefined;
+    let refresh: { start: number; prefix: number } | undefined;
+    for (const r of rows) {
+      if (r.worker !== worker) {
+        worker = r.worker;
+        prevEnd = refresh = undefined;
+      }
+      if (r.kind === "keep-warm") {
+        if (prevEnd !== undefined && r.start_time !== null && r.start_time > prevEnd) refresh = { start: r.start_time, prefix: r.prefix };
+        continue;
+      }
+      const start = r.start_time;
+      if (r.time >= since && start !== null && prevEnd !== undefined && refresh && start - prevEnd > ttlMs && start - refresh.start <= ttlMs) {
+        const key = `${r.day}\0${r.worker}`;
+        const d = out.get(key) ?? { day: r.day, worker: r.worker, turns: 0, prefix_tokens: 0 };
+        d.turns++;
+        d.prefix_tokens += refresh.prefix;
+        out.set(key, d);
+      }
+      prevEnd = Math.max(prevEnd ?? 0, r.time);
+      refresh = undefined;
+    }
+    return [...out.values()];
   }
 
   // ------------------------------------------------------------ jobs (DESIGN.md §8)

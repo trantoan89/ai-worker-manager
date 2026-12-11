@@ -49,7 +49,7 @@ Add `bin/` to your PATH, or call `bin/awm` (bash) or `bin\awm.cmd` (cmd/PowerShe
 | `awm status` | Each worker's state, inbox size, context size, cache warmth, background tasks, detached jobs and today's spend. |
 | `awm job <name> '<command>'` | Run a long command detached (its own process group, output in a log file). It survives the worker's session closing; when it ends, its owner (the worker that ran it, else you) gets a message with the exit code and log. Workers are told to use it for test suites, builds and pushes. While a job runs, shutdown mode and todo reminders wait. |
 | `awm jobs [--all]`, `awm jobs stop <id\|name>` | List running and recent jobs; stop one (kills its process group, tells its owner). |
-| `awm cost [-d 7]` | Spend per day and worker, split into cached input, new input, output, keep-warm refreshes and other (subagents), with a legend. |
+| `awm cost [-d 7]` | Spend per day and worker, split into cached input, new input, output, keep-warm refreshes and other (subagents), with what keep-warm saved and a legend. |
 | `awm context [worker\|pool...] [--since 24h] [--until <when>] [-s]` | Context size at the end of each turn, per worker, with its change, cost and a bar colored against T1/T2. `<when>`: `30m`, `6h`, `2d`, `1w`, `today`, `14:00`, `2026-12-05 14:00`. `-s`: one summary row per worker. |
 | `awm inbox [--peek]` | Read messages addressed to you (marks them read). |
 | `awm log [<worker>] [--thread <id>] [-n 30]` | Message history. |

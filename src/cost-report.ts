@@ -8,7 +8,7 @@
  */
 import { paint, tableLines, usd, type Cell } from "./format.ts";
 import { CACHE_WRITE_FACTOR, priceOf, type Price } from "./keepwarm.ts";
-import type { CostDay } from "./store.ts";
+import type { CostDay, KeptWarmDay } from "./store.ts";
 
 /** A token count: 677K, 2.4M, 219M. */
 export function tok(n: number): string {
@@ -38,30 +38,41 @@ export function splitCost(d: CostDay, p: Price): CostSplit {
   return { cached, fresh, output, other: d.cost - d.warm_cost - cached - fresh - output };
 }
 
+/**
+ * What keep-warm saved on turns it kept warm: writing the refreshed prefix again (a cold start)
+ * instead of reading it. An upper bound: a cold start may still find shared parts cached.
+ */
+export const keptWarmSaving = (prefixTokens: number, p: Price) => (prefixTokens * (p.input * CACHE_WRITE_FACTOR - p.cacheRead)) / 1e6;
+
 export const COST_LEGEND = [
   "CACHED INPUT  context read back from the prompt cache; each API call in a turn reads it again",
   "NEW INPUT     input that was not cached: written to the cache (1.25x the input price) or sent uncached",
   "OUTPUT        what the model wrote: text, tool calls, thinking",
   "KEEP-WARM     cache refreshes while the worker rested: how many, and their cost",
   "OTHER         the rest of COST: subagents and helper calls; the columns before it count the worker's own loop only",
+  "SAVED         turns that started on a cache only keep-warm had kept alive, and what a cold start would have cost them more (at most)",
   "Token columns show tokens, then their cost at list prices for the worker's model as configured now. COST is what the SDK reported.",
 ];
 
 /**
  * The `awm cost` table, a total that adds the columns up, and the legend.
  * `modelOf`: the worker's model in the config (undefined for a worker no longer in it).
+ * `kept`: turns keep-warm saved a cold start; with any refreshes, they make a SAVED column after COST.
  */
-export function costReport(data: CostDay[], modelOf: (worker: string) => string | undefined): string[] {
+export function costReport(data: CostDay[], modelOf: (worker: string) => string | undefined, kept: KeptWarmDay[] = []): string[] {
   const warm = data.some((d) => d.refreshes > 0);
-  const head = ["DAY", "WORKER", "TURNS", "CACHED INPUT", "NEW INPUT", "OUTPUT", ...(warm ? ["KEEP-WARM"] : []), "OTHER", "COST"];
+  const keptBy = new Map(kept.map((k) => [`${k.day}\0${k.worker}`, k]));
+  const head = ["DAY", "WORKER", "TURNS", "CACHED INPUT", "NEW INPUT", "OUTPUT", ...(warm ? ["KEEP-WARM"] : []), "OTHER", "COST", ...(warm ? ["SAVED"] : [])];
   // The empty last column lets COST be right-aligned too (tableLines leaves the last column unpadded).
   const rows: Cell[][] = [[...head.map((h): Cell => [h, "bold"]), ""]];
-  const t = { cost: 0, warm: 0, cached: 0, fresh: 0, output: 0, other: 0, unsplit: 0 };
+  const t = { cost: 0, warm: 0, cached: 0, fresh: 0, output: 0, other: 0, unsplit: 0, keptTurns: 0, saved: 0 };
   const unpriced = new Set<string>();
   for (const d of data) {
     const model = modelOf(d.worker);
     const price = priceOf(model);
     const s = price && splitCost(d, price);
+    const k = keptBy.get(`${d.day}\0${d.worker}`);
+    const saved = k && price ? keptWarmSaving(k.prefix_tokens, price) : undefined;
     const part = (tokens: number, n: number | undefined): Cell => [`${tok(tokens)} ${n === undefined ? "?" : usd(n)}`, undefined];
     rows.push([
       d.day,
@@ -73,8 +84,11 @@ export function costReport(data: CostDay[], modelOf: (worker: string) => string 
       ...(warm ? [d.refreshes ? `${d.refreshes}x ${usd(d.warm_cost)}` : "-"] : []),
       s ? signedUsd(s.other) : "?",
       [usd(d.cost), "bold"],
+      ...(warm ? [k ? `${k.turns}x ${saved === undefined ? "?" : usd(saved)}` : "-"] : []),
       "",
     ]);
+    t.keptTurns += k?.turns ?? 0;
+    t.saved += saved ?? 0;
     t.cost += d.cost;
     t.warm += d.warm_cost;
     if (s) {
@@ -100,7 +114,13 @@ export function costReport(data: CostDay[], modelOf: (worker: string) => string 
     ...tableLines(rows, right),
     "",
     `${paint("bold", `total ${usd(t.cost)}`)} = ${parts.join(" + ")}`,
+    ...(warm
+      ? [
+          `keep-warm: spent ${usd(t.warm)}, saved up to ${usd(t.saved)} on ${t.keptTurns} turn${t.keptTurns === 1 ? "" : "s"} that would have started cold ` +
+            `(net ${signedUsd(t.saved - t.warm)})`,
+        ]
+      : []),
     "",
-    ...COST_LEGEND.map((l) => paint("gray", l)),
+    ...COST_LEGEND.filter((l) => warm || !/^(KEEP-WARM|SAVED) /.test(l)).map((l) => paint("gray", l)),
   ];
 }
