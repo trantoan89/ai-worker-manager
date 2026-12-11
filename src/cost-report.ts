@@ -44,13 +44,29 @@ export function splitCost(d: CostDay, p: Price): CostSplit {
  */
 export const keptWarmSaving = (prefixTokens: number, p: Price) => (prefixTokens * (p.input * CACHE_WRITE_FACTOR - p.cacheRead)) / 1e6;
 
+/**
+ * How COST compares with what it would have been without keep-warm (no refreshes, the saved cold starts paid),
+ * as a fraction: -0.23 is 23% lower.
+ */
+export function keepWarmChange(cost: number, warmCost: number, saved: number): number {
+  const without = cost - warmCost + saved;
+  return without > 0 ? (warmCost - saved) / without : 0;
+}
+
+/** "-23%", "+2%", "0%". */
+const pct = (f: number) => {
+  const n = Math.round(f * 100);
+  return n === 0 ? "0%" : `${n > 0 ? "+" : "-"}${Math.abs(n)}%`;
+};
+
 export const COST_LEGEND = [
   "CACHED INPUT  context read back from the prompt cache; each API call in a turn reads it again",
   "NEW INPUT     input that was not cached: written to the cache (1.25x the input price) or sent uncached",
   "OUTPUT        what the model wrote: text, tool calls, thinking",
   "KEEP-WARM     cache refreshes while the worker rested: how many, and their cost",
   "OTHER         the rest of COST: subagents and helper calls; the columns before it count the worker's own loop only",
-  "SAVED         turns that started on a cache only keep-warm had kept alive, and what a cold start would have cost them more (at most)",
+  "SAVED         turns that started on a cache only keep-warm had kept alive, and what a cold start would have cost them more (at most);",
+  "              in brackets, how COST compares with no keep-warm (no refreshes, those cold starts paid): -23% is 23% lower",
   "Token columns show tokens, then their cost at list prices for the worker's model as configured now. COST is what the SDK reported.",
 ];
 
@@ -65,7 +81,7 @@ export function costReport(data: CostDay[], modelOf: (worker: string) => string 
   const head = ["DAY", "WORKER", "TURNS", "CACHED INPUT", "NEW INPUT", "OUTPUT", ...(warm ? ["KEEP-WARM"] : []), "OTHER", "COST", ...(warm ? ["SAVED"] : [])];
   // The empty last column lets COST be right-aligned too (tableLines leaves the last column unpadded).
   const rows: Cell[][] = [[...head.map((h): Cell => [h, "bold"]), ""]];
-  const t = { cost: 0, warm: 0, cached: 0, fresh: 0, output: 0, other: 0, unsplit: 0, keptTurns: 0, saved: 0 };
+  const t = { cost: 0, warm: 0, cached: 0, fresh: 0, output: 0, other: 0, unsplit: 0, keptTurns: 0, saved: 0, warmPriced: 0, costPriced: 0 };
   const unpriced = new Set<string>();
   for (const d of data) {
     const model = modelOf(d.worker);
@@ -84,11 +100,16 @@ export function costReport(data: CostDay[], modelOf: (worker: string) => string 
       ...(warm ? [d.refreshes ? `${d.refreshes}x ${usd(d.warm_cost)}` : "-"] : []),
       s ? signedUsd(s.other) : "?",
       [usd(d.cost), "bold"],
-      ...(warm ? [k ? `${k.turns}x ${saved === undefined ? "?" : usd(saved)}` : "-"] : []),
+      ...(warm ? [savedCell(d, k, saved, price !== undefined)] : []),
       "",
     ]);
     t.keptTurns += k?.turns ?? 0;
     t.saved += saved ?? 0;
+    // The summary's percentage: only the days and workers keep-warm ran for, with a price.
+    if (price && (k || d.refreshes)) {
+      t.warmPriced += d.warm_cost;
+      t.costPriced += d.cost;
+    }
     t.cost += d.cost;
     t.warm += d.warm_cost;
     if (s) {
@@ -117,10 +138,25 @@ export function costReport(data: CostDay[], modelOf: (worker: string) => string 
     ...(warm
       ? [
           `keep-warm: spent ${usd(t.warm)}, saved up to ${usd(t.saved)} on ${t.keptTurns} turn${t.keptTurns === 1 ? "" : "s"} that would have started cold ` +
-            `(net ${signedUsd(t.saved - t.warm)})`,
+            `(net ${signedUsd(t.saved - t.warm)}: ${billChange(keepWarmChange(t.costPriced, t.warmPriced, t.saved))})`,
         ]
       : []),
     "",
     ...COST_LEGEND.filter((l) => warm || !/^(KEEP-WARM|SAVED) /.test(l)).map((l) => paint("gray", l)),
   ];
+}
+
+/** SAVED: turns kept warm, the saving, and how COST compares with no keep-warm. */
+function savedCell(d: CostDay, k: KeptWarmDay | undefined, saved: number | undefined, priced: boolean): Cell {
+  if (!k && !d.refreshes) return "-";
+  if (!priced) return `${k?.turns ?? 0}x ?`;
+  const change = keepWarmChange(d.cost, d.warm_cost, saved ?? 0);
+  return [`${k?.turns ?? 0}x ${usd(saved ?? 0)} (${pct(change)})`, change < -0.005 ? "green" : change > 0.005 ? "yellow" : undefined];
+}
+
+/** The summary's wording of keepWarmChange. */
+function billChange(f: number): string {
+  const p = Math.abs(Math.round(f * 100));
+  if (p === 0) return "COST about the same as without it";
+  return f < 0 ? `COST up to ${p}% lower than without it, on the days it ran` : `COST ${p}% higher than without it, on the days it ran`;
 }

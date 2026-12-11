@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, test } from "node:test";
 import { stripVTControlCharacters } from "node:util";
-import { costReport, splitCost, tok } from "../src/cost-report.ts";
+import { costReport, keepWarmChange, splitCost, tok } from "../src/cost-report.ts";
 import { priceOf } from "../src/keepwarm.ts";
 import type { CostDay, UsageRow } from "../src/store.ts";
 import { Harness } from "./harness.ts";
@@ -41,7 +41,7 @@ describe("awm cost report", () => {
     const gone: CostDay = { ...coder, worker: "gone", cost: 1, warm_cost: 0, refreshes: 0 };
     const lines = costReport([coder, gone], (w) => (w === "coder" ? "claude-opus-5-5" : undefined)).map((l) => stripVTControlCharacters(l));
     assert.match(lines[0], /^DAY\s+WORKER\s+TURNS\s+CACHED INPUT\s+NEW INPUT\s+OUTPUT\s+KEEP-WARM\s+OTHER\s+COST\s+SAVED$/);
-    assert.match(lines[1], /coder\s+70\s+219M \$43\.78\s+2\.4M \$12\.05\s+677K \$13\.54\s+51x \$2\.04\s+\$4\.76\s+\$76\.17\s+-$/);
+    assert.match(lines[1], /coder\s+70\s+219M \$43\.78\s+2\.4M \$12\.05\s+677K \$13\.54\s+51x \$2\.04\s+\$4\.76\s+\$76\.17\s+0x \$0\.00 \(\+3%\)$/);
     assert.match(lines[2], /gone\s+70\s+219M \?\s+2\.4M \?\s+677K \?\s+-\s+\?\s+\$1\.00\s+-$/);
     const total = lines.find((l) => l.startsWith("total"));
     assert.equal(
@@ -53,11 +53,23 @@ describe("awm cost report", () => {
 
   test("SAVED: the refreshed prefix written again on a cold start instead of read; the keep-warm line nets it against the refreshes", () => {
     const kept = [{ day: coder.day, worker: "coder", turns: 46, prefix_tokens: 10_000_000 }];
-    const lines = costReport([coder], () => "claude-opus-5-5", kept).map((l) => stripVTControlCharacters(l));
+    // A day without keep-warm does not water down the summary's percentage.
+    const before: CostDay = { ...coder, day: "2026-12-09", cost: 500, warm_cost: 0, refreshes: 0 };
+    const lines = costReport([coder, before], () => "claude-opus-5-5", kept).map((l) => stripVTControlCharacters(l));
     // 10M x ($4 x 1.25 - $0.20) per million
-    assert.match(lines[1], /\$76\.17\s+46x \$48\.00$/);
-    assert.ok(lines.includes("keep-warm: spent $2.04, saved up to $48.00 on 46 turns that would have started cold (net $45.96)"), lines.join("\n"));
+    // Without keep-warm: 76.17 - 2.04 + 48 = 122.13; COST is 45.96 lower, 38%.
+    assert.match(lines[1], /\$76\.17\s+46x \$48\.00 \(-38%\)$/);
+    assert.ok(
+      lines.includes("keep-warm: spent $2.04, saved up to $48.00 on 46 turns that would have started cold (net $45.96: COST up to 38% lower than without it, on the days it ran)"),
+      lines.join("\n"),
+    );
     assert.ok(lines.some((l) => l.startsWith("SAVED ")), "legend");
+  });
+
+  test("the change against no keep-warm: negative when it saved more than it cost", () => {
+    near(keepWarmChange(81.93, 2.13, 26.79), (2.13 - 26.79) / (81.93 - 2.13 + 26.79));
+    assert.ok(keepWarmChange(10, 1, 0) > 0, "refreshes nobody used make COST higher");
+    assert.equal(keepWarmChange(0, 0, 0), 0);
   });
 
   test("no KEEP-WARM column without refreshes; a negative OTHER keeps its sign", () => {
