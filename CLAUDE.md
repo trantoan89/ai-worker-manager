@@ -5,7 +5,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## What this is
 
 AI Worker Manager (`awm`) runs a team of long-lived Claude Agent SDK sessions ("workers") on one machine:
-- At most `M` sessions are open at once.
+- At most `M` sessions are open at once (one exception: a compaction-only session, DESIGN.md §7).
 - Workers talk only through SQLite-backed inboxes.
 - Idle sessions are closed and resumed when they get mail.
 - Context is compacted at thresholds tied to the prompt-cache lifetime (`T1` when the cache is cold, `T2` when it is warm).
@@ -69,7 +69,7 @@ The daemon writes `meta.heartbeat` every tick. The CLI treats a heartbeat older 
 3. Deliver to open `IDLE` workers that have mail.
 4. Open `CLOSED` workers that have mail, oldest waiting message first. When `M` is reached and `preempt` is on (default off), close the least-recently-used idle worker with context below T1 ("preempted for <name>"); otherwise wait for step 5 to free a slot.
 5. Close idle workers whose last API call is older than the cache TTL. A worker with live background tasks is held open for up to `bgHoldMaxSec`. In the last `cacheMarginSec` before that, an idle worker at or over T1 is compacted while its cache is still warm and then closed (`compactIdle`; it stays open if mail arrived meanwhile or background tasks run). This only happens when deliveries may start, and once per idle period (DESIGN.md §7).
-   Keep-warm (`keepWarm`, only when deliveries may start) runs just before this step: replay a resting worker's last request with `max_tokens: 0` before its cache expires (see below). While it holds a worker's cache (`keptWarm`), idle compaction waits. When the refreshes stop, it compacts in the last refresh's margin instead, opening a closed worker for it if a slot is free (`compactClosed`).
+   Keep-warm (`keepWarm`, only when deliveries may start) runs just before this step: replay a resting worker's last request with `max_tokens: 0` before its cache expires (see below). While it holds a worker's cache (`keptWarm`), idle compaction waits. When the refreshes stop, it compacts in the last refresh's margin instead, opening a closed worker for it (`compactClosed`): into a free slot, else as one extra session beyond `M` that closes right after (`Live.extra`).
 6. Todo list (`checkTodo`, `src/todo.ts`): when the team has been done (`teamDone()`: all workers `CLOSED`, no worker/pool/peer mail, no running `awm job`) for `todo.quietSec` and the list has `[ ]` items, queue a `system` reminder to `todo.worker`. After `maxNudges` reminders with the file's hash unchanged (`meta.todo_nudge`), tell the human once and stop until it changes (DESIGN.md §19).
 7. Shutdown mode (`checkShutdownMode`): if it is on and the team has gone from busy to done (`teamDone()`, and no todo items still to be reminded of), clear the mode and start `powerOffComputer` outside the tick: the optional `shutdownScript` (`src/power.ts`, 30 s timeout), then the OS shutdown command. New turns stay paused until the countdown is over (DESIGN.md §15.5).
 

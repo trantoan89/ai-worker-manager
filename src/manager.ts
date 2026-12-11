@@ -187,6 +187,8 @@ interface Live {
   autoCompact?: { pre: number; post: number | null };
   /** last_api_time of the idle period an idle compaction was tried for: one try per idle period. */
   idleCompactFor?: number;
+  /** Opened beyond M only to compact before its cache expires (`compactClosed`); not counted in openCount, closed right after. */
+  extra?: boolean;
   /** When the current turn's system/init arrived (the usage row's start_time). */
   turnStart?: number;
   /** deliver() sent a note as a turn of its own before a goal, and awaits its result itself. */
@@ -716,7 +718,9 @@ export class Manager {
 
   private openCount() {
     const attached = this.store.workers().filter((r) => r.state === "ATTACHED").length;
-    return this.live.size + attached;
+    let extra = 0;
+    for (const l of this.live.values()) if (l.extra) extra++;
+    return this.live.size - extra + attached;
   }
 
   /**
@@ -1001,10 +1005,11 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
         live.compacting = false;
         this.store.updateWorker(name, { context_tokens: tokens });
         if (this.store.worker(name)?.state === "COMPACTING") this.store.updateWorker(name, { state: "IDLE" });
+        if (live.extra) await this.closeWorker(name, `opened beyond M to compact, but ${tokens} tokens < T1`);
         return;
       }
       const left = Math.max(0, Math.round((lastApi + this.cfg.cacheTtlSec * 1000 - Date.now()) / 1000));
-      await this.compact(name, live, tokens, `T1 (${this.cfg.t1}), idle, cache expires in ${left} s`);
+      await this.compact(name, live, tokens, `T1 (${this.cfg.t1}), idle, cache expires in ${left} s${live.extra ? ", opened beyond M" : ""}`);
     } catch (e) {
       live.compacting = false;
       reason = "idle compaction failed";
@@ -1014,7 +1019,8 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
     const failed = reason === "idle compaction failed";
     // After a success, fresh mail is delivered on the warm compacted context; after a
     // failure the session's state is unknown, so close it anyway (the mail reopens it).
-    const keepOpen = s.bgTasks.length > 0 || (!failed && this.store.oldestQueued().has(name));
+    // A session opened beyond M always closes: its mail reopens it through a slot.
+    const keepOpen = s.bgTasks.length > 0 || (!failed && !live.extra && this.store.oldestQueued().has(name));
     if (keepOpen) this.store.updateWorker(name, { state: "IDLE" });
     else await this.closeWorker(name, reason);
     this.kick();
@@ -1609,22 +1615,27 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
    * last (started at `lastApi`). An open worker is left to idle compaction
    * (step 3). A closed one at or over T1 is opened and compacted on that cache,
    * as idle compaction would have done had it not been kept warm, then closed
-   * again (DESIGN.md §7, §20). Only into a free slot that no closed worker with
-   * mail waits for, and only when it would resume this session.
+   * again (DESIGN.md §7, §20). Only when it would resume this session.
+   * It takes a free slot that no closed worker with mail waits for. Without
+   * one it is opened anyway, beyond M (`Live.extra`): one such session at a
+   * time, not counted in openCount (so it delays no one), and closed right
+   * after the compaction even if mail came meanwhile.
    */
   private compactClosed(name: string, r: WorkerRow, lastApi: number) {
     const { cfg, store } = this;
     if (r.state !== "CLOSED" || !r.session_id || (r.context_tokens ?? 0) < cfg.t1) return;
     if ((this.openBackoff.get(name)?.until ?? 0) > Date.now()) return;
     const oldest = store.oldestQueued();
-    if (oldest.has(name) || this.openCount() >= cfg.maxOpen) return;
     const configured = new Set(cfg.workers.map((w) => w.name));
-    if (store.workers().some((w) => configured.has(w.name) && w.state === "CLOSED" && oldest.has(w.name))) return;
+    const waiting = store.workers().some((w) => configured.has(w.name) && w.state === "CLOSED" && oldest.has(w.name));
+    const extra = waiting || this.openCount() >= cfg.maxOpen;
+    if (extra && [...this.live.values()].some((l) => l.extra)) return;
     // open() would start a fresh session here (no transcript, own instructions changed): nothing to compact.
     const own = (h: string | null) => h?.split(":")[0];
     if (!transcriptExists(cfg, r.session_id)) return;
     if (r.prompt_hash && own(r.prompt_hash) !== own(promptHash(cfg, this.workerConfig(name)))) return;
     if (!this.open(name)) return;
+    if (extra) this.live.get(name)!.extra = true;
     void this.compactIdle(name, lastApi);
   }
 

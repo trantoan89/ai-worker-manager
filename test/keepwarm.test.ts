@@ -298,16 +298,16 @@ afterEach(async () => {
 });
 
 /** Cache lifetime 400 ms, refresh due 200 ms after the last request; maxIdleMin 0.01 = 600 ms = 3 refreshes. */
-function setup(over: Partial<Harness["cfg"]> = {}) {
+function setup(over: Partial<Harness["cfg"]> = {}, workers = ["alice", "bob"]) {
   const proxy = new FakeProxy();
   h = new Harness(
     { cacheTtlSec: 0.4, cacheMarginSec: 0.2, keepWarm: { enabled: true, minContextTokens: 0, maxIdleMin: 0.01 }, ...over },
-    ["alice", "bob"],
+    workers,
     { cacheProxy: () => proxy },
   );
   proxy.attach(h);
   // Each turn ends with text: a turn on the human's mail then replies to the human (who may answer soon).
-  for (const w of ["alice", "bob"]) h.behaviors.set(w, (s, text) => (text === "/compact" ? s.compact(10_000) : s.turn({ text: "done" })));
+  for (const w of workers) h.behaviors.set(w, (s, text) => (text === "/compact" ? s.compact(10_000) : s.turn({ text: "done" })));
   return { h, proxy };
 }
 
@@ -427,19 +427,45 @@ describe("keeping caches warm", () => {
     await h.until(() => h.worker("alice").state === "CLOSED", "closed again");
   });
 
-  test("without a free slot, a closed worker is not opened to compact", async () => {
-    const { h, proxy } = setup({ maxOpen: 1 });
-    h.behaviors.set("alice", (s, text) => (text === "/compact" ? s.compact(10_000) : s.turn({ text: "done", during: () => (s.tokens = 59_000) })));
-    // bob works the whole time: he holds the only slot.
-    h.behaviors.set("bob", (s) => s.turn({ text: "done", delayMs: 2_000 }));
+  test("without a free slot, one worker at a time is opened beyond M to compact, then closed", async () => {
+    // Two slots while alice and bob work side by side, so that their horizons end together; then one.
+    const { h, proxy } = setup({ maxOpen: 2 }, ["alice", "bob", "carol"]);
+    // alice and bob leave 60K (over t1); their compaction takes 100 ms, so the two would overlap.
+    for (const w of ["alice", "bob"]) {
+      h.behaviors.set(w, (s, text) =>
+        text === "/compact" ? setTimeout(() => s.compact(10_000), 100) : s.turn({ text: "done", during: () => (s.tokens = 59_000) }),
+      );
+    }
+    // carol works the whole time: she holds the only slot.
+    h.behaviors.set("carol", (s) => s.turn({ text: "done", delayMs: 3_000 }));
     h.start();
     h.send("alice", "hi");
-    await h.until(() => h.worker("alice").state === "CLOSED" && proxy.refreshes.length >= 1, "alice closed and kept warm", 4_000);
-    h.send("bob", "work");
-    await h.until(() => h.events("keep-warm-end", "alice").length === 1, "keep-warm ends", 4_000);
-    await sleep(100);
-    assert.equal(h.events("compact-start", "alice").length, 0, h.logs.join("\n"));
-    assert.equal(h.sessionsOf("alice").length, 1);
+    h.send("bob", "hi");
+    await h.until(() => h.events("close", "alice").length === 1 && h.events("close", "bob").length === 1, "both closed", 4_000);
+    h.cfg.maxOpen = 1;
+    h.send("carol", "work");
+    await h.until(() => h.worker("carol").state === "BUSY", "carol holds the slot");
+    let most = 0;
+    const hh = h;
+    const watch = setInterval(() => (most = Math.max(most, hh.store.workers().filter((r) => r.state !== "CLOSED").length)), 2);
+    try {
+      await h.until(() => h.events("keep-warm-end", "alice").length === 1 && h.events("keep-warm-end", "bob").length === 1, "both horizons", 4_000);
+      // alice's and bob's own closes, then the extra session's.
+      await h.until(() => h.events("close").length === 3, "the extra session closed", 2_000);
+      await sleep(150);
+    } finally {
+      clearInterval(watch);
+    }
+
+    const compacted = ["alice", "bob"].filter((w) => h.events("compact-done", w).length === 1);
+    assert.equal(compacted.length, 1, `one extra session at a time\n${h.logs.join("\n")}`);
+    const w = compacted[0];
+    assert.match(h.events("compact-start", w)[0].detail ?? "", /cache expires in \d+ s, opened beyond M/);
+    assert.equal(h.events("close", w).at(-1)?.detail, "compacted while idle, before the cache expired");
+    assert.equal(h.worker(w).state, "CLOSED");
+    assert.equal(most, 2, "carol plus one extra session");
+    assert.equal(h.worker("carol").state, "BUSY", "carol was not disturbed");
+    assert.ok(proxy.refreshes.length >= 2);
   });
 
   test("no refreshes while the daily budget is spent", async () => {

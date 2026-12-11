@@ -379,7 +379,7 @@ const CONFIG_KEYS: [keyof typeof DEFAULTS | "dailyBudgetUsd" | "shutdownScript" 
   ["dataDir", "Database, notes and logs, relative to the config file"],
   ["model", "Model for workers without their own `model`"],
   ["effort", "low | medium | high | xhigh | max, for workers without their own `effort`"],
-  ["maxOpen", "M: most sessions open at once (busy, idle or attached)"],
+  ["maxOpen", "M: most sessions open at once (busy, idle or attached); one more may open briefly to compact a kept-warm worker"],
   ["cacheTtlSec", "Prompt cache lifetime: idle sessions close after it (300 = the 5 min cache)"],
   ["cacheMarginSec", "Seconds before the TTL in which an idle worker over T1 is compacted, then closed"],
   ["t1", "Compact before a turn above this many context tokens when the cache is cold"],
