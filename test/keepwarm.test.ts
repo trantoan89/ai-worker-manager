@@ -357,6 +357,21 @@ describe("keeping caches warm", () => {
     assert.match(h.events("keep-warm-end", "alice")[0].detail ?? "", /working again, on the warm cache/);
   });
 
+  test("closing does not move last_api_time back past a refresh: mail right after the close is delivered warm", async () => {
+    // Refresh due 400 ms after the last request, cache lifetime 600 ms: at the close the refresh is 200 ms old.
+    const { h, proxy } = setup({ cacheTtlSec: 0.6, cacheMarginSec: 0.2, keepWarm: { enabled: true, minContextTokens: 0, maxIdleMin: 1 } });
+    // 60K: over t1 (50K), under t2 (80K). Kept warm, it waits (no idle compaction).
+    h.behaviors.set("alice", (s, text) => (text === "/compact" ? s.compact(10_000) : s.turn({ text: "done", during: () => (s.tokens = 59_000) })));
+    h.start();
+    h.send("alice", "hi");
+    await h.until(() => h.events("close", "alice").length === 1, "closed at its own cache lifetime", 4_000);
+    assert.equal(proxy.refreshes.length, 1);
+    assert.equal(h.worker("alice").last_api_time, warmRows(h)[0].start_time, "the refresh's start, not the session's last call");
+    h.send("alice", "again");
+    await h.until(() => h.humanInbox().length === 2, "second reply");
+    assert.equal(h.events("compact-start", "alice").length, 0, h.logs.join("\n"));
+  });
+
   test("when the team is done, only a worker that waits for the human is kept warm", async () => {
     const { h, proxy } = setup({ keepWarm: { enabled: true, minContextTokens: 0, maxIdleMin: 1 } });
     h.start();

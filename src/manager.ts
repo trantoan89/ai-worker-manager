@@ -972,7 +972,7 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
     if (!cr || s.ended || live.closing) throw new Error("compaction did not finish");
     if (cr.is_error) throw new Error(`compaction failed: ${"result" in cr ? cr.result : cr.subtype}`);
     const after = await s.contextTokens();
-    this.store.updateWorker(name, { context_tokens: after ?? null, last_api_time: s.lastApiTime ?? null });
+    this.store.updateWorker(name, { context_tokens: after ?? null, last_api_time: this.apiTime(name, s) });
     this.info(name, "compact-done", `${tokens} -> ${after ?? "?"} tokens`);
   }
 
@@ -1018,6 +1018,16 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
     if (keepOpen) this.store.updateWorker(name, { state: "IDLE" });
     else await this.closeWorker(name, reason);
     this.kick();
+  }
+
+  /**
+   * For workers.last_api_time: the later of the session's last API call and the
+   * row's, which a keep-warm refresh may have moved past it. Never moved back,
+   * or a closed worker whose cache a refresh keeps warm would count as cold
+   * (`deliver()` would compact it at T1, `awm status` show it cold; DESIGN.md §20).
+   */
+  private apiTime(name: string, s: SessionLike): number | null {
+    return Math.max(s.lastApiTime ?? 0, this.store.worker(name)?.last_api_time ?? 0) || null;
   }
 
   /** `awm status` shows "(compacting)" while the SDK compacts, e.g. an auto-compaction mid-turn. */
@@ -1192,7 +1202,7 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
     const r = this.store.worker(name)!;
     this.store.updateWorker(name, {
       session_id: s.sessionId ?? r.session_id,
-      last_api_time: s.lastApiTime ?? r.last_api_time,
+      last_api_time: this.apiTime(name, s),
     });
     s.close();
     if (live.inFlight) this.finishDelivery(name, false, `closed: ${reason}`);
@@ -1269,7 +1279,7 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
           idle_since: Date.now(),
           turn_started_at: null,
           session_id: res.session_id,
-          last_api_time: live.session.lastApiTime ?? null,
+          last_api_time: this.apiTime(name, live.session),
         });
         if (goalMsg) this.afterGoalMessage(name, res, goalMsg, goalRan ? goalRec : null);
         else if (goalRec) this.afterGoalTurn(name, res, goalRec);
@@ -1318,7 +1328,7 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
           turn_started_at: null,
           compacting_since: null,
           session_id: live.session.sessionId ?? r?.session_id ?? null,
-          last_api_time: live.session.lastApiTime ?? r?.last_api_time ?? null,
+          last_api_time: this.apiTime(name, live.session),
         });
         this.live.delete(name);
         this.openFailed(name, `session ended unexpectedly: ${String(error ?? "")} ${tail}`.trim());
