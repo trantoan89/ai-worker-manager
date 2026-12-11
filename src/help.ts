@@ -138,7 +138,7 @@ export const COMMANDS: Command[] = [
     name: "cost",
     group: "Reports",
     usage: "awm cost [-d <days>]",
-    summary: "Spend, turns and output tokens per day and worker",
+    summary: "Spend, turns, input and output tokens per day and worker",
     args: [["-d, --days <days>", "How many days back, today included. Default: 7."]],
   },
   {

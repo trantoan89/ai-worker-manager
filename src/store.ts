@@ -567,17 +567,23 @@ export class Store {
     return new Map(rows.map((r) => [r.worker, r.c]));
   }
 
-  /** Per local day and worker, newest day first, for the last `days` days. */
-  costByDay(days: number): { day: string; worker: string; cost: number; turns: number; output_tokens: number; warm_cost: number; refreshes: number }[] {
+  /**
+   * Per local day and worker, newest day first, for the last `days` days.
+   * `input_tokens` is everything the turns sent (uncached + cache read + cache write); keep-warm refreshes are left out,
+   * since each re-reads the whole prefix and their cost has its own column.
+   */
+  costByDay(days: number): { day: string; worker: string; cost: number; turns: number; input_tokens: number; output_tokens: number; warm_cost: number; refreshes: number }[] {
     const since = startOfToday() - (days - 1) * 86_400_000;
     return this.db
       .prepare(
         `SELECT date(time / 1000, 'unixepoch', 'localtime') AS day, worker,
-                SUM(cost_usd) AS cost, SUM(kind IS NOT 'keep-warm') AS turns, SUM(output_tokens) AS output_tokens,
+                SUM(cost_usd) AS cost, SUM(kind IS NOT 'keep-warm') AS turns,
+                SUM(CASE WHEN kind = 'keep-warm' THEN 0 ELSE input_tokens + cache_read_tokens + cache_write_tokens END) AS input_tokens,
+                SUM(output_tokens) AS output_tokens,
                 SUM(CASE WHEN kind = 'keep-warm' THEN cost_usd ELSE 0 END) AS warm_cost, SUM(kind IS 'keep-warm') AS refreshes
          FROM usage WHERE time >= ? GROUP BY day, worker ORDER BY day DESC, worker`,
       )
-      .all(since) as unknown as { day: string; worker: string; cost: number; turns: number; output_tokens: number; warm_cost: number; refreshes: number }[];
+      .all(since) as unknown as { day: string; worker: string; cost: number; turns: number; input_tokens: number; output_tokens: number; warm_cost: number; refreshes: number }[];
   }
 
   // ------------------------------------------------------------ jobs (DESIGN.md §8)
