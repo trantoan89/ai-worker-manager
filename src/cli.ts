@@ -12,6 +12,7 @@ import { adoptSession } from "./adopt.ts";
 import { editMessage, pickTarget, sendTargets } from "./compose.ts";
 import { claudeConfigDir, CLI_PATH, loadConfig, parsePeerAddress, pools, type Config } from "./config.ts";
 import { contextReport, parseWhen } from "./context-report.ts";
+import { costReport } from "./cost-report.ts";
 import { duration, ktok, paint, stateLabel, tableLines, usd, type Cell, type Style } from "./format.ts";
 import { COMMANDS, HELP_TOPICS, helpText } from "./help.ts";
 import { runJob, startJob, stopJob } from "./jobs.ts";
@@ -384,20 +385,8 @@ async function main() {
         console.log(`no usage recorded in the last ${days} day(s)`);
         return;
       }
-      // Keep-warm refreshes (DESIGN.md §20) are in COST; their share gets its own column once there are any.
-      const warm = data.some((d) => d.refreshes > 0);
-      const rows = [["DAY", "WORKER", "TURNS", "INPUT", "OUTPUT", ...(warm ? ["KEEP-WARM"] : []), "COST"]];
-      let total = 0;
-      let warmTotal = 0;
-      for (const d of data) {
-        const kw = d.refreshes ? `${usd(d.warm_cost)} (${d.refreshes})` : "-";
-        rows.push([d.day, d.worker, String(d.turns), ktok(d.input_tokens), ktok(d.output_tokens), ...(warm ? [kw] : []), usd(d.cost)]);
-        total += d.cost;
-        warmTotal += d.warm_cost;
-      }
-      table(rows);
-      console.log(`
-total: ${usd(total)}${warm ? ` (keep-warm refreshes: ${usd(warmTotal)})` : ""}`);
+      const models = new Map(cfg.workers.map((w) => [w.name, w.model ?? cfg.model]));
+      for (const l of costReport(data, (w) => models.get(w))) console.log(l);
       return;
     }
 

@@ -733,8 +733,10 @@ describe("cost tracking", () => {
     await h.until(() => h.msg(b).status === "done", "two done");
     assert.equal(turns("alice"), 2);
     const day = h.store.costByDay(1).find((d) => d.worker === "alice");
-    assert.equal(day?.input_tokens, 2 * (10 + 1_000 + 200), "input counts cache reads and writes");
-    assert.equal(day?.output_tokens, 2 * 100);
+    assert.deepEqual(
+      [day?.input_tokens, day?.cache_read_tokens, day?.cache_write_tokens, day?.output_tokens],
+      [2 * 10, 2 * 1_000, 2 * 200, 2 * 100],
+    );
     assert.equal(spent("alice"), 0.5);
     assert.equal(h.worker("alice").session_cost, 0.5);
     assert.equal(spent("bob"), 0);

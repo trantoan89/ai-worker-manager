@@ -180,6 +180,21 @@ export function startOfToday(now = Date.now()): number {
   return d.getTime();
 }
 
+/** One day of one worker's spend (`awm cost`). Token sums are its turns' own; keep-warm refreshes are in `warm_cost`. */
+export interface CostDay {
+  day: string;
+  worker: string;
+  cost: number;
+  turns: number;
+  /** Uncached input. */
+  input_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  output_tokens: number;
+  warm_cost: number;
+  refreshes: number;
+}
+
 /** SQLite store shared by the daemon and the CLI (WAL mode, so both can use it at once). */
 export class Store {
   readonly db: DatabaseSync;
@@ -569,21 +584,20 @@ export class Store {
 
   /**
    * Per local day and worker, newest day first, for the last `days` days.
-   * `input_tokens` is everything the turns sent (uncached + cache read + cache write); keep-warm refreshes are left out,
-   * since each re-reads the whole prefix and their cost has its own column.
+   * The token sums are the turns' own (main loop); keep-warm refreshes are only in `warm_cost` and `refreshes`.
    */
-  costByDay(days: number): { day: string; worker: string; cost: number; turns: number; input_tokens: number; output_tokens: number; warm_cost: number; refreshes: number }[] {
+  costByDay(days: number): CostDay[] {
     const since = startOfToday() - (days - 1) * 86_400_000;
+    const turnsOnly = (col: string) => `SUM(CASE WHEN kind = 'keep-warm' THEN 0 ELSE ${col} END) AS ${col}`;
     return this.db
       .prepare(
         `SELECT date(time / 1000, 'unixepoch', 'localtime') AS day, worker,
                 SUM(cost_usd) AS cost, SUM(kind IS NOT 'keep-warm') AS turns,
-                SUM(CASE WHEN kind = 'keep-warm' THEN 0 ELSE input_tokens + cache_read_tokens + cache_write_tokens END) AS input_tokens,
-                SUM(output_tokens) AS output_tokens,
+                ${["input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens"].map(turnsOnly).join(", ")},
                 SUM(CASE WHEN kind = 'keep-warm' THEN cost_usd ELSE 0 END) AS warm_cost, SUM(kind IS 'keep-warm') AS refreshes
          FROM usage WHERE time >= ? GROUP BY day, worker ORDER BY day DESC, worker`,
       )
-      .all(since) as unknown as { day: string; worker: string; cost: number; turns: number; input_tokens: number; output_tokens: number; warm_cost: number; refreshes: number }[];
+      .all(since) as unknown as CostDay[];
   }
 
   // ------------------------------------------------------------ jobs (DESIGN.md §8)

@@ -138,8 +138,12 @@ export const COMMANDS: Command[] = [
     name: "cost",
     group: "Reports",
     usage: "awm cost [-d <days>]",
-    summary: "Spend, turns, input and output tokens per day and worker",
+    summary: "Spend per day and worker, split into input, output, keep-warm and the rest",
     args: [["-d, --days <days>", "How many days back, today included. Default: 7."]],
+    notes: [
+      "COST is what the SDK reported. CACHED INPUT (cache reads), NEW INPUT (cache writes and uncached input) and OUTPUT show the turns' tokens and their cost at list prices for the worker's model as configured now; KEEP-WARM the cache refreshes (count and cost); OTHER the rest of COST: subagents and helper calls, which the turns' tokens do not include.",
+      "A worker whose model has no list price (an alias such as `opus`, Haiku 5.5, a worker no longer in the config) shows `?` in those columns.",
+    ],
   },
   {
     name: "context",

@@ -22,29 +22,30 @@ export interface KeepWarmConfig {
 
 export const KEEP_WARM_DEFAULTS: KeepWarmConfig = { enabled: false, minContextTokens: 30_000 };
 
-/** Base input and cache-read prices, $ per million tokens. A 5-minute cache write is 1.25x input. */
+/** Base input, cache-read and output prices, $ per million tokens. A 5-minute cache write is 1.25x input. */
 export interface Price {
   input: number;
   cacheRead: number;
+  output: number;
 }
 
-/** List prices (claude-api skill, models.md). Other models, and Haiku 5.5 with its tiered input price, are not kept warm. */
+/** List prices (claude-api skill, models.md). Other models, and Haiku 5.5 with its tiered input price, are not kept warm, and `awm cost` does not split their spend. */
 export const PRICES: Record<string, Price> = {
-  "claude-fable-5-2": { input: 8, cacheRead: 0.2 },
-  "claude-mythos-5-2": { input: 8, cacheRead: 0.2 },
-  "claude-fable-5-1": { input: 10, cacheRead: 0.25 },
-  "claude-mythos-5-1": { input: 10, cacheRead: 0.25 },
-  "claude-fable-5": { input: 10, cacheRead: 1 },
-  "claude-mythos-5": { input: 10, cacheRead: 1 },
-  "claude-opus-5-5": { input: 4, cacheRead: 0.2 },
-  "claude-opus-5": { input: 5, cacheRead: 0.5 },
-  "claude-opus-4-8": { input: 5, cacheRead: 0.5 },
-  "claude-opus-4-7": { input: 5, cacheRead: 0.5 },
-  "claude-opus-4-6": { input: 5, cacheRead: 0.5 },
-  "claude-sonnet-5-5": { input: 2, cacheRead: 0.1 },
-  "claude-sonnet-5": { input: 2, cacheRead: 0.2 },
-  "claude-sonnet-4-6": { input: 3, cacheRead: 0.3 },
-  "claude-haiku-4-5": { input: 1, cacheRead: 0.1 },
+  "claude-fable-5-2": { input: 8, cacheRead: 0.2, output: 40 },
+  "claude-mythos-5-2": { input: 8, cacheRead: 0.2, output: 40 },
+  "claude-fable-5-1": { input: 10, cacheRead: 0.25, output: 50 },
+  "claude-mythos-5-1": { input: 10, cacheRead: 0.25, output: 50 },
+  "claude-fable-5": { input: 10, cacheRead: 1, output: 50 },
+  "claude-mythos-5": { input: 10, cacheRead: 1, output: 50 },
+  "claude-opus-5-5": { input: 4, cacheRead: 0.2, output: 20 },
+  "claude-opus-5": { input: 5, cacheRead: 0.5, output: 25 },
+  "claude-opus-4-8": { input: 5, cacheRead: 0.5, output: 25 },
+  "claude-opus-4-7": { input: 5, cacheRead: 0.5, output: 25 },
+  "claude-opus-4-6": { input: 5, cacheRead: 0.5, output: 25 },
+  "claude-sonnet-5-5": { input: 2, cacheRead: 0.1, output: 10 },
+  "claude-sonnet-5": { input: 2, cacheRead: 0.2, output: 10 },
+  "claude-sonnet-4-6": { input: 3, cacheRead: 0.3, output: 15 },
+  "claude-haiku-4-5": { input: 1, cacheRead: 0.1, output: 5 },
 };
 
 export const CACHE_WRITE_FACTOR = 1.25;
