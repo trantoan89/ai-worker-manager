@@ -18,6 +18,7 @@ import {
   type Usage,
   type WarmEntry,
 } from "../src/keepwarm.ts";
+import type { ManagerDeps } from "../src/manager.ts";
 import { Harness } from "./harness.ts";
 
 // ------------------------------------------------------------------ prices
@@ -298,12 +299,12 @@ afterEach(async () => {
 });
 
 /** Cache lifetime 400 ms, refresh due 200 ms after the last request; maxIdleMin 0.01 = 600 ms = 3 refreshes. */
-function setup(over: Partial<Harness["cfg"]> = {}, workers = ["alice", "bob"]) {
+function setup(over: Partial<Harness["cfg"]> = {}, workers = ["alice", "bob"], deps: Partial<ManagerDeps> = {}) {
   const proxy = new FakeProxy();
   h = new Harness(
     { cacheTtlSec: 0.4, cacheMarginSec: 0.2, keepWarm: { enabled: true, minContextTokens: 0, maxIdleMin: 0.01 }, ...over },
     workers,
-    { cacheProxy: () => proxy },
+    { cacheProxy: () => proxy, ...deps },
   );
   proxy.attach(h);
   // Each turn ends with text: a turn on the human's mail then replies to the human (who may answer soon).
@@ -466,6 +467,29 @@ describe("keeping caches warm", () => {
     assert.equal(most, 2, "carol plus one extra session");
     assert.equal(h.worker("carol").state, "BUSY", "carol was not disturbed");
     assert.ok(proxy.refreshes.length >= 2);
+  });
+
+  test("shutdown mode compacts a kept-warm worker at or over T1 before it powers off", async () => {
+    const calls: number[] = [];
+    const { h } = setup({ keepWarm: { enabled: true, minContextTokens: 0, maxIdleMin: 1 } }, ["alice", "bob"], {
+      shutdownComputer: async () => void calls.push(Date.now()),
+    });
+    // 60K: over t1. alice answers the human, so she is kept warm even once the team is done.
+    h.behaviors.set("alice", (s, text) => (text === "/compact" ? s.compact(10_000) : s.turn({ text: "done", during: () => (s.tokens = 59_000) })));
+    h.store.setMeta("shutdown_mode", "1");
+    h.start();
+    h.send("alice", "hi");
+    await h.until(() => calls.length === 1, "powered off", 4_000);
+
+    const at = (kind: string) => h.events(kind, "alice").at(-1)!.time;
+    assert.deepEqual(
+      h.events("close", "alice").map((e) => e.detail),
+      ["idle past cache lifetime", "compacted while idle, before the cache expired"],
+    );
+    assert.ok(at("compact-done") <= h.events("shutdown-computer")[0].time, "compacted before the power-off");
+    assert.match(h.events("keep-warm-end", "alice")[0].detail ?? "", /shutdown mode, compacted before power-off/);
+    assert.equal(h.worker("alice").context_tokens, 10_000);
+    assert.equal(h.worker("alice").state, "CLOSED");
   });
 
   test("no refreshes while the daily budget is spent", async () => {

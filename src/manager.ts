@@ -407,7 +407,7 @@ export class Manager {
     this.checkTodo(now, mayStart);
 
     // 5. Shutdown mode: power off once every worker is closed.
-    this.checkShutdownMode();
+    this.checkShutdownMode(slots === Infinity);
   }
 
   /**
@@ -416,8 +416,10 @@ export class Manager {
    * waits for a worker or a pool (mail for the human does not count). The
    * computer is turned off when the team becomes done after it was seen not
    * done while the mode was on. The mode turns itself off when it fires.
+   * Before that, kept-warm workers at or over T1 are compacted on their warm
+   * cache (`compactBeforeShutdown`); `mayCall` is false during a pause.
    */
-  private checkShutdownMode() {
+  private checkShutdownMode(mayCall: boolean) {
     const { cfg, store } = this;
     if (this.powerOff || !store.getMeta("shutdown_mode")) {
       this.shutdownArmed = false;
@@ -431,6 +433,8 @@ export class Manager {
     if (!this.shutdownArmed) return;
     // A relay round under way may bring mail: wait for it. It is not work by itself (it runs every pollSec).
     if (this.relayRunning()) return;
+    // Opening them makes the team busy again: the computer goes off once they have closed.
+    if (mayCall && this.compactBeforeShutdown(Date.now())) return;
     this.shutdownArmed = false;
     store.setMeta("shutdown_mode", null);
     // No new turn starts from here on; the run happens outside the tick, so the heartbeat keeps going.
@@ -1621,22 +1625,45 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
    * time, not counted in openCount (so it delays no one), and closed right
    * after the compaction even if mail came meanwhile.
    */
-  private compactClosed(name: string, r: WorkerRow, lastApi: number) {
+  private compactClosed(name: string, r: WorkerRow, lastApi: number): boolean {
     const { cfg, store } = this;
-    if (r.state !== "CLOSED" || !r.session_id || (r.context_tokens ?? 0) < cfg.t1) return;
-    if ((this.openBackoff.get(name)?.until ?? 0) > Date.now()) return;
+    if (r.state !== "CLOSED" || !r.session_id || (r.context_tokens ?? 0) < cfg.t1) return false;
+    if ((this.openBackoff.get(name)?.until ?? 0) > Date.now()) return false;
     const oldest = store.oldestQueued();
     const configured = new Set(cfg.workers.map((w) => w.name));
     const waiting = store.workers().some((w) => configured.has(w.name) && w.state === "CLOSED" && oldest.has(w.name));
     const extra = waiting || this.openCount() >= cfg.maxOpen;
-    if (extra && [...this.live.values()].some((l) => l.extra)) return;
+    if (extra && [...this.live.values()].some((l) => l.extra)) return false;
     // open() would start a fresh session here (no transcript, own instructions changed): nothing to compact.
     const own = (h: string | null) => h?.split(":")[0];
-    if (!transcriptExists(cfg, r.session_id)) return;
-    if (r.prompt_hash && own(r.prompt_hash) !== own(promptHash(cfg, this.workerConfig(name)))) return;
-    if (!this.open(name)) return;
+    if (!transcriptExists(cfg, r.session_id)) return false;
+    if (r.prompt_hash && own(r.prompt_hash) !== own(promptHash(cfg, this.workerConfig(name)))) return false;
+    if (!this.open(name)) return false;
     if (extra) this.live.get(name)!.extra = true;
     void this.compactIdle(name, lastApi);
+    return true;
+  }
+
+  /**
+   * Shutdown mode is about to power off: a closed worker whose cache keep-warm
+   * still holds, at or over T1, is compacted on it first (`compactClosed`), as
+   * idle compaction would have done before it closed had it not been kept warm.
+   * Waiting for the human does not matter here: no answer comes once the
+   * computer is off. True when one was opened: the power-off waits for it.
+   * One left over (no slot, no extra session free) is tried again when the
+   * team is done the next time, if its cache is still warm.
+   */
+  private compactBeforeShutdown(now: number): boolean {
+    let opened = false;
+    for (const w of this.cfg.workers) {
+      const st = this.warm.get(w.name);
+      if (!st || st.ended || !st.count || now - st.lastAt >= this.cfg.cacheTtlSec * 1000) continue;
+      const r = this.store.worker(w.name);
+      if (!r || !this.compactClosed(w.name, r, st.lastAt)) continue;
+      this.warmEnded(w.name, st, "shutdown mode, compacted before power-off");
+      opened = true;
+    }
+    return opened;
   }
 
   /** The worker's newest message is one it sent to the human: an answer may wake it. */
