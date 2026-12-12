@@ -238,6 +238,8 @@ export class Manager {
   private readonly warm = new Map<string, WarmState>();
   /** Models without a known price, reported once. */
   private readonly unpriced = new Set<string>();
+  /** Workers whose idle compaction failed: keep-warm does not open them to try again at T2, until a turn succeeds. */
+  private readonly compactFailed = new Set<string>();
 
   constructor(cfg: Config, store: Store, deps: Partial<ManagerDeps> = {}) {
     this.cfg = cfg;
@@ -374,8 +376,9 @@ export class Manager {
     // idle compaction sees which caches keep-warm holds.
     this.keepWarm(now, slots === Infinity);
 
-    // 3. Close idle workers past the cache lifetime. In the last CACHE_MARGIN before the
-    //    cache goes cold, a worker at or over T1 is compacted while it is still warm, then closed.
+    // 3. Close idle workers past the cache lifetime. An idle worker at or over T2 is compacted
+    //    right away, while its cache is warm; one at or over T1 in the last CACHE_MARGIN before
+    //    the cache goes cold. Either is closed after.
     for (const [name, live] of this.live) {
       const r = store.worker(name);
       if (!r || r.state !== "IDLE" || oldest.has(name) || live.inFlight || live.closing || live.compacting) continue;
@@ -384,16 +387,14 @@ export class Manager {
       // The cache goes cold after the later of that and the last refresh, unless keep-warm refreshes it again first.
       const lastApi = Math.max(own, r.last_api_time ?? 0);
       const left = lastApi + cfg.cacheTtlSec * 1000 - now;
-      if (
-        left >= 0 &&
-        left <= cfg.cacheMarginSec * 1000 &&
-        slots === Infinity &&
-        !r.request &&
-        (r.context_tokens ?? 0) >= cfg.t1 &&
-        live.idleCompactFor !== lastApi &&
-        !this.keptWarm(name) &&
-        this.ready(live, now)
-      ) {
+      const mayCompact = slots === Infinity && !r.request && live.idleCompactFor !== lastApi && this.ready(live, now);
+      const tokens = r.context_tokens ?? 0;
+      // Over T2 the next delivery compacts anyway: do it now, not after keeping the big context warm (DESIGN.md §7).
+      if (mayCompact && left > cfg.cacheMarginSec * 1000 && tokens >= cfg.t2) {
+        void this.compactIdle(name, lastApi, "T2");
+        continue;
+      }
+      if (mayCompact && left >= 0 && left <= cfg.cacheMarginSec * 1000 && tokens >= cfg.t1 && !this.keptWarm(name)) {
         void this.compactIdle(name, lastApi);
         continue;
       }
@@ -988,35 +989,42 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
    * Idle compaction (DESIGN.md §7): an idle worker at or over T1 whose cache is
    * about to expire is compacted now, while reading its context is still cheap,
    * instead of cold at its next delivery. With keep-warm, that is when the
-   * refreshes stop (`keptWarm`, `compactClosed`). Then it is closed: holding the slot
+   * refreshes stop (`keptWarm`, `compactClosed`). At or over T2 (`at = "T2"`) it
+   * does not wait: its next delivery would compact it anyway, so it is compacted
+   * as soon as it is idle, warm, instead of keeping the big context warm. Then it is closed: holding the slot
    * for the small compacted context's cache is not worth it. It stays open when
    * mail arrived meanwhile (delivered next, warm) or background tasks run
    * (closing would stop them; step 3 closes it as usual).
    */
-  private async compactIdle(name: string, lastApi: number) {
+  private async compactIdle(name: string, lastApi: number, at: "T1" | "T2" = "T1") {
     const live = this.live.get(name);
     if (!live) return;
     const s = live.session;
+    const limit = at === "T2" ? this.cfg.t2 : this.cfg.t1;
     // Claim synchronously, before the first await.
     live.compacting = true;
     live.idleCompactFor = lastApi;
     this.store.updateWorker(name, { state: "COMPACTING" });
-    let reason = "compacted while idle, before the cache expired";
+    let reason = at === "T2" ? "compacted while idle, over T2" : "compacted while idle, before the cache expired";
     try {
       const tokens = (await s.contextTokens()) ?? this.store.worker(name)?.context_tokens ?? 0;
-      if (tokens < this.cfg.t1) {
-        // The stored size was stale; nothing to do.
+      if (tokens < limit) {
+        // The stored size was stale; nothing to do. Under T2 the T1 check before expiry still applies.
         live.compacting = false;
+        if (at === "T2") live.idleCompactFor = undefined;
         this.store.updateWorker(name, { context_tokens: tokens });
         if (this.store.worker(name)?.state === "COMPACTING") this.store.updateWorker(name, { state: "IDLE" });
-        if (live.extra) await this.closeWorker(name, `opened beyond M to compact, but ${tokens} tokens < T1`);
+        if (live.extra) await this.closeWorker(name, `opened beyond M to compact, but ${tokens} tokens < ${at}`);
         return;
       }
       const left = Math.max(0, Math.round((lastApi + this.cfg.cacheTtlSec * 1000 - Date.now()) / 1000));
-      await this.compact(name, live, tokens, `T1 (${this.cfg.t1}), idle, cache expires in ${left} s${live.extra ? ", opened beyond M" : ""}`);
+      await this.compact(name, live, tokens, `${at} (${limit}), idle, cache expires in ${left} s${live.extra ? ", opened beyond M" : ""}`);
     } catch (e) {
       live.compacting = false;
+      // The failed attempt may have moved the session's last API time: tried once per idle period all the same.
+      live.idleCompactFor = Math.max(lastApi, this.apiTime(name, s) ?? 0);
       reason = "idle compaction failed";
+      this.compactFailed.add(name);
       this.info(name, "compact-failed", String((e as Error)?.message ?? e));
     }
     if (this.live.get(name) !== live || live.closing || s.ended) return;
@@ -1056,6 +1064,7 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
     if (ok) {
       this.store.setStatus(ids, "done");
       live.failuresInRow = 0;
+      this.compactFailed.delete(name);
       this.info(name, "turn-done", `${ids.length} message(s) done`);
       return;
     }
@@ -1604,6 +1613,12 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
         } else st.ended = true;
         continue;
       }
+      // Over T2 its next delivery compacts anyway: compact on this cache instead of refreshing it (DESIGN.md §7).
+      if ((r.context_tokens ?? 0) >= cfg.t2 && !this.compactFailed.has(w.name) && this.compactClosed(w.name, r, lastAt, "T2")) {
+        if (st.count) this.warmEnded(w.name, st, "over T2, compacted instead");
+        else st.ended = true;
+        continue;
+      }
       void this.refreshCache(w.name, st, entry, price!, r.context_tokens);
     }
   }
@@ -1625,9 +1640,9 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
    * time, not counted in openCount (so it delays no one), and closed right
    * after the compaction even if mail came meanwhile.
    */
-  private compactClosed(name: string, r: WorkerRow, lastApi: number): boolean {
+  private compactClosed(name: string, r: WorkerRow, lastApi: number, at: "T1" | "T2" = "T1"): boolean {
     const { cfg, store } = this;
-    if (r.state !== "CLOSED" || !r.session_id || (r.context_tokens ?? 0) < cfg.t1) return false;
+    if (r.state !== "CLOSED" || !r.session_id || (r.context_tokens ?? 0) < (at === "T2" ? cfg.t2 : cfg.t1)) return false;
     if ((this.openBackoff.get(name)?.until ?? 0) > Date.now()) return false;
     const oldest = store.oldestQueued();
     const configured = new Set(cfg.workers.map((w) => w.name));
@@ -1640,7 +1655,7 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
     if (r.prompt_hash && own(r.prompt_hash) !== own(promptHash(cfg, this.workerConfig(name)))) return false;
     if (!this.open(name)) return false;
     if (extra) this.live.get(name)!.extra = true;
-    void this.compactIdle(name, lastApi);
+    void this.compactIdle(name, lastApi, at);
     return true;
   }
 

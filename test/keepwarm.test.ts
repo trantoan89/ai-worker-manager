@@ -415,6 +415,40 @@ describe("keeping caches warm", () => {
     assert.equal(proxy.refreshes.length, 3, "nothing to keep warm after it");
   });
 
+  test("over T2: compacted as soon as it is idle, not kept warm", async () => {
+    const { h, proxy } = setup({ keepWarm: { enabled: true, minContextTokens: 0, maxIdleMin: 1 } });
+    // 90K: over t2 (80K).
+    h.behaviors.set("alice", (s, text) => (text === "/compact" ? s.compact(10_000) : s.turn({ text: "done", during: () => (s.tokens = 89_000) })));
+    h.start();
+    h.send("alice", "hi");
+    await h.until(() => h.events("compact-done", "alice").length === 1, "compacted", 4_000);
+    assert.match(h.events("compact-start", "alice")[0].detail ?? "", /T2 \(80000\), idle/);
+    await h.until(() => h.worker("alice").state === "CLOSED", "closed");
+    assert.deepEqual(
+      h.events("close", "alice").map((e) => e.detail),
+      ["compacted while idle, over T2"],
+    );
+    await sleep(500);
+    assert.equal(proxy.refreshes.length, 0, "nothing kept warm");
+  });
+
+  test("a closed worker over T2 is compacted at its refresh instead of refreshed", async () => {
+    const { h, proxy } = setup({ keepWarm: { enabled: true, minContextTokens: 0, maxIdleMin: 1 } });
+    h.start();
+    h.send("alice", "hi");
+    await h.until(() => h.worker("alice").state === "CLOSED" && proxy.refreshes.length >= 1, "closed and kept warm", 4_000);
+    // It grew over T2 without the manager compacting it (e.g. it closed before this rule existed).
+    h.tokensBySession.set(h.session("alice").sessionId!, 90_000);
+    h.store.updateWorker("alice", { context_tokens: 90_000 });
+    const n = proxy.refreshes.length;
+    await h.until(() => h.events("compact-done", "alice").length === 1, "compacted", 2_000);
+    assert.equal(proxy.refreshes.length, n, "no refresh after it went over T2");
+    assert.match(h.events("compact-start", "alice")[0].detail ?? "", /90000 tokens >= T2 \(80000\), idle/);
+    assert.match(h.events("keep-warm-end", "alice")[0].detail ?? "", /over T2, compacted instead/);
+    await h.until(() => h.worker("alice").state === "CLOSED", "closed again");
+    assert.equal(h.session("alice").options.resume, h.sessionsOf("alice")[0].sessionId, "the same session, resumed");
+  });
+
   test("when the team is done, a kept-warm worker is compacted before the cache expires", async () => {
     const { h, proxy } = setup({ keepWarm: { enabled: true, minContextTokens: 0, maxIdleMin: 1 } });
     // alice's answer goes to nobody: once she closes, the team is done.

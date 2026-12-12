@@ -316,6 +316,24 @@ describe("compaction", () => {
       assert.equal(h.worker("alice").context_tokens, 10_000);
     });
 
+    test("an idle worker over T2 is compacted right away, while its cache is warm, then closed", async () => {
+      h = idle({ cacheTtlSec: 2, cacheMarginSec: 0.3 });
+      h.behaviors.set("alice", (s, text) => {
+        if (text === "/compact") return s.compact(10_000);
+        s.turn({ during: () => s.sent.length === 1 && s.apiCall(90_000) });
+      });
+      h.start();
+      const a = h.send("alice", "hi");
+      await h.until(() => h.msg(a).status === "done", "done");
+      const doneAt = Date.now();
+      await h.until(() => h.worker("alice").state === "CLOSED", "closed");
+      assert.ok(Date.now() - doneAt < 1_000, "long before the cache margin");
+      assert.deepEqual(h.session("alice").sent.slice(1), ["/compact"]);
+      assert.match(h.events("compact-start", "alice")[0].detail!, /91000 tokens >= T2 \(80000\), idle, cache expires in \d+ s/);
+      assert.match(h.events("close", "alice")[0].detail!, /compacted while idle, over T2/);
+      assert.equal(h.worker("alice").context_tokens, 10_000);
+    });
+
     test("an idle worker under T1 is not compacted and closes as usual", async () => {
       h = idle().start();
       const a = h.send("alice", "hi");
