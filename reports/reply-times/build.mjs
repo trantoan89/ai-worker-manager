@@ -1,7 +1,8 @@
 // Builds the reply-time page: runs export.js on the machine with the awm DB, fills template.html.
 //
-//   node reports/reply-times/build.mjs --config D:/Projects/cinecast.vn/awm.config.json
-//   node reports/reply-times/build.mjs                      # heron team on the Linux test box
+//   node reports/reply-times/build.mjs --config ../myproject/awm.config.json
+//   node reports/reply-times/build.mjs --ssh user@host --db /path/to/.awm/awm.db --name team
+//   node reports/reply-times/build.mjs                      # the defaults in local.json
 //   node reports/reply-times/build.mjs --json data.json     # rebuild from a saved export
 //   node reports/reply-times/build.mjs --local D:/x/awm.db --prefix team- --name team --out x.html
 //
@@ -9,17 +10,22 @@
 //   --config <file>     an awm config on this machine: reads its DB (<dataDir>/awm.db) and
 //                       keeps only its workers, in config order (pools expanded). The team name
 //                       defaults to the config's folder name, the page to reports/<name>-replies.html.
-//   --ssh <user@host>   where the DB lives (default ntt@192.168.1.21); export.js is piped to `node -`
-//   --key <file>        ssh identity file (default C:/Users/07201/.ssh/staging_mis)
-//   --db <path>         DB path on that host (default /data/vsee_repo/.awm-heron/awm.db)
+//   --ssh <user@host>   where the DB lives; export.js is piped to `node -` there
+//   --key <file>        ssh identity file
+//   --db <path>         DB path on that host
 //   --local <path>      read a DB on this machine instead of over ssh
 //   --json <file>       skip the export, use saved JSON
-//   --prefix <p>        only workers whose name starts with this (default heron-, or none with --config)
-//   --name <n>          team name shown on the page (default heron)
+//   --prefix <p>        only workers whose name starts with this (default: all workers)
+//   --name <n>          team name shown on the page (default awm)
 //   --out <file>        output page (default reports/<name>-replies.html)
 //   --save-json <file>  also keep the exported JSON
+//
+// Without --config, options not given come from local.json next to this file, if it exists
+// (gitignored, for machine-specific defaults), e.g.
+//   { "ssh": "user@host", "key": "C:/Users/me/.ssh/id_ed25519", "db": "/srv/team/.awm/awm.db",
+//     "prefix": "team-", "name": "team" }
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -45,11 +51,18 @@ if (opt.config) {
   opt.name ??= basename(dirname(file));
   workers = cfg.workers.map((w) => w.name);
 } else {
-  opt.ssh ??= "ntt@192.168.1.21";
-  opt.key ??= "C:/Users/07201/.ssh/staging_mis";
-  opt.db ??= "/data/vsee_repo/.awm-heron/awm.db";
-  opt.prefix ??= "heron-";
-  opt.name ??= "heron";
+  const localFile = join(here, "local.json");
+  const local = existsSync(localFile) ? JSON.parse(readFileSync(localFile, "utf8")) : {};
+  for (const [k, v] of Object.entries(local)) {
+    if (!["ssh", "key", "db", "prefix", "name"].includes(k)) throw new Error(`${localFile}: unknown key ${k}`);
+    opt[k] ??= v;
+  }
+  if (!opt.json && !opt.local && !(opt.ssh && opt.db)) {
+    console.error("give --config <awm.config.json>, --local <db>, --ssh <user@host> --db <path>, or --json <file> (or put defaults in local.json)");
+    process.exit(2);
+  }
+  opt.prefix ??= "";
+  opt.name ??= "awm";
 }
 opt.out ??= join(here, "..", `${opt.name.replace(/[^\w.-]+/g, "-")}-replies.html`);
 

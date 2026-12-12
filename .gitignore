@@ -3,3 +3,4 @@
 node_modules/
 /awm.config.json
 /reports/*.html
+/reports/reply-times/local.json

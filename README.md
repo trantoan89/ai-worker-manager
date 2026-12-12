@@ -103,7 +103,7 @@ On the computer that connects, here the PC:
 "machine": "pc",
 "peers": {
   "desktop": {
-    "ssh": "ntt@192.168.1.21",
+    "ssh": "me@192.168.1.50",
     "identity": "C:/Users/me/.ssh/awm_relay",
     "awmDir": "/data/ai_worker_manager",
     "config": "/data/proj/awm.config.json",
@@ -156,14 +156,15 @@ AWM_CONFIG=examples/smoke/awm.config.json bin/awm start
 A page of how long workers take to answer each other. Run this from the repo root:
 
 ```sh
-node reports/reply-times/build.mjs --config D:/Projects/cinecast.vn/awm.config.json
-node reports/reply-times/build.mjs
+node reports/reply-times/build.mjs --config ../myproject/awm.config.json
+node reports/reply-times/build.mjs --ssh user@host --db /srv/team/.awm/awm.db --name team
 ```
 
-- **With `--config`**, it reads that config's DB (`<dataDir>/awm.db`) on this machine and keeps only the config's workers, in config order. The team name is the config's folder name, and the page is written to `reports/<name>-replies.html` (here `reports/cinecast.vn-replies.html`).
-- **Without `--config`**, it reads the heron DB over ssh and overwrites `reports/heron-replies.html`.
+- **With `--config`**, it reads that config's DB (`<dataDir>/awm.db`) on this machine and keeps only the config's workers, in config order. The team name is the config's folder name, and the page is written to `reports/<name>-replies.html` (here `reports/myproject-replies.html`).
+- **With `--ssh` and `--db`**, it reads a DB on another machine; `--prefix` keeps only workers whose names start with it.
+- **With no options**, it takes them from `reports/reply-times/local.json`, a gitignored file for this machine's defaults (keys `ssh`, `key`, `db`, `prefix`, `name`).
 
-Either way it only reads the DB, so the daemon can keep running. It needs nothing installed on either machine.
+The pages are gitignored, since they quote the workers' messages. It only reads the DB, so the daemon can keep running. It needs nothing installed on either machine.
 
 The scripts are in `reports/reply-times/`:
 - **`build.mjs`** is the one you run. It pipes `export.js` to `node` (over ssh, or locally for `--config` and `--local`) and fills the template. The options are listed at the top of the file:
@@ -172,5 +173,5 @@ The scripts are in `reports/reply-times/`:
   - `--save-json <file>` keeps the exported data.
   - `--local <db>` reads a DB on this machine.
   - `--prefix`, `--name` and `--out` let you use it for another team.
-- **`export.js`** does the analysis: it matches each message to its answer and splits the time. You can also run it alone on the box: `node --no-warnings - <awm.db> heron- < export.js` (add `--workers a,b,c` to name the workers instead of a prefix). It works with older DBs too, timing turns from the events log when `usage` has no start times.
-- **`template.html`** is the page without data. It has no heron-specific text left; the team name and worker list come from the data.
+- **`export.js`** does the analysis: it matches each message to its answer and splits the time. You can also run it alone on the box: `node --no-warnings - <awm.db> team- < export.js` (add `--workers a,b,c` to name the workers instead of a prefix). It works with older DBs too, timing turns from the events log when `usage` has no start times.
+- **`template.html`** is the page without data. It has no team-specific text; the team name and worker list come from the data.

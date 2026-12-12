@@ -1,6 +1,6 @@
 // Reply-time export: reads an awm DB (read-only) and prints JSON for template.html.
 // Usage: node --no-warnings export.js <awm.db> [<worker-prefix>] [--workers a,b,c]
-//   e.g. node --no-warnings export.js /data/vsee_repo/.awm-heron/awm.db heron-
+//   e.g. node --no-warnings - /srv/team/.awm/awm.db team- < export.js
 //   --workers keeps only these workers, in this order (build.mjs --config passes the config's list).
 // Needs node:sqlite (Node 22.13+). build.mjs pipes this file to `node -` over ssh.
 //
