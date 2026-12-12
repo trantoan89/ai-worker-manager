@@ -153,19 +153,24 @@ AWM_CONFIG=examples/smoke/awm.config.json bin/awm start
 
 ## Analysis
 
-Run this from the repo root:
+A page of how long workers take to answer each other. Run this from the repo root:
 
 ```sh
+node reports/reply-times/build.mjs --config D:/Projects/cinecast.vn/awm.config.json
 node reports/reply-times/build.mjs
 ```
 
-It reads the heron DB over ssh, without changing anything there, and overwrites `reports/heron-replies.html`. It needs nothing installed on either machine.
+- **With `--config`**, it reads that config's DB (`<dataDir>/awm.db`) on this machine and keeps only the config's workers, in config order. The team name is the config's folder name, and the page is written to `reports/<name>-replies.html` (here `reports/cinecast.vn-replies.html`).
+- **Without `--config`**, it reads the heron DB over ssh and overwrites `reports/heron-replies.html`.
+
+Either way it only reads the DB, so the daemon can keep running. It needs nothing installed on either machine.
 
 The scripts are in `reports/reply-times/`:
-- **`build.mjs`** is the one you run. It sends `export.js` over ssh to the Linux box, runs it with `node` against `/data/vsee_repo/.awm-heron/awm.db`, and fills the template. The options are listed at the top of the file:
+- **`build.mjs`** is the one you run. It pipes `export.js` to `node` (over ssh, or locally for `--config` and `--local`) and fills the template. The options are listed at the top of the file:
+  - `--config <file>` reads a local awm config's DB and workers; `--name` and `--out` still override its defaults.
   - `--json <file>` rebuilds from a saved export.
   - `--save-json <file>` keeps the exported data.
   - `--local <db>` reads a DB on this machine.
   - `--prefix`, `--name` and `--out` let you use it for another team.
-- **`export.js`** does the analysis: it matches each message to its answer and splits the time. You can also run it alone on the box: `node --no-warnings export.js <awm.db> heron-`.
+- **`export.js`** does the analysis: it matches each message to its answer and splits the time. You can also run it alone on the box: `node --no-warnings - <awm.db> heron- < export.js` (add `--workers a,b,c` to name the workers instead of a prefix). It works with older DBs too, timing turns from the events log when `usage` has no start times.
 - **`template.html`** is the page without data. It has no heron-specific text left; the team name and worker list come from the data.

@@ -1,0 +1,415 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__TITLE__ Reply Times</title>
+<style>
+.viz-root {
+  color-scheme: light;
+  --page: #f9f9f9;
+  --surface-1: #ffffff;
+  --text-primary: #191919;
+  --text-secondary: #666666;
+  --grid: #e7e7e7;
+  --axis: #c2c2c2;
+  --border: rgba(11,11,11,0.10);
+  --series-1: #257de0;
+  --series-2: #f47230;
+  --series-3: #00b894;
+  --series-4: #f2a600;
+  --on-series: #ffffff;
+  --on-series-4: #0b0b0b;
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) .viz-root {
+    color-scheme: dark;
+    --page: #0b0b0b;
+    --surface-1: #191919;
+    --text-primary: #efefef;
+    --text-secondary: #9c9c9c;
+    --grid: #303030;
+    --axis: #474747;
+    --border: rgba(255,255,255,0.10);
+    --series-1: #338ced;
+    --series-2: #e76624;
+    --series-3: #00a888;
+    --series-4: #d28e05;
+    --on-series-4: #ffffff;
+  }
+}
+:root[data-theme="dark"] .viz-root {
+  color-scheme: dark;
+  --page: #0b0b0b;
+  --surface-1: #191919;
+  --text-primary: #efefef;
+  --text-secondary: #9c9c9c;
+  --grid: #303030;
+  --axis: #474747;
+  --border: rgba(255,255,255,0.10);
+  --series-1: #338ced;
+  --series-2: #e76624;
+  --series-3: #00a888;
+  --series-4: #d28e05;
+  --on-series-4: #ffffff;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body.viz-root { background: var(--page); color: var(--text-primary); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 920px; margin: 0 auto; padding: 24px 16px 48px; }
+h1 { font-size: 22px; margin: 0 0 4px; }
+h2 { font-size: 16px; margin: 0 0 2px; }
+.sub { color: var(--text-secondary); margin: 0 0 16px; }
+.card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; padding: 16px; margin: 0 0 16px; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin: 0 0 16px; }
+.tile { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; }
+.tile .label { color: var(--text-secondary); font-size: 13px; }
+.tile .value { font-size: 28px; font-weight: 600; line-height: 1.2; }
+.tile .value small { font-size: 14px; font-weight: 400; color: var(--text-secondary); }
+.tile .note { color: var(--text-secondary); font-size: 12px; }
+svg { display: block; width: 100%; height: auto; overflow: visible; }
+svg text { font-family: inherit; }
+.tick { fill: var(--text-secondary); font-size: 11px; font-variant-numeric: tabular-nums; }
+.rowlabel { fill: var(--text-primary); font-size: 12px; font-weight: 600; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 8px 0 4px; color: var(--text-secondary); font-size: 13px; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.legend i { width: 12px; height: 12px; border-radius: 3px; display: inline-block; }
+.hit { fill: transparent; cursor: default; outline: none; }
+.mark.on { filter: brightness(1.15); stroke: var(--text-primary); stroke-width: 1.5px; }
+#tip { position: fixed; pointer-events: none; z-index: 10; max-width: 320px; background: var(--surface-1); color: var(--text-primary);
+  border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 12px; box-shadow: 0 4px 16px rgba(0,0,0,.18); display: none; }
+#tip .v { font-size: 15px; font-weight: 600; }
+#tip .k { color: var(--text-secondary); }
+#tip .row { display: flex; align-items: center; gap: 6px; }
+#tip .row b { font-weight: 600; min-width: 42px; text-align: right; font-variant-numeric: tabular-nums; }
+#tip .key { width: 10px; height: 2px; display: inline-block; }
+#tip .ex { color: var(--text-secondary); margin-top: 4px; }
+details summary { cursor: pointer; font-weight: 600; }
+.tablewrap { overflow-x: auto; margin-top: 8px; }
+table { border-collapse: collapse; font-size: 12px; width: 100%; }
+th, td { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+td.ex { white-space: normal; min-width: 260px; color: var(--text-secondary); }
+ul.notes { color: var(--text-secondary); margin: 8px 0 0; padding-left: 18px; }
+.switch { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 4px 0 16px; }
+.switch .lbl { color: var(--text-secondary); margin-right: 4px; }
+.switch button { font: inherit; color: var(--text-primary); background: var(--surface-1); border: 1px solid var(--border); border-radius: 999px; padding: 5px 14px; cursor: pointer; }
+.switch button[aria-pressed="true"] { border-color: var(--text-primary); font-weight: 600; }
+.switch button:focus-visible { outline: 2px solid var(--series-1); outline-offset: 2px; }
+.matrix { border-collapse: separate; border-spacing: 0; width: 100%; font-size: 13px; }
+.matrix th { color: var(--text-secondary); font-weight: 500; }
+.matrix td, .matrix th { padding: 8px 10px; border-bottom: 1px solid var(--grid); white-space: normal; vertical-align: top; width: 20%; }
+.matrix td .big { font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.matrix td .small { color: var(--text-secondary); font-size: 12px; }
+.matrix td .bar { height: 4px; border-radius: 2px; background: var(--series-1); margin-top: 4px; }
+.matrix td.none { color: var(--text-secondary); }
+.empty { color: var(--text-secondary); padding: 8px 0; }
+</style>
+</head>
+<body class="viz-root">
+<main>
+  <h1>How long __TEAM__ workers take to answer each other</h1>
+  <p class="sub" id="period"></p>
+
+  <section class="card">
+    <h2>Average reply time, by who asked and who answered</h2>
+    <p class="sub">Minutes from a message to the answer. Below: median, and how many of the messages got an answer (many messages are answers themselves, e.g. QA's results).</p>
+    <div class="tablewrap"><table class="matrix" id="matrix"></table></div>
+  </section>
+
+  <div class="switch" id="switch" role="group" aria-label="Who asked"><span class="lbl">Who asked:</span></div>
+
+  <div class="tiles" id="tiles"></div>
+
+  <section class="card">
+    <h2>Reply time per message</h2>
+    <p class="sub" id="stripSub"></p>
+    <svg id="strip" role="img" aria-label="Reply time per message, by answering worker"></svg>
+  </section>
+
+  <section class="card">
+    <h2>Where the time goes</h2>
+    <p class="sub">Average minutes per reply, split into its parts.</p>
+    <div class="legend" id="legend1"></div>
+    <svg id="split" role="img" aria-label="Average reply time split into its parts, by answering worker"></svg>
+  </section>
+
+  <section class="card">
+    <h2>Every reply, split the same way</h2>
+    <p class="sub">Longest first within each worker. Hover a bar for the message.</p>
+    <div class="legend" id="legend2"></div>
+    <svg id="each" role="img" aria-label="Each reply split into its parts"></svg>
+  </section>
+
+  <section class="card">
+    <details>
+      <summary id="tableSummary">Table: all messages</summary>
+      <div class="tablewrap"><table id="table"></table></div>
+    </details>
+    <ul class="notes">
+      <li>A reply is the answering worker's first message back to the asker that answers the message (<code>reply_to</code>) or continues its thread. Messages with no such answer are in the table but not in the charts. Messages a worker sent to itself are left out.</li>
+      <li><b>Waiting for a slot</b>: from the message to its delivery (at most 2 sessions open at once). <b>Worker's own turns</b>: the answering worker had a turn running. <b>Its jobs running</b>: an <code>awm job</code> of that worker ran while it had no turn. <b>Waiting on others</b>: everything else: waiting for another worker it asked in between (the tooltip lists whom), or the answer only came in a later turn started by other mail.</li>
+      <li>Turn times come from the <code>usage</code> table, and for turns with no start time recorded (older awm versions) from the deliver / turn-done events.</li>
+    </ul>
+  </section>
+</main>
+<div id="tip" role="status"></div>
+
+<script id="data" type="application/json">__DATA__</script>
+<script>
+(() => {
+  const D = JSON.parse(document.getElementById("data").textContent);
+  D.rows = D.rows.filter((r) => r.from !== r.worker);
+  const NS = "http://www.w3.org/2000/svg";
+  const TEAM = D.team;
+  const PARTS = [
+    { key: "waitMin", name: "Waiting for a slot", color: "var(--series-1)", ink: "var(--on-series)" },
+    { key: "ownMin", name: "Worker's own turns", color: "var(--series-2)", ink: "var(--on-series)" },
+    { key: "jobMin", name: "Its jobs running", color: "var(--series-3)", ink: "var(--on-series)" },
+    { key: "otherMin", name: "Waiting on others", color: "var(--series-4)", ink: "var(--on-series-4)" },
+  ];
+  const repliedAll = D.rows.filter((r) => r.replied).map((r) => ({ ...r, total: (r.reply - r.sent) / 60000 }));
+  const avg = (xs) => xs.reduce((a, b) => a + b, 0) / xs.length;
+  const median = (xs) => { const s = [...xs].sort((a, b) => a - b); const m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
+  const fmtMin = (m) => (m >= 60 ? `${Math.floor(m / 60)} h ${Math.round(m % 60)} min` : `${m < 10 ? m.toFixed(1) : Math.round(m)} min`);
+  const fmtTime = (t) => new Date(t).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  const short = (w) => (D.prefix && w.startsWith(D.prefix) ? w.slice(D.prefix.length) : w);
+  const h = (tag, cls, txt) => { const n = document.createElement(tag); if (cls) n.className = cls; if (txt !== undefined) n.textContent = txt; return n; };
+  const el = (tag, attrs = {}, parent) => {
+    const n = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+    if (parent) parent.appendChild(n);
+    return n;
+  };
+  const text = (parent, x, y, s, cls, anchor = "start", extra = {}) => {
+    const t = el("text", { x, y, class: cls, "text-anchor": anchor, ...extra }, parent);
+    t.textContent = s;
+    return t;
+  };
+
+  document.getElementById("period").textContent =
+    `__TEAM__ team, ${fmtTime(D.from)} to ${fmtTime(D.to)} (local time). ${repliedAll.length} of ${D.rows.length} messages between workers got an answer.`;
+
+  // ---- overview matrix
+  {
+    const t = document.getElementById("matrix");
+    const head = h("tr"); head.append(h("th", "", "asked by ↓ · answered by →"));
+    TEAM.forEach((w) => head.append(h("th", "", short(w))));
+    t.append(head);
+    const maxAvg = Math.max(...TEAM.flatMap((a) => TEAM.map((b) => { const xs = repliedAll.filter((r) => r.from === a && r.worker === b); return xs.length ? avg(xs.map((r) => r.total)) : 0; })));
+    for (const a of TEAM) {
+      const tr = h("tr"); tr.append(h("th", "", short(a)));
+      for (const b of TEAM) {
+        const sent = D.rows.filter((r) => r.from === a && r.worker === b);
+        const xs = repliedAll.filter((r) => r.from === a && r.worker === b).map((r) => r.total);
+        const td = h("td");
+        if (a === b || !sent.length) { td.className = "none"; td.textContent = "–"; }
+        else if (!xs.length) { td.className = "none"; td.textContent = `no answers (0 of ${sent.length})`; }
+        else {
+          const v = avg(xs);
+          td.append(h("div", "big", fmtMin(v)), h("div", "small", `med ${fmtMin(median(xs))} · ${xs.length} of ${sent.length} answered`));
+          const bar = h("div", "bar"); bar.style.width = `${Math.max(3, (v / maxAvg) * 100)}%`; td.append(bar);
+        }
+        tr.append(td);
+      }
+      t.append(tr);
+    }
+  }
+
+  // ---- legends
+  for (const id of ["legend1", "legend2"]) {
+    const lg = document.getElementById(id);
+    for (const p of PARTS) { const s = h("span"); const i = h("i"); i.style.background = p.color; s.append(i, document.createTextNode(p.name)); lg.append(s); }
+  }
+
+  // ---- tooltip
+  const tip = document.getElementById("tip");
+  let lit = null;
+  const showTip = (ev, r, marks) => {
+    tip.replaceChildren(h("div", "v", fmtMin(r.total)), h("div", "k", r.sent ? `${short(r.worker)} answering ${short(r.from)} · sent ${fmtTime(r.sent)}` : `${short(r.worker)} · ${r.excerpt}`));
+    for (const p of PARTS) {
+      const row = h("div", "row"); const key = h("i", "key"); key.style.background = p.color;
+      row.append(key, h("b", "", fmtMin(r[p.key])), h("span", "k", p.name)); tip.append(row);
+    }
+    const asked = Object.entries(r.asked || {});
+    if (asked.length) tip.append(h("div", "k", `In between it messaged: ${asked.map(([w, n]) => `${short(w)} ×${n}`).join(", ")}`));
+    if (r.sent) tip.append(h("div", "ex", `“${r.excerpt}…”`));
+    tip.style.display = "block";
+    const pt = ev.type !== "focus" ? { x: ev.clientX, y: ev.clientY } : (() => { const b = ev.target.getBoundingClientRect(); return { x: b.left + 20, y: b.top }; })();
+    const w = tip.offsetWidth, hh = tip.offsetHeight;
+    tip.style.left = `${Math.max(8, Math.min(window.innerWidth - w - 8, pt.x + 14))}px`;
+    tip.style.top = `${pt.y + hh + 24 > window.innerHeight ? pt.y - hh - 12 : pt.y + 14}px`;
+    if (lit) lit.forEach((m) => m.classList.remove("on"));
+    lit = marks; lit.forEach((m) => m.classList.add("on"));
+  };
+  const hideTip = () => { tip.style.display = "none"; if (lit) lit.forEach((m) => m.classList.remove("on")); lit = null; };
+  const bindTip = (hit, r, marks) => {
+    hit.setAttribute("tabindex", "0");
+    hit.addEventListener("pointermove", (e) => showTip(e, r, marks));
+    hit.addEventListener("focus", (e) => showTip(e, r, marks));
+    hit.addEventListener("pointerleave", hideTip);
+    hit.addEventListener("blur", hideTip);
+  };
+
+  // Stacked horizontal bar: 2px surface gaps between segments, 4px rounded outer end.
+  const stack = (svg, r, y, hgt, x0, scale, labels) => {
+    const marks = [];
+    const segs = PARTS.map((p) => ({ p, v: r[p.key] })).filter((s) => s.v > 0);
+    let cx = x0;
+    segs.forEach((s, k) => {
+      const w = s.v * scale; const last = k === segs.length - 1;
+      const ww = Math.max(0.5, w - (last ? 0 : 2));
+      const rad = Math.min(4, ww, hgt / 2);
+      const d = last
+        ? `M${cx},${y} h${ww - rad} a${rad},${rad} 0 0 1 ${rad},${rad} v${hgt - 2 * rad} a${rad},${rad} 0 0 1 -${rad},${rad} h-${ww - rad} z`
+        : `M${cx},${y} h${ww} v${hgt} h-${ww} z`;
+      marks.push(el("path", { d, fill: s.p.color, class: "mark" }, svg));
+      if (labels && w > 40) text(svg, cx + ww / 2, y + hgt / 2 + 4, s.v.toFixed(1), "tick", "middle", { style: `fill:${s.p.ink}` });
+      cx += w;
+    });
+    return { marks, end: cx };
+  };
+  const niceMax = (v, step) => Math.max(step, Math.ceil(v / step) * step);
+
+  // ---- per-asker view
+  const render = (asker) => {
+    const rows = D.rows.filter((r) => r.from === asker);
+    const replied = repliedAll.filter((r) => r.from === asker);
+    const responders = TEAM.filter((w) => replied.some((r) => r.worker === w));
+    const byW = (w) => replied.filter((r) => r.worker === w);
+    const all = replied.map((r) => r.total);
+    for (const id of ["tiles", "strip", "split", "each", "table"]) document.getElementById(id).replaceChildren();
+    document.getElementById("stripSub").textContent = `One dot per message from ${short(asker)} that got an answer. Solid line: median; dashed line: average.`;
+    document.getElementById("tableSummary").textContent = `Table: all ${rows.length} messages from ${short(asker)}`;
+
+    const tiles = document.getElementById("tiles");
+    const tile = (label, value, unit, note) => {
+      const d = h("div", "tile"); const v = h("div", "value", value); v.append(h("small", "", ` ${unit}`));
+      d.append(h("div", "label", label), v, h("div", "note", note)); tiles.append(d);
+    };
+    if (!all.length) {
+      tile(`answers to ${short(asker)}`, 0, `of ${rows.length}`, "nothing to plot");
+      for (const id of ["strip", "split", "each"]) { const s = document.getElementById(id); s.setAttribute("viewBox", "0 0 880 30"); text(s, 0, 20, `No answers to ${short(asker)} in this period.`, "tick"); }
+    } else {
+      tile(`answers to ${short(asker)}, average`, Math.round(avg(all)), "min", `median ${fmtMin(median(all))}, ${all.length} of ${rows.length} messages answered`);
+      for (const w of responders.slice(0, 3)) {
+        const xs = byW(w).map((r) => r.total);
+        tile(`${short(w)}, average`, xs.length > 1 && avg(xs) >= 1 ? Math.round(avg(xs)) : avg(xs).toFixed(1), "min", `median ${fmtMin(median(xs))}, ${xs.length} answer${xs.length === 1 ? "" : "s"}`);
+      }
+
+      // strip plot
+      {
+        const svg = document.getElementById("strip");
+        const W = 880, L = 160, R = 16, top = 8, rowH = 64, H = top + responders.length * rowH + 28;
+        svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+        const maxX = niceMax(Math.max(...all), 30), step = maxX > 120 ? 30 : maxX > 60 ? 15 : 10;
+        const x = (m) => L + (m / maxX) * (W - L - R);
+        for (let t = 0; t <= maxX; t += step) {
+          el("line", { x1: x(t), x2: x(t), y1: top, y2: top + responders.length * rowH, stroke: "var(--grid)" }, svg);
+          text(svg, x(t), top + responders.length * rowH + 16, t === 0 ? "0" : `${t} min`, "tick", "middle");
+        }
+        responders.forEach((w, i) => {
+          const xs = byW(w), cy = top + i * rowH + rowH / 2;
+          el("line", { x1: L, x2: W - R, y1: top + (i + 1) * rowH, y2: top + (i + 1) * rowH, stroke: "var(--grid)" }, svg);
+          text(svg, 0, cy + 4, short(w), "rowlabel");
+          const ts = xs.map((r) => r.total), md = median(ts), av = avg(ts);
+          text(svg, 0, cy + 20, xs.length > 1 ? `med ${fmtMin(md)} · avg ${fmtMin(av)}` : fmtMin(md), "tick");
+          xs.forEach((r, j) => {
+            const cy2 = cy + ((((j * 7919) % 13) / 12) - 0.5) * (rowH - 26);
+            const dot = el("circle", { cx: x(r.total), cy: cy2, r: 4.5, fill: "var(--series-1)", stroke: "var(--surface-1)", "stroke-width": 2, class: "mark" }, svg);
+            bindTip(el("circle", { cx: x(r.total), cy: cy2, r: 12, class: "hit" }, svg), r, [dot]);
+          });
+          const y1 = top + i * rowH + 8, y2 = top + (i + 1) * rowH - 8;
+          el("line", { x1: x(md), x2: x(md), y1, y2, stroke: "var(--text-primary)", "stroke-width": 2 }, svg);
+          if (xs.length > 1) el("line", { x1: x(av), x2: x(av), y1, y2, stroke: "var(--text-primary)", "stroke-width": 1.5, "stroke-dasharray": "4 3" }, svg);
+        });
+      }
+
+      // average split
+      {
+        const svg = document.getElementById("split");
+        const W = 880, L = 120, R = 80, top = 8, barH = 26, gap = 18;
+        const H = top + responders.length * (barH + gap) + 18;
+        svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+        const avgs = responders.map((w) => { const xs = byW(w); const o = { worker: w, from: asker, n: xs.length, excerpt: `average of ${xs.length} answer${xs.length === 1 ? "" : "s"}` }; for (const p of PARTS) o[p.key] = avg(xs.map((r) => r[p.key])); o.total = avg(xs.map((r) => r.total)); return o; });
+        const maxX = niceMax(Math.max(...avgs.map((a) => a.total)), 10), step = maxX > 60 ? 20 : maxX > 30 ? 10 : 5;
+        const scale = (W - L - R) / maxX;
+        for (let t = 0; t <= maxX; t += step) {
+          el("line", { x1: L + t * scale, x2: L + t * scale, y1: top - 4, y2: H - 18, stroke: "var(--grid)" }, svg);
+          text(svg, L + t * scale, H - 4, `${t}`, "tick", "middle");
+        }
+        avgs.forEach((a, i) => {
+          const y = top + i * (barH + gap);
+          text(svg, 0, y + barH / 2 + 4, short(a.worker), "rowlabel");
+          const { marks, end } = stack(svg, a, y, barH, L, scale, true);
+          text(svg, end + 6, y + barH / 2 + 4, fmtMin(a.total), "tick");
+          bindTip(el("rect", { x: L, y: y - 4, width: Math.max(24, end - L), height: barH + 8, class: "hit" }, svg), a, marks);
+        });
+      }
+
+      // every reply
+      {
+        const svg = document.getElementById("each");
+        const W = 880, L = 150, R = 80, barH = 9, gap = 4, groupGap = 22, top = 4;
+        const groups = responders.map((w) => ({ w, rs: byW(w).sort((a, b) => b.total - a.total) }));
+        const H = top + replied.length * (barH + gap) + groups.length * groupGap + 24;
+        svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+        const maxX = niceMax(Math.max(...all), 30), step = maxX > 120 ? 30 : maxX > 60 ? 15 : 10;
+        const scale = (W - L - R) / maxX;
+        for (let t = 0; t <= maxX; t += step) {
+          el("line", { x1: L + t * scale, x2: L + t * scale, y1: top, y2: H - 18, stroke: "var(--grid)" }, svg);
+          text(svg, L + t * scale, H - 4, t === 0 ? "0" : `${t} min`, "tick", "middle");
+        }
+        const longMark = maxX / 3;
+        let y = top;
+        for (const g of groups) {
+          text(svg, 0, y + 12, `${short(g.w)} (${g.rs.length})`, "rowlabel");
+          y += groupGap - 4;
+          for (const r of g.rs) {
+            text(svg, L - 8, y + barH - 1, fmtTime(r.sent), "tick", "end", { style: "font-size:10px" });
+            const { marks, end } = stack(svg, r, y, barH, L, scale, false);
+            if (r.total >= longMark) text(svg, end + 6, y + barH - 1, fmtMin(r.total), "tick", "start", { style: "font-size:10px" });
+            bindTip(el("rect", { x: 0, y: y - gap / 2, width: W, height: barH + gap, class: "hit" }, svg), r, marks);
+            y += barH + gap;
+          }
+          y += 4;
+        }
+      }
+    }
+
+    // table
+    {
+      const t = document.getElementById("table");
+      const head = ["Sent", "To", "Reply", "Wait for slot", "Own turns", "Jobs", "Waiting on others", "Messaged in between", "Matched by", "Message"];
+      const tr = h("tr");
+      head.forEach((x, i) => tr.append(h("th", i >= 2 && i <= 6 ? "num" : "", x)));
+      t.append(tr);
+      const fmt = (v) => (v === undefined ? "–" : v.toFixed(1));
+      for (const r of [...rows].sort((a, b) => a.sent - b.sent)) {
+        const row = h("tr");
+        const asked = Object.entries(r.asked || {}).map(([w, n]) => `${short(w)} ×${n}`).join(", ");
+        const cells = [fmtTime(r.sent), short(r.worker), r.replied ? fmt((r.reply - r.sent) / 60000) : "no answer", fmt(r.waitMin), fmt(r.ownMin), fmt(r.jobMin), fmt(r.otherMin), r.replied ? asked || "–" : "–", r.replied ? r.how : "–", r.excerpt];
+        cells.forEach((c, i) => row.append(h("td", i >= 2 && i <= 6 ? "num" : i === 9 ? "ex" : "", c)));
+        t.append(row);
+      }
+    }
+  };
+
+  // ---- asker switch (one row above the charts it scopes)
+  const sw = document.getElementById("switch");
+  const askers = TEAM.filter((w) => D.rows.some((r) => r.from === w));
+  let current = askers[0];
+  try { const saved = localStorage.getItem("__TEAM__-replies-asker"); if (saved && askers.includes(saved)) current = saved; } catch {}
+  const buttons = askers.map((w) => {
+    const b = h("button", "", `${short(w)} (${D.rows.filter((r) => r.from === w).length})`);
+    b.type = "button";
+    b.addEventListener("click", () => { current = w; try { localStorage.setItem("__TEAM__-replies-asker", w); } catch {} update(); });
+    sw.append(b);
+    return [w, b];
+  });
+  const update = () => { buttons.forEach(([w, b]) => b.setAttribute("aria-pressed", String(w === current))); hideTip(); render(current); };
+  update();
+})();
+</script>
+</body>
+</html>

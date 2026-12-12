@@ -2,3 +2,4 @@
 .awm/
 node_modules/
 /awm.config.json
+/reports/*.html
