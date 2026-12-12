@@ -7,6 +7,7 @@ import type { ScriptOptions } from "../src/power.ts";
 import type { Config } from "../src/config.ts";
 import { promptHash } from "../src/prompt.ts";
 import { stateLabel } from "../src/format.ts";
+import { notifyDir, READ_DIR } from "../src/notify.ts";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -736,6 +737,23 @@ describe("human notifications", () => {
     await h.until(() => h.logs.some((l) => l.includes("notify failed - no toast for you")), "failure logged");
     const b = h.send("bob", "still alive?");
     await h.until(() => h.msg(b).status === "done", "later delivery works");
+  });
+
+  test("a message opened from its toast leaves the inbox; the others stay", async () => {
+    h = new Harness();
+    h.behaviors.set("alice", (s) => s.turn({ during: () => (s.sendMessage("human", "first"), s.sendMessage("human", "second")) }));
+    h.start();
+    h.send("alice", "go");
+    await h.until(() => h.notifications.length === 2, "notified");
+    const [opened, unopened] = h.notifications.map((n) => n.id!);
+    // What the toast's click handler leaves behind (src/notify.ts OPEN_HANDLER).
+    const reads = path.join(notifyDir(h.cfg), READ_DIR);
+    fs.mkdirSync(reads, { recursive: true });
+    fs.writeFileSync(path.join(reads, opened), "");
+    await h.until(() => h.msg(opened).status === "done", "marked read");
+    assert.equal(h.msg(unopened).status, "queued", "not clicked: still in awm inbox");
+    assert.deepEqual(fs.readdirSync(reads), [], "the mark is used up");
+    assert.equal(h.events("read-from-toast").length, 1);
   });
 });
 

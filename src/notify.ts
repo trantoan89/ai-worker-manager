@@ -8,12 +8,18 @@
  * MAX_RUNNING processes run at once; the rest are folded into a summary toast.
  * Windows shows only about four lines of a toast body, so with a `dir` the full
  * message is also written to <dir>/<id>.txt and clicking the toast opens it.
- * Other platforms: no-op. A notifier never throws and never blocks the caller.
+ * The click goes through a per-dir URI scheme (registerOpenHandler) whose
+ * handler also leaves a read mark, and applyToastReads then takes the message
+ * out of the human's inbox.
+ * Other platforms: no-op. A notifier never throws and never blocks the caller
+ * (except once, for the few reg.exe calls that register the handler).
  */
-import { spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from "node:child_process";
+import { createHash } from "node:crypto";
+import { execFileSync, spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import type { Store } from "./store.ts";
 
 /** `id` (the message id) names the full-text file; without it the toast is not clickable. */
 export type Notifier = (from: string, body: string, id?: string) => void;
@@ -21,7 +27,7 @@ export type SpawnFn = (command: string, args: string[], options: SpawnOptions) =
 
 export const TITLE_ENV = "AWM_NOTIFY_TITLE";
 export const BODY_ENV = "AWM_NOTIFY_BODY";
-/** file: URI opened by a click on the toast or its button; empty = not clickable. */
+/** URI opened by a click on the toast or its button (the open handler's, else file:); empty = not clickable. */
 export const LAUNCH_ENV = "AWM_NOTIFY_LAUNCH";
 /** Label of the toast's button; empty = no button. */
 export const ACTION_ENV = "AWM_NOTIFY_ACTION";
@@ -112,13 +118,18 @@ function powershellPath(): string {
  */
 export const MAX_RUNNING = 2;
 
+/** Name (without .txt) of a message's full-text file, and of its read mark; it never leaves the dir. */
+export function messageFileStem(id: string): string {
+  return id.replace(/[^A-Za-z0-9_-]/g, "_");
+}
+
 /**
  * Writes the full message to <dir>/<id>.txt (UTF-8 with BOM, so any editor
  * reads it right) and keeps the newest KEEP_FILES files. Returns its file: URI.
  */
 export function writeFullText(dir: string, id: string, from: string, body: string, time = new Date()): string {
   fs.mkdirSync(dir, { recursive: true });
-  const file = path.join(dir, `${id.replace(/[^A-Za-z0-9_-]/g, "_")}.txt`);
+  const file = path.join(dir, `${messageFileStem(id)}.txt`);
   const header = `From: ${from}\r\nTime: ${time.toLocaleString()}\r\nId: ${id}\r\n\r\n`;
   fs.writeFileSync(file, "\uFEFF" + header + body.replace(/\r?\n/g, "\r\n") + "\r\n", "utf8");
   const files = fs.readdirSync(dir).filter((f) => f.endsWith(".txt"));
@@ -131,9 +142,108 @@ export function writeFullText(dir: string, id: string, from: string, body: strin
   return pathToFileURL(file).href;
 }
 
+/** The daemon's notifier dir: full-text files, the open handler and its read marks. */
+export function notifyDir(cfg: { dataDir: string }): string {
+  return path.join(cfg.dataDir, "notify");
+}
+
+/** Script the toast's URI runs (run by wscript.exe, so no console window). */
+export const OPEN_SCRIPT = "open.js";
+/** Subdir of the notifier's dir where the open handler leaves one empty file per message read. */
+export const READ_DIR = "read";
+
+/**
+ * The open handler (JScript, run by wscript.exe //B), written to
+ * <dir>/open.js. Its only input is the URI `<scheme>:<stem>`, which any
+ * program or web page can launch, so it accepts only a bare file stem, opens
+ * <dir>/<stem>.txt if that file exists (in the default editor) and then leaves
+ * the mark <dir>/read/<stem>. It never runs anything else and never writes
+ * outside its dir.
+ */
+export const OPEN_HANDLER = [
+  "// AI Worker Manager: opens a message from its toast and marks it read (DESIGN.md section 11). Rewritten by the daemon.",
+  'var arg = WScript.Arguments.length ? WScript.Arguments(0) : "";',
+  'var stem = arg.replace(/^[A-Za-z][A-Za-z0-9+.\\-]*:/, "").replace(/^\\/+|\\/+$/g, "");',
+  "if (/^[A-Za-z0-9_\\-]{1,100}$/.test(stem)) {",
+  '  var fso = new ActiveXObject("Scripting.FileSystemObject");',
+  "  var dir = fso.GetParentFolderName(WScript.ScriptFullName);",
+  '  var file = dir + "\\\\" + stem + ".txt";',
+  "  if (fso.FileExists(file)) {",
+  '    new ActiveXObject("Shell.Application").ShellExecute(file);',
+  `    var reads = dir + "\\\\${READ_DIR}";`,
+  "    if (!fso.FolderExists(reads)) fso.CreateFolder(reads);",
+  '    fso.CreateTextFile(reads + "\\\\" + stem, true).Close();',
+  "  }",
+  "}",
+  "",
+].join("\r\n");
+
+/**
+ * URI scheme of a notifier dir: one per dir (so two daemons with different
+ * data dirs don't take each other's clicks), stable across restarts.
+ */
+export function openScheme(dir: string): string {
+  const key = path.resolve(dir).toLowerCase();
+  return `awm-${createHash("sha256").update(key).digest("hex").slice(0, 8)}`;
+}
+
+export type RegisterFn = (dir: string) => string;
+
+/**
+ * Writes <dir>/open.js and registers its URI scheme for the current user
+ * (HKCU\Software\Classes, no elevation), overwriting any earlier registration.
+ * Returns the scheme. Throws if a step fails.
+ */
+export function registerOpenHandler(dir: string, run: (args: string[]) => void = regExe): string {
+  fs.mkdirSync(dir, { recursive: true });
+  const script = path.join(path.resolve(dir), OPEN_SCRIPT);
+  fs.writeFileSync(script, OPEN_HANDLER, "utf8");
+  const scheme = openScheme(dir);
+  const root = process.env.SystemRoot ?? process.env.windir ?? "C:\\Windows";
+  const wscript = path.win32.join(root, "System32", "wscript.exe");
+  const key = `HKCU\\Software\\Classes\\${scheme}`;
+  run(["add", key, "/ve", "/d", "URL:AI Worker Manager message", "/f"]);
+  run(["add", key, "/v", "URL Protocol", "/d", "", "/f"]);
+  run(["add", `${key}\\shell\\open\\command`, "/ve", "/d", `"${wscript}" //B //Nologo //E:jscript "${script}" "%1"`, "/f"]);
+  return scheme;
+}
+
+function regExe(args: string[]) {
+  execFileSync("reg.exe", args, { windowsHide: true, stdio: ["ignore", "ignore", "pipe"], timeout: 10_000 });
+}
+
+/**
+ * Takes the read marks the open handler left in <dir>/read: each queued
+ * message for the human whose file stem has a mark is set `done`, as
+ * `awm inbox` would. Marks are removed once applied (also those of messages
+ * already read). Returns the ids set done. Never throws.
+ */
+export function applyToastReads(store: Pick<Store, "queued" | "setStatus">, dir: string): string[] {
+  const reads = path.join(dir, READ_DIR);
+  let marks: string[];
+  try {
+    marks = fs.readdirSync(reads);
+  } catch {
+    return [];
+  }
+  if (!marks.length) return [];
+  try {
+    const marked = new Set(marks);
+    const ids = store
+      .queued("human")
+      .filter((m) => marked.has(messageFileStem(m.id)))
+      .map((m) => m.id);
+    if (ids.length) store.setStatus(ids, "done");
+    for (const f of marks) fs.rmSync(path.join(reads, f), { force: true });
+    return ids;
+  } catch {
+    return [];
+  }
+}
+
 export function createNotifier(
   log: (line: string) => void,
-  opts: { platform?: NodeJS.Platform; spawn?: SpawnFn; timeoutMs?: number; dir?: string } = {},
+  opts: { platform?: NodeJS.Platform; spawn?: SpawnFn; timeoutMs?: number; dir?: string; register?: RegisterFn } = {},
 ): Notifier {
   if ((opts.platform ?? process.platform) !== "win32") return () => {};
   const spawn = opts.spawn ?? nodeSpawn;
@@ -174,15 +284,35 @@ export function createNotifier(
   /** file: URI of the dir (the summary toast opens it), if there is one. */
   const dirUri = () => (opts.dir && fs.existsSync(opts.dir) ? pathToFileURL(opts.dir).href : undefined);
 
-  /** Full-text file for one message; a write failure is logged and the toast is just not clickable. */
+  // The open handler's scheme: registered at the first clickable toast. null:
+  // registration failed (logged once), so toasts open the file without marking it read.
+  let scheme: string | null | undefined;
+  const clickScheme = (dir: string) => {
+    if (scheme !== undefined) return scheme;
+    try {
+      scheme = (opts.register ?? registerOpenHandler)(dir);
+    } catch (e) {
+      scheme = null;
+      fail(`registering the click handler failed, clicks will not mark messages read: ${errText(e)}`);
+    }
+    return scheme;
+  };
+
+  /**
+   * Full-text file for one message, and the URI a click opens; a write failure
+   * is logged and the toast is just not clickable.
+   */
   const saveFull = (from: string, body: string, id?: string) => {
     if (!opts.dir || !id) return undefined;
+    let fileUri: string;
     try {
-      return writeFullText(opts.dir, id, from, body);
+      fileUri = writeFullText(opts.dir, id, from, body);
     } catch (e) {
       fail(`writing the full message failed: ${errText(e)}`);
       return undefined;
     }
+    const s = clickScheme(opts.dir);
+    return s ? `${s}:${messageFileStem(id)}` : fileUri;
   };
 
   /** Takes a slot and starts one toast process; the slot is released exactly once. */

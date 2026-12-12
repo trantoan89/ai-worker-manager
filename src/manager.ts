@@ -16,7 +16,7 @@ import {
 } from "./config.ts";
 import { goalCommand, goalCondition, goalState, isClear, lastGoalRecord, parseGoal, type GoalRecord, type WorkerGoal } from "./goal.ts";
 import { formatBatch, sendGoal, sendMessage } from "./messages.ts";
-import { createNotifier, type Notifier } from "./notify.ts";
+import { applyToastReads, createNotifier, notifyDir, type Notifier } from "./notify.ts";
 import { promptHash, systemPromptAppend } from "./prompt.ts";
 import { WorkerSession, type SessionFactory, type SessionHooks, type SessionLike } from "./session.ts";
 import { notesFileHook } from "./hooks.ts";
@@ -245,7 +245,7 @@ export class Manager {
     this.cfg = cfg;
     this.store = store;
     const merged = { ...DEFAULT_DEPS, ...deps };
-    this.deps = { ...merged, notify: deps.notify ?? createNotifier(merged.log, { dir: path.join(cfg.dataDir, "notify") }) };
+    this.deps = { ...merged, notify: deps.notify ?? createNotifier(merged.log, { dir: notifyDir(cfg) }) };
   }
 
   // ------------------------------------------------------------ lifecycle
@@ -317,6 +317,7 @@ export class Manager {
     if (this.stopping) return this.shutdown();
 
     this.printHumanMessages();
+    this.takeToastReads();
     await this.handleRequests();
     this.relayPeers(now);
     this.sweepJobs(now);
@@ -1802,6 +1803,12 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
         }
       }
     }
+  }
+
+  /** Messages for the human opened from their toast leave the inbox (DESIGN.md §11). */
+  private takeToastReads() {
+    const ids = applyToastReads(this.store, notifyDir(this.cfg));
+    if (ids.length) this.info(null, "read-from-toast", ids.join(", "));
   }
 
   private info(worker: string | null, kind: string, detail: string) {

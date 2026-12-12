@@ -13,12 +13,19 @@ import {
   BODY_MAX_CHARS,
   KEEP_FILES,
   LAUNCH_ENV,
+  OPEN_HANDLER,
+  OPEN_SCRIPT,
+  READ_DIR,
   TITLE_ENV,
+  applyToastReads,
   createNotifier,
+  openScheme,
+  registerOpenHandler,
   toastText,
   writeFullText,
   type SpawnFn,
 } from "../src/notify.ts";
+import type { MessageRow } from "../src/store.ts";
 
 interface Call {
   command: string;
@@ -251,28 +258,57 @@ describe("notifier", () => {
 
   describe("full message file (click to open)", () => {
     const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "awm-notify-"));
+    /** Stands in for the registry: tests never register a real URI scheme. */
+    const fakeRegister = (dirs: string[] = []) => (dir: string) => {
+      dirs.push(dir);
+      return "awm-test";
+    };
 
-    test("the full body goes to <dir>/<id>.txt and the toast opens it", () => {
+    test("the full body goes to <dir>/<id>.txt and the toast opens it through the handler", () => {
       const dir = tmp();
       const calls: Call[] = [];
+      const registered: string[] = [];
       const body = "Trần Quốc Bảo ".repeat(40) + "\nend";
-      createNotifier(() => {}, { platform: "win32", spawn: fakeSpawn(calls), dir })("qa", body, "m123");
+      const notify = createNotifier(() => {}, { platform: "win32", spawn: fakeSpawn(calls), dir, register: fakeRegister(registered) });
+      notify("qa", body, "m123");
       const file = path.join(dir, "m123.txt");
       const text = fs.readFileSync(file, "utf8");
       assert.ok(text.startsWith("﻿From: qa\r\n"), text.slice(0, 40));
       assert.ok(text.includes("Id: m123\r\n\r\n"));
       assert.ok(text.endsWith(body.replace("\n", "\r\n") + "\r\n"), "full body, CRLF");
       const env = calls[0].options.env!;
-      assert.equal(env[LAUNCH_ENV], pathToFileURL(file).href);
+      assert.equal(env[LAUNCH_ENV], "awm-test:m123");
       assert.equal(env[ACTION_ENV], "Open full message");
       assert.ok(Array.from(String(env[BODY_ENV])).length <= BODY_MAX_CHARS, "toast body still cut");
+      notify("qa", "again", "m124");
+      assert.equal(calls[1].options.env?.[LAUNCH_ENV], "awm-test:m124");
+      assert.deepEqual(registered, [dir], "registered once");
+    });
+
+    test("if registering fails, it is logged once and the toast opens the file directly", () => {
+      const dir = tmp();
+      const calls: Call[] = [];
+      const logs: string[] = [];
+      let tries = 0;
+      const register = () => {
+        tries++;
+        throw new Error("reg.exe: access denied");
+      };
+      const notify = createNotifier((l) => logs.push(l), { platform: "win32", spawn: fakeSpawn(calls), dir, register });
+      notify("qa", "hi", "m1");
+      notify("qa", "hi", "m2");
+      assert.equal(calls[0].options.env?.[LAUNCH_ENV], pathToFileURL(path.join(dir, "m1.txt")).href);
+      assert.equal(calls[1].options.env?.[LAUNCH_ENV], pathToFileURL(path.join(dir, "m2.txt")).href);
+      assert.equal(tries, 1);
+      assert.equal(logs.length, 1);
+      assert.match(logs[0], /registering the click handler failed.*access denied/);
     });
 
     test("without a dir or an id the toast is not clickable", () => {
       const dir = tmp();
       const calls: Call[] = [];
       createNotifier(() => {}, { platform: "win32", spawn: fakeSpawn(calls) })("qa", "hi", "m1");
-      createNotifier(() => {}, { platform: "win32", spawn: fakeSpawn(calls), dir })("qa", "hi");
+      createNotifier(() => {}, { platform: "win32", spawn: fakeSpawn(calls), dir, register: fakeRegister() })("qa", "hi");
       for (const c of calls) {
         assert.equal(c.options.env?.[LAUNCH_ENV], "");
         assert.equal(c.options.env?.[ACTION_ENV], "");
@@ -292,7 +328,9 @@ describe("notifier", () => {
       fs.writeFileSync(blocker, "");
       const logs: string[] = [];
       const calls: Call[] = [];
-      createNotifier((l) => logs.push(l), { platform: "win32", spawn: fakeSpawn(calls), dir: blocker })("qa", "hi", "m1");
+      const registered: string[] = [];
+      createNotifier((l) => logs.push(l), { platform: "win32", spawn: fakeSpawn(calls), dir: blocker, register: fakeRegister(registered) })("qa", "hi", "m1");
+      assert.deepEqual(registered, [], "nothing to click, nothing registered");
       assert.equal(calls.length, 1);
       assert.equal(calls[0].options.env?.[LAUNCH_ENV], "");
       assert.equal(logs.length, 1);
@@ -302,12 +340,12 @@ describe("notifier", () => {
     test("pending: a single one keeps its file, a summary opens the folder", () => {
       const dir = tmp();
       const calls: Call[] = [];
-      const notify = createNotifier(() => {}, { platform: "win32", spawn: fakeSpawn(calls), dir });
+      const notify = createNotifier(() => {}, { platform: "win32", spawn: fakeSpawn(calls), dir, register: fakeRegister() });
       notify("alice", "1", "m1");
       notify("bob", "2", "m2");
       notify("coder", "3", "m3");
       calls[0].child.emit("close", 0, null);
-      assert.equal(calls[2].options.env?.[LAUNCH_ENV], pathToFileURL(path.join(dir, "m3.txt")).href);
+      assert.equal(calls[2].options.env?.[LAUNCH_ENV], "awm-test:m3");
       notify("x", "4", "m4");
       notify("y", "5", "m5");
       calls[1].child.emit("close", 0, null);
@@ -327,6 +365,57 @@ describe("notifier", () => {
       const left = fs.readdirSync(dir).sort();
       assert.equal(left.length, KEEP_FILES);
       assert.equal(left[0], "m0005.txt");
+    });
+  });
+
+  describe("click handler and read marks", () => {
+    const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "awm-notify-"));
+
+    test("one scheme per dir, stable, a valid URI scheme", () => {
+      const a = openScheme("C:\\data\\awm\\notify");
+      assert.match(a, /^awm-[0-9a-f]{8}$/);
+      assert.equal(openScheme("c:\\DATA\\awm\\notify"), a, "Windows paths ignore case");
+      assert.notEqual(openScheme("C:\\data\\smoke\\notify"), a);
+    });
+
+    test("registerOpenHandler writes the handler and registers it for the current user", () => {
+      const dir = tmp();
+      const runs: string[][] = [];
+      const scheme = registerOpenHandler(dir, (a) => void runs.push(a));
+      assert.equal(scheme, openScheme(dir));
+      const script = path.join(dir, OPEN_SCRIPT);
+      assert.equal(fs.readFileSync(script, "utf8"), OPEN_HANDLER);
+      const key = `HKCU\\Software\\Classes\\${scheme}`;
+      assert.deepEqual(runs[0], ["add", key, "/ve", "/d", "URL:AI Worker Manager message", "/f"]);
+      assert.deepEqual(runs[1], ["add", key, "/v", "URL Protocol", "/d", "", "/f"]);
+      assert.deepEqual(runs[2].slice(0, 3), ["add", `${key}\\shell\\open\\command`, "/ve"]);
+      assert.match(runs[2][4], /^"[^"]*wscript\.exe" \/\/B \/\/Nologo \/\/E:jscript "([^"]+)" "%1"$/);
+      assert.equal(runs[2][4].match(/jscript "([^"]+)"/)![1], script);
+    });
+
+    test("the handler accepts only a bare file stem and marks only a message it opened", () => {
+      assert.match(OPEN_HANDLER, /\/\^\[A-Za-z0-9_\\-\]\{1,100\}\$\//);
+      assert.ok(OPEN_HANDLER.indexOf("FileExists(file)") < OPEN_HANDLER.indexOf("ShellExecute(file)"));
+      assert.ok(OPEN_HANDLER.indexOf("ShellExecute(file)") < OPEN_HANDLER.indexOf("CreateTextFile"));
+      assert.ok(!/[^\x00-\x7F]/.test(OPEN_HANDLER), "ASCII only: wscript reads it in the ANSI code page");
+    });
+
+    test("applyToastReads sets marked inbox messages done and removes every mark", () => {
+      const dir = tmp();
+      const reads = path.join(dir, READ_DIR);
+      fs.mkdirSync(reads);
+      for (const f of ["m1", "m3", "gone"]) fs.writeFileSync(path.join(reads, f), "");
+      const queued = ["m1", "m2", "m3"].map((id) => ({ id }) as MessageRow);
+      const set: { ids: string[]; status: string }[] = [];
+      const store = {
+        queued: (to: string) => (to === "human" ? queued : []),
+        setStatus: (ids: string[], status: string) => void set.push({ ids, status }),
+      };
+      assert.deepEqual(applyToastReads(store, dir), ["m1", "m3"]);
+      assert.deepEqual(set, [{ ids: ["m1", "m3"], status: "done" }]);
+      assert.deepEqual(fs.readdirSync(reads), []);
+      assert.deepEqual(applyToastReads(store, dir), [], "nothing left");
+      assert.deepEqual(applyToastReads(store, path.join(dir, "none")), [], "no dir: nothing to do");
     });
   });
 });

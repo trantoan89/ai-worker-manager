@@ -17,6 +17,7 @@ import { duration, ktok, paint, stateLabel, tableLines, usd, type Cell, type Sty
 import { COMMANDS, HELP_TOPICS, helpText } from "./help.ts";
 import { runJob, startJob, stopJob } from "./jobs.ts";
 import { Manager } from "./manager.ts";
+import { applyToastReads, notifyDir } from "./notify.ts";
 import { relayRound, remoteCommand, serveRelay, sshTransport } from "./peers.ts";
 import { shutdownCommand, SHUTDOWN_DELAY_SEC } from "./power.ts";
 import { CLEAR_GOAL, parseGoal } from "./goal.ts";
@@ -286,6 +287,7 @@ async function main() {
     }
 
     case "status": {
+      applyToastReads(store, notifyDir(cfg));
       const alive = daemonAlive(store);
       console.log(
         alive
@@ -417,6 +419,7 @@ async function main() {
 
     case "inbox": {
       const { values } = parseArgs({ args, options: { peek: { type: "boolean" } } });
+      applyToastReads(store, notifyDir(cfg));
       const msgs = store.queued("human");
       if (!msgs.length) console.log("no new messages");
       for (const m of msgs) printMessage(m);

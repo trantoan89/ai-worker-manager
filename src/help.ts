@@ -122,6 +122,7 @@ export const COMMANDS: Command[] = [
     usage: "awm inbox [--peek]",
     summary: "Show messages for the human and mark them read",
     args: [["--peek", "Show them without marking them read."]],
+    notes: ["On Windows, a message you opened by clicking its toast is already marked read and not shown here."],
   },
   {
     name: "log",
@@ -398,7 +399,7 @@ const CONFIG_KEYS: [keyof typeof DEFAULTS | "dailyBudgetUsd" | "shutdownScript" 
   ["busyTimeoutSec", "A turn running longer is interrupted and the human told"],
   ["goalTimeoutSec", "The same for a worker with a goal (awm goal), whose turn runs until the goal is met"],
   ["maxRetries", "Delivery attempts per message (and failed starts per worker) before giving up"],
-  ["notify", "Windows toast + beep for each message to the human"],
+  ["notify", "Windows toast + beep for each message to the human; clicking it opens the message and marks it read"],
   ["dailyBudgetUsd", "Stop starting turns once today's spend (all workers) reaches this. Unset = no limit"],
   ["shutdownScript", "Command line run before shutdown-mode powers off. Unset = none"],
   ["shutdownScriptTimeoutSec", "The shutdown script is killed after this many seconds"],
