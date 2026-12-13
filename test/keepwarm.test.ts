@@ -462,7 +462,7 @@ describe("keeping caches warm", () => {
     await h.until(() => h.worker("alice").state === "CLOSED", "closed again");
   });
 
-  test("without a free slot, one worker at a time is opened beyond M to compact, then closed", async () => {
+  test("without a free slot, one worker at a time is opened beyond M to compact, then closed; the next one after it", async () => {
     // Two slots while alice and bob work side by side, so that their horizons end together; then one.
     const { h, proxy } = setup({ maxOpen: 2 }, ["alice", "bob", "carol"]);
     // alice and bob leave 60K (over t1); their compaction takes 100 ms, so the two would overlap.
@@ -487,18 +487,26 @@ describe("keeping caches warm", () => {
       await h.until(() => h.events("keep-warm-end", "alice").length === 1 && h.events("keep-warm-end", "bob").length === 1, "both horizons", 4_000);
       // alice's and bob's own closes, then the extra session's.
       await h.until(() => h.events("close").length === 3, "the extra session closed", 2_000);
-      await sleep(150);
+      // The other one gets the extra session next if its cache still has time left (compactWarmClosed).
+      await sleep(250);
     } finally {
       clearInterval(watch);
     }
 
-    const compacted = ["alice", "bob"].filter((w) => h.events("compact-done", w).length === 1);
-    assert.equal(compacted.length, 1, `one extra session at a time\n${h.logs.join("\n")}`);
-    const w = compacted[0];
-    assert.match(h.events("compact-start", w)[0].detail ?? "", /cache expires in \d+ s, opened beyond M/);
-    assert.equal(h.events("close", w).at(-1)?.detail, "compacted while idle, before the cache expired");
-    assert.equal(h.worker(w).state, "CLOSED");
-    assert.equal(most, 2, "carol plus one extra session");
+    const compacted = ["alice", "bob"]
+      .filter((w) => h.events("compact-done", w).length === 1)
+      .sort((a, b) => h.events("compact-start", a)[0].time - h.events("compact-start", b)[0].time);
+    assert.ok(compacted.length >= 1, h.logs.join("\n"));
+    for (const w of compacted) {
+      assert.match(h.events("compact-start", w)[0].detail ?? "", /cache expires in \d+ s, opened beyond M/);
+      assert.equal(h.events("close", w).at(-1)?.detail, "compacted while idle, before the cache expired");
+      assert.equal(h.worker(w).state, "CLOSED");
+    }
+    if (compacted.length === 2) {
+      const [first, second] = compacted;
+      assert.ok(h.events("compact-start", second)[0].time >= h.events("close", first).at(-1)!.time, "one after the other");
+    }
+    assert.equal(most, 2, `carol plus one extra session at a time\n${h.logs.join("\n")}`);
     assert.equal(h.worker("carol").state, "BUSY", "carol was not disturbed");
     assert.ok(proxy.refreshes.length >= 2);
   });

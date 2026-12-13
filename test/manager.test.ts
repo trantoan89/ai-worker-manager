@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { afterEach, describe, test } from "node:test";
 import { answer, Harness, type ApiError, type Behavior, type FakeSession } from "./harness.ts";
@@ -398,6 +399,57 @@ describe("compaction", () => {
       await h.until(() => h.worker("alice").state === "IDLE", "idle again");
       assert.ok(!s.closed);
       assert.deepEqual(s.stoppedTasks, []);
+    });
+
+    describe("a worker closed by the previous daemon (awm stop, then start)", () => {
+      /** alice as `awm stop` left her: closed idle, `tokens` of context, last API call `agoMs` ago. */
+      const closedBefore = (tokens: number, agoMs: number) => {
+        const sid = randomUUID();
+        h.writeTranscript(sid);
+        h.tokensBySession.set(sid, tokens);
+        h.store.updateWorker("alice", { state: "CLOSED", session_id: sid, context_tokens: tokens, last_api_time: Date.now() - agoMs });
+        return sid;
+      };
+
+      test("over T1 with a warm cache: opened and compacted before the cache expires, then closed", async () => {
+        h = idle();
+        const sid = closedBefore(41_000, 0);
+        const lastApi = h.worker("alice").last_api_time!;
+        h.start();
+        await h.until(() => h.events("compact-done", "alice").length === 1, "compacted");
+        await h.until(() => h.worker("alice").state === "CLOSED", "closed again");
+        const s = h.session("alice");
+        assert.equal(s.options.resume, sid, "the same session, resumed");
+        assert.deepEqual(s.sent, ["/compact"]);
+        // In the last CACHE_MARGIN (300 ms of the 400 ms), not as soon as the daemon starts.
+        assert.ok(h.events("compact-start", "alice")[0].time - lastApi >= 90, "waited for the margin");
+        assert.match(h.events("compact-start", "alice")[0].detail!, /41000 tokens >= T1 \(30000\), idle, cache expires in \d+ s/);
+        assert.equal(h.events("close", "alice")[0].detail, "compacted while idle, before the cache expired");
+        assert.equal(h.worker("alice").context_tokens, 10_000);
+        await sleep(100);
+        assert.equal(h.sessionsOf("alice").length, 1, "not opened again");
+      });
+
+      test("over T2 with a warm cache: compacted right away", async () => {
+        h = idle({ cacheTtlSec: 2, cacheMarginSec: 0.3 });
+        closedBefore(90_000, 0);
+        const lastApi = h.worker("alice").last_api_time!;
+        h.start();
+        await h.until(() => h.events("compact-done", "alice").length === 1, "compacted");
+        assert.ok(h.events("compact-start", "alice")[0].time - lastApi < 1_000, "not in the margin");
+        assert.match(h.events("compact-start", "alice")[0].detail!, /90000 tokens >= T2 \(80000\), idle/);
+        await h.until(() => h.worker("alice").state === "CLOSED", "closed again");
+        assert.equal(h.events("close", "alice")[0].detail, "compacted while idle, over T2");
+      });
+
+      test("over T1 with a cold cache, or under T1: left closed", async () => {
+        h = idle();
+        closedBefore(41_000, 500);
+        h.store.updateWorker("bob", { state: "CLOSED", session_id: randomUUID(), context_tokens: 20_000, last_api_time: Date.now() });
+        h.start();
+        await sleep(500);
+        assert.equal(h.sessions.length, 0, h.logs.join("\n"));
+      });
     });
   });
 

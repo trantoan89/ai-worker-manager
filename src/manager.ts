@@ -378,6 +378,7 @@ export class Manager {
     // (slots is Infinity only when no pause or outage holds them back). Before step 3, so
     // idle compaction sees which caches keep-warm holds.
     this.keepWarm(now, slots === Infinity);
+    if (slots === Infinity) this.compactWarmClosed(now);
 
     // 3. Close idle workers past the cache lifetime. An idle worker at or over T2 is compacted
     //    right away, while its cache is warm; one at or over T1 in the last CACHE_MARGIN before
@@ -1645,7 +1646,8 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
    * It takes a free slot that no closed worker with mail waits for. Without
    * one it is opened anyway, beyond M (`Live.extra`): one such session at a
    * time, not counted in openCount (so it delays no one), and closed right
-   * after the compaction even if mail came meanwhile.
+   * after the compaction even if mail came meanwhile. Also used for a closed
+   * worker still warm that keep-warm does not hold (`compactWarmClosed`).
    */
   private compactClosed(name: string, r: WorkerRow, lastApi: number, at: "T1" | "T2" = "T1"): boolean {
     const { cfg, store } = this;
@@ -1664,6 +1666,31 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
     if (extra) this.live.get(name)!.extra = true;
     void this.compactIdle(name, lastApi, at);
     return true;
+  }
+
+  /**
+   * A closed worker at or over T1 whose cache is still warm, which keep-warm
+   * does not hold: mostly one that `awm stop` closed idle before idle compaction
+   * was due, when the daemon is started again in time (keep-warm's stored
+   * requests do not survive a restart), or one whose refreshes ended without
+   * compacting it. Compacted on that cache as idle compaction would have done
+   * had it stayed open: at T1 in the last cacheMarginSec of
+   * `workers.last_api_time`, at T2 right away (`compactClosed`; DESIGN.md §7).
+   * Only while new API calls may start; not again after a failed idle
+   * compaction until a turn succeeds.
+   */
+  private compactWarmClosed(now: number) {
+    const { cfg, store } = this;
+    for (const w of cfg.workers) {
+      const r = store.worker(w.name);
+      if (!r || r.state !== "CLOSED" || r.request || !r.last_api_time || this.live.has(w.name)) continue;
+      if (this.compactFailed.has(w.name) || this.keptWarm(w.name)) continue;
+      const tokens = r.context_tokens ?? 0;
+      const left = r.last_api_time + cfg.cacheTtlSec * 1000 - now;
+      if (left <= 0 || tokens < cfg.t1) continue;
+      if (tokens >= cfg.t2) this.compactClosed(w.name, r, r.last_api_time, "T2");
+      else if (left <= cfg.cacheMarginSec * 1000) this.compactClosed(w.name, r, r.last_api_time);
+    }
   }
 
   /**
