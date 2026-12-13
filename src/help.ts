@@ -74,7 +74,7 @@ export const COMMANDS: Command[] = [
   {
     name: "send",
     group: "Messages",
-    usage: "awm send [--to <name>] [--reply-to <id>] [--from <name>] [<text...>]",
+    usage: "awm send [--to <name>] [--reply-to <id>] [--from <name>] [--at <time> | --in <delay>] [<text...>]",
     summary: "Send a message to a worker, pool, human or <peer>/<worker>",
     about: [
       "In a terminal, both may be left out: without --to you pick the recipient from a list of",
@@ -85,13 +85,25 @@ export const COMMANDS: Command[] = [
       ["--to <name>", "A worker, a pool (a free member gets it), human, or <peer>/<worker>.\nRequired when not run in a terminal."],
       ["--reply-to <id>", "Answer message <id>: the reply joins its thread (for a pool, the member on it)."],
       ["--from <name>", "Sender. Default: $AWM_WORKER (set in every worker's environment), else human."],
+      ["--at <time>", "Send it later, at a local time: 14:00 (the next 14:00), tomorrow 9:00,\nor 2026-12-24 09:00. See and cancel it with `awm scheduled`."],
+      ["--in <delay>", "Send it after a delay: 90s, 30m, 1.5h, 2d or 1h30m."],
       ["<text...>", 'The message. "-", or no text with piped input, reads it from stdin.\nNo text in a terminal: write it in the editor (see `awm help env`).'],
     ],
     notes: [
       "If the message is refused after you wrote it in the editor, the draft file is kept and its path shown.",
       "Workers use their send_message tool; this is for you and for scripts. Jobs started with `awm job` report by themselves.",
       "A thread longer than maxHops messages is stopped and escalated to the human.",
+      "A scheduled message is checked (recipient, reply-to, thread length) now and sent by the daemon at its time,",
+      "as if sent then. If no daemon runs then, it is sent when one starts. --to human makes a reminder for yourself.",
     ],
+  },
+  {
+    name: "scheduled",
+    group: "Messages",
+    usage: "awm scheduled [cancel <id...>]",
+    summary: "List messages waiting to be sent at a set time, or cancel some",
+    about: ["Lists messages sent with `awm send --at/--in` that are not due yet, soonest first."],
+    args: [["cancel <id...>", "Call these messages off. They stay in `awm log` as cancelled."]],
   },
   {
     name: "goal",
@@ -278,7 +290,8 @@ export const COMMANDS: Command[] = [
     about: [
       "When the team goes from busy to done (all workers closed, no mail waiting), the daemon runs",
       "shutdownScript if set, then shuts the computer down after a 60 s countdown and turns the",
-      "mode off. With no argument it prints the current setting.",
+      "mode off. With no argument it prints the current setting. A message scheduled for a worker",
+      "(awm send --at/--in) keeps the computer on until it has been sent and its work is done.",
     ],
     notes: ["Cancel a countdown with `shutdown /a` (Windows) or `sudo shutdown -c` (Linux)."],
   },

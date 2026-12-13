@@ -19,6 +19,7 @@ import { runJob, startJob, stopJob } from "./jobs.ts";
 import { Manager } from "./manager.ts";
 import { applyToastReads, notifyDir } from "./notify.ts";
 import { relayRound, remoteCommand, serveRelay, sshTransport } from "./peers.ts";
+import { dueText, parseAt, parseIn } from "./schedule.ts";
 import { shutdownCommand, SHUTDOWN_DELAY_SEC } from "./power.ts";
 import { CLEAR_GOAL, parseGoal } from "./goal.ts";
 import { sendGoal, sendMessage } from "./messages.ts";
@@ -109,7 +110,8 @@ function contextStyle(tokens: number | null, limit: number): Style | undefined {
 }
 
 function printMessage(m: MessageRow) {
-  const extra = [`id=${m.id}`, `thread=${m.thread_id}`, ...(m.reply_to ? [`reply_to=${m.reply_to}`] : []), m.status];
+  const due = m.status === "scheduled" && m.due ? [`for ${dueText(m.due)}`] : [];
+  const extra = [`id=${m.id}`, `thread=${m.thread_id}`, ...(m.reply_to ? [`reply_to=${m.reply_to}`] : []), m.status, ...due];
   const to = m.pool ? `${m.to_name} (via pool ${m.pool})` : m.to_name;
   console.log(`[${time(m.time)}] ${m.from_name} -> ${to}  (${extra.join(" ")})`);
   console.log(m.body.replace(/^/gm, "    "));
@@ -220,10 +222,21 @@ async function main() {
       const { values, positionals } = parseArgs({
         args,
         allowPositionals: true,
-        options: { to: { type: "string" }, "reply-to": { type: "string" }, from: { type: "string" } },
+        options: {
+          to: { type: "string" },
+          "reply-to": { type: "string" },
+          from: { type: "string" },
+          at: { type: "string" },
+          in: { type: "string" },
+        },
       });
       const from = values.from ?? process.env.AWM_WORKER ?? "human";
       if (from !== "human" && !workerNames.has(from)) fail(`send: unknown sender "${from}"`);
+      // Read the time first, so a typo in it fails before the message is written.
+      if (values.at !== undefined && values.in !== undefined) fail("send: give --at or --in, not both");
+      const when = values.at !== undefined ? parseAt(values.at) : values.in !== undefined ? parseIn(values.in) : null;
+      if (when && "error" in when) fail(`send: ${when.error}`);
+      const due = when?.due;
       const tty = !!process.stdin.isTTY && !!process.stdout.isTTY;
       let body = positionals.join(" ");
       let to = values.to;
@@ -244,10 +257,42 @@ async function main() {
         if ("cancelled" in e) fail(`send: ${e.cancelled}`);
         ({ body, file: draft } = e);
       }
-      const r = sendMessage(store, cfg, { from, to, body, replyTo: values["reply-to"] });
+      const r = sendMessage(store, cfg, { from, to, body, replyTo: values["reply-to"], due });
       if (!r.ok) fail(`send: ${r.error}${draft ? `\n     Your message is kept in ${draft}` : ""}`);
       if (draft) fs.rmSync(draft, { force: true });
-      console.log(`sent ${r.id} to ${to}`);
+      // The time is read before an editor may have been open for a while: it can have passed meanwhile.
+      if (due !== undefined && store.message(r.id)?.status === "scheduled") {
+        console.log(`scheduled ${r.id} to ${to} for ${dueText(due)}; cancel with: awm scheduled cancel ${r.id}`);
+        if (!daemonAlive(store)) console.log("no daemon is running: the message is sent when one runs at or after that time");
+      } else {
+        console.log(`sent ${r.id} to ${to}`);
+      }
+      return;
+    }
+
+    case "scheduled": {
+      if (args[0] === "cancel") {
+        const ids = args.slice(1);
+        if (!ids.length) fail("usage: awm scheduled cancel <id...>");
+        let failed = false;
+        for (const id of ids) {
+          if (store.cancelScheduled(id)) {
+            store.event(store.message(id)?.to_name ?? null, "scheduled-cancelled", `${id} by ${process.env.AWM_WORKER ?? "human"}`);
+            console.log(`cancelled ${id}`);
+            continue;
+          }
+          const m = store.message(id);
+          console.error(`awm: scheduled: ${m ? `${id} is not scheduled (it is ${m.status})` : `no message "${id}"`}`);
+          failed = true;
+        }
+        if (failed) process.exitCode = 1;
+        return;
+      }
+      if (args.length) fail("usage: awm scheduled [cancel <id...>]");
+      const list = store.scheduled();
+      if (!list.length) console.log("no scheduled messages");
+      for (const m of list) printMessage(m);
+      if (list.length && !daemonAlive(store)) console.log(paint("yellow", "no daemon is running: messages are sent when one runs at or after their time"));
       return;
     }
 
@@ -345,8 +390,15 @@ async function main() {
       } else {
         console.log(`\nspent today: ${usd(spent)} (no dailyBudgetUsd)`);
       }
+      const scheduled = store.scheduled();
+      if (scheduled.length) {
+        const next = scheduled[0];
+        console.log(`scheduled: ${paint(["cyan", "bold"], String(scheduled.length))} message(s), next to ${next.to_name} at ${dueText(next.due ?? 0)} (awm scheduled)`);
+      }
       if (store.getMeta("shutdown_mode"))
-        console.log(`shutdown mode: ${paint(["yellow", "bold"], "ON")} (the computer shuts down once all workers are closed and no job runs)`);
+        console.log(
+          `shutdown mode: ${paint(["yellow", "bold"], "ON")} (the computer shuts down once all workers are closed, no job runs and no message is scheduled for a worker)`,
+        );
       if (cfg.todo) console.log(todoLine(cfg, store));
       const powerOff = alive ? store.getMeta("power_off") : null;
       if (powerOff) {
@@ -640,7 +692,9 @@ async function main() {
       const on = !!store.getMeta("shutdown_mode");
       console.log(`shutdown mode: ${on ? "on" : "off"}`);
       if (on) {
-        const lines = ["Once the workers have worked and are all closed again, with no mail waiting for any of them and no job running, the daemon"];
+        const lines = [
+          "Once the workers have worked and are all closed again, with no mail waiting or scheduled for any of them and no job running, the daemon",
+        ];
         if (cfg.shutdownScript) lines.push(`runs the shutdown script (timeout ${cfg.shutdownScriptTimeoutSec} s): ${cfg.shutdownScript}`);
         lines.push(
           `${cfg.shutdownScript ? "and then " : ""}shuts the computer down after ${SHUTDOWN_DELAY_SEC} s (cancel then with: ${shutdownCommand().cancel}) and turns this mode off.`,

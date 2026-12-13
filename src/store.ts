@@ -4,8 +4,11 @@ import path from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 
 export type WorkerState = "CLOSED" | "STARTING" | "IDLE" | "BUSY" | "COMPACTING" | "CLOSING" | "ATTACHED";
-/** outbound: addressed to a worker on another machine, waiting for the relay (DESIGN.md §17). */
-export type MessageStatus = "queued" | "in_flight" | "done" | "failed" | "blocked" | "outbound";
+/**
+ * outbound: addressed to a worker on another machine, waiting for the relay (DESIGN.md §17).
+ * scheduled: waits for its `due` time (`awm send --at/--in`, DESIGN.md §11); cancelled: a scheduled one called off.
+ */
+export type MessageStatus = "queued" | "in_flight" | "done" | "failed" | "blocked" | "outbound" | "scheduled" | "cancelled";
 /** reset: drop the session, so the next open starts a new one from the notes file (`awm reset`). */
 export type WorkerRequest = "attach" | "attach-interrupt" | "detach" | "reset";
 
@@ -119,6 +122,8 @@ export interface MessageRow {
   pool?: string | null;
   /** "goal": `awm goal`, delivered alone as a bare /goal command (DESIGN.md §18); null for a normal message. */
   kind?: MessageKind | null;
+  /** For a scheduled message: when it is queued (ms). Kept after that. */
+  due?: number | null;
 }
 
 export type MessageKind = "goal";
@@ -298,6 +303,8 @@ export class Store {
     const mcols = this.db.prepare("PRAGMA table_info(messages)").all() as unknown as { name: string }[];
     if (!mcols.some((c) => c.name === "pool")) this.db.exec("ALTER TABLE messages ADD COLUMN pool TEXT");
     if (!mcols.some((c) => c.name === "kind")) this.db.exec("ALTER TABLE messages ADD COLUMN kind TEXT");
+    if (!mcols.some((c) => c.name === "due")) this.db.exec("ALTER TABLE messages ADD COLUMN due INTEGER");
+    this.db.exec("CREATE INDEX IF NOT EXISTS messages_due ON messages (status, due)");
     const ucols = this.db.prepare("PRAGMA table_info(usage)").all() as unknown as { name: string }[];
     if (!ucols.some((c) => c.name === "kind")) this.db.exec("ALTER TABLE usage ADD COLUMN kind TEXT");
     if (!ucols.some((c) => c.name === "context_tokens")) this.db.exec("ALTER TABLE usage ADD COLUMN context_tokens INTEGER");
@@ -368,9 +375,9 @@ export class Store {
   insertMessage(m: Omit<MessageRow, "attempts" | "pool">) {
     this.db
       .prepare(
-        "INSERT INTO messages (id, from_name, to_name, time, body, reply_to, thread_id, hops, status, kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO messages (id, from_name, to_name, time, body, reply_to, thread_id, hops, status, kind, due) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       )
-      .run(m.id, m.from_name, m.to_name, m.time, m.body, m.reply_to, m.thread_id, m.hops, m.status, m.kind ?? null);
+      .run(m.id, m.from_name, m.to_name, m.time, m.body, m.reply_to, m.thread_id, m.hops, m.status, m.kind ?? null, m.due ?? null);
   }
 
   message(id: string): MessageRow | undefined {
@@ -439,10 +446,10 @@ export class Store {
     return r.h ?? 0;
   }
 
-  /** Messages to `to` newer than `after` (ms), oldest first. */
+  /** Messages to `to` newer than `after` (ms), oldest first. Scheduled (and cancelled) ones are not sent yet. */
   messagesTo(to: string, after: number): MessageRow[] {
     return this.db
-      .prepare("SELECT * FROM messages WHERE to_name = ? AND time > ? ORDER BY time, rowid")
+      .prepare("SELECT * FROM messages WHERE to_name = ? AND time > ? AND status NOT IN ('scheduled', 'cancelled') ORDER BY time, rowid")
       .all(to, after) as unknown as MessageRow[];
   }
 
@@ -450,6 +457,35 @@ export class Store {
   sentSince(from: string, since: number): number {
     const r = this.db.prepare("SELECT COUNT(*) AS n FROM messages WHERE from_name = ? AND time >= ?").get(from, since) as { n: number };
     return r.n;
+  }
+
+  /** Scheduled messages, soonest first (DESIGN.md §11). */
+  scheduled(): MessageRow[] {
+    return this.db.prepare("SELECT * FROM messages WHERE status = 'scheduled' ORDER BY due, rowid").all() as unknown as MessageRow[];
+  }
+
+  /**
+   * Scheduled messages due by `now` leave the schedule: queued (or outbound,
+   * for `outbound(to)`), with `time` = now, so they are new mail. Returns them.
+   */
+  releaseDue(now: number, outbound: (to: string) => boolean): MessageRow[] {
+    return this.tx(() => {
+      const due = this.db
+        .prepare("SELECT * FROM messages WHERE status = 'scheduled' AND due <= ? ORDER BY due, rowid")
+        .all(now) as unknown as MessageRow[];
+      const st = this.db.prepare("UPDATE messages SET status = ?, time = ? WHERE id = ? AND status = 'scheduled'");
+      for (const m of due) {
+        m.status = outbound(m.to_name) ? "outbound" : "queued";
+        m.time = now;
+        st.run(m.status, now, m.id);
+      }
+      return due;
+    });
+  }
+
+  /** Call off a scheduled message. False if it is not (or no longer) scheduled. */
+  cancelScheduled(id: string): boolean {
+    return this.db.prepare("UPDATE messages SET status = 'cancelled' WHERE id = ? AND status = 'scheduled'").run(id).changes === 1;
   }
 
   log(filter: { worker?: string; thread?: string; limit: number }): MessageRow[] {

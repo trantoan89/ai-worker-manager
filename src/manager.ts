@@ -15,7 +15,7 @@ import {
   type WorkerConfig,
 } from "./config.ts";
 import { goalCommand, goalCondition, goalState, isClear, lastGoalRecord, parseGoal, type GoalRecord, type WorkerGoal } from "./goal.ts";
-import { formatBatch, sendGoal, sendMessage } from "./messages.ts";
+import { formatBatch, releaseScheduled, sendGoal, sendMessage } from "./messages.ts";
 import { applyToastReads, createNotifier, notifyDir, type Notifier } from "./notify.ts";
 import { promptHash, systemPromptAppend } from "./prompt.ts";
 import { WorkerSession, type SessionFactory, type SessionHooks, type SessionLike } from "./session.ts";
@@ -316,6 +316,8 @@ export class Manager {
     if (store.getMeta("stop")) this.stopping = true;
     if (this.stopping) return this.shutdown();
 
+    // Scheduled messages that are due become mail now, before anything looks at the queues (DESIGN.md §11).
+    for (const m of releaseScheduled(store, now)) this.info(m.to_name, "scheduled-due", `${m.id} from ${m.from_name}`);
     this.printHumanMessages();
     this.takeToastReads();
     await this.handleRequests();
@@ -419,7 +421,8 @@ export class Manager {
    * computer is turned off when the team becomes done after it was seen not
    * done while the mode was on. The mode turns itself off when it fires.
    * Before that, kept-warm workers at or over T1 are compacted on their warm
-   * cache (`compactBeforeShutdown`); `mayCall` is false during a pause.
+   * cache (`compactBeforeShutdown`); `mayCall` is false during a pause. A
+   * message still scheduled for a worker or a peer holds it off.
    */
   private checkShutdownMode(mayCall: boolean) {
     const { cfg, store } = this;
@@ -435,6 +438,9 @@ export class Manager {
     if (!this.shutdownArmed) return;
     // A relay round under way may bring mail: wait for it. It is not work by itself (it runs every pollSec).
     if (this.relayRunning()) return;
+    // Work still scheduled for a worker or a peer: stay on for it (DESIGN.md §11). Not work by itself
+    // either, so it does not arm the mode; a reminder for the human does not count.
+    if (store.scheduled().some((m) => m.to_name !== "human")) return;
     // Opening them makes the team busy again: the computer goes off once they have closed.
     if (mayCall && this.compactBeforeShutdown(Date.now())) return;
     this.shutdownArmed = false;

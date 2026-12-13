@@ -82,15 +82,16 @@ Validation at startup:
 | `id` | Unique. |
 | `from` | Worker name, `human`, `system`, or `<peer>/<name>` for a message from another machine (§17). **Set by the manager**, never by the worker. |
 | `to` | Worker name, pool name (§6), `human`, or `<peer>/<worker>` for a worker on another machine (§17). A pool message gets its member's name when it is assigned. |
-| `time` | Set by the manager when the message is queued. |
+| `time` | Set by the manager when the message is queued. A scheduled message gets the time it was sent at (§11). |
 | `body` | Text. |
 | `reply_to` | Optional id of the message being answered. |
 | `thread_id` | Copied from `reply_to`'s thread, or a new id for a new conversation. |
 | `hops` | Number of messages so far in the thread (§10). |
-| `status` | `queued`, `in_flight`, `done`, `failed`, `blocked` (§10), or `outbound` (for another machine, waiting for the relay, §17). |
+| `status` | `queued`, `in_flight`, `done`, `failed`, `blocked` (§10), `outbound` (for another machine, waiting for the relay, §17), `scheduled` (waiting for its `due` time, §11) or `cancelled` (a scheduled message called off). |
 | `attempts` | Number of delivery attempts. |
 | `pool` | For a message sent to a pool: the pool's name, kept after assignment. |
 | `kind` | `goal` for `awm goal` (§18): delivered alone as a bare `/goal` command. Otherwise empty. |
+| `due` | For a message sent with `awm send --at/--in` (§11): when it is to be sent. Kept after that. |
 
 An **inbox** is all messages with `to = worker` and `status = queued`, ordered by `time`.
 
@@ -136,7 +137,7 @@ One loop, driven by events. It wakes on:
 - a turn ending,
 - a session finishing opening, closing or compacting,
 - a background shell ending,
-- a timer tick every second, which catches idle timeouts, stuck turns, the end of a retry or outage pause, and `awm` CLI requests (attach, detach, stop) written to the database.
+- a timer tick every second, which catches idle timeouts, stuck turns, the end of a retry or outage pause, scheduled messages coming due (§11), and `awm` CLI requests (attach, detach, stop) written to the database.
 
 ```
 cacheWarm(w)   = now - w.last_api_time < C - CACHE_MARGIN
@@ -400,6 +401,17 @@ Any new session whose notes file is not empty also starts with a pointer to that
 - **Answers left in the final text.** A worker sometimes answers a quick question in its turn's final text instead of with `send_message`, and that text reaches no one (seen 2026-12-07: a Sonnet planner answered "where is your todo list?" that way). The prompt says so (§9), and as a safety net (`Manager.checkHumanReply`): when a successful turn handled mail from `human` or `<peer>/human` and the worker sent no message at all since the batch was claimed, the manager sends the turn's final text (`result`) to `human` from that worker, `reply_to` the last human message of the batch, prefixed with a note that it was forwarded, and logs `auto-reply`. With no final text it only logs `no-reply`. A turn that sent anything (passed the work on, answered someone) is left alone, and mail only from workers is never forwarded: a worker often rightly ends a turn without answering them (a "job finished" wake-up).
 - Messages from the human are delivered like any others, with `from = human`.
 
+### Scheduled messages
+
+`awm send --at <time>` or `--in <delay>` sends a message later, for example a nightly "start the release checks" or a reminder to look at CI in an hour (`src/schedule.ts`). `--at` takes a local time: `14:00` is the next 14:00 (today, or tomorrow once it has passed), `tomorrow 9:00`, or a day and time (`2026-12-24 09:00`); a day without a time is refused, as midnight is rarely meant, and so is a time in the past. `--in` takes a delay (`90s`, `30m`, `1.5h`, `2d`, `1h30m`).
+
+- **Checked now, sent later.** `sendMessage` checks the recipient, `reply_to` and the hop budget (§10) when the message is written, and stores it with `status = scheduled` and `due`. It is not in any inbox yet: the scheduler, `awm inbox`, the human's notifications and `teamDone()` do not see it.
+- **Release.** At the start of every tick the daemon turns each scheduled message with `due <= now` into a `queued` one (`outbound` for `<peer>/<worker>`), sets `time` to now, and logs `scheduled-due` (`releaseScheduled`). From there it is ordinary mail: a pool message is assigned to a member, a closed worker is opened, a message to `human` is printed and notified. So a message is sent up to one tick late, and later if deliveries are paused (budget, outage). The worker sees `time` = when it was sent, not when it was written.
+- **No daemon at that time.** Only the daemon releases messages. One whose time passes while no daemon runs is sent at the daemon's next start.
+- **`awm scheduled`** lists the messages not sent yet, soonest first; `awm scheduled cancel <id...>` sets them `cancelled` (they stay in `awm log`). `awm status` shows how many there are and the next one.
+- **Shutdown mode** (§15.5) does not power off while a message is still scheduled for a worker, a pool or a peer: that work was asked for, and the computer being off would delay it to the next boot. A scheduled reminder for `human` does not hold it.
+- Workers can schedule with `awm send --at` from their shell if their `allowedTools` let them run `awm`; the `send_message` tool has no time option.
+
 ### Talking to a worker directly (attach/detach)
 
 SDK sessions are stored in the same place as the CLI's sessions (`<config dir>/projects/<encoded-cwd>/<session-id>.jsonl`). So the human can open a worker's session in an interactive terminal:
@@ -531,7 +543,7 @@ Notes:
 
 ### 15.2 Manager CLI
 
-`awm start`, `awm supervise`, `awm stop`, `awm send`, `awm job`/`awm jobs` (§8), `awm status`, `awm cost`, `awm context`, `awm inbox`, `awm log`, `awm events`, `awm watch`, `awm attach`, `awm detach`, `awm adopt`, `awm reset` (§11), `awm shutdown-mode` (§15.5), `awm sync`/`awm relay` (§17), `awm goal` (§18).
+`awm start`, `awm supervise`, `awm stop`, `awm send` (`--at`/`--in` and `awm scheduled`, §11), `awm job`/`awm jobs` (§8), `awm status`, `awm cost`, `awm context`, `awm inbox`, `awm log`, `awm events`, `awm watch`, `awm attach`, `awm detach`, `awm adopt`, `awm reset` (§11), `awm shutdown-mode` (§15.5), `awm sync`/`awm relay` (§17), `awm goal` (§18).
 
 `awm send` with no `--to` in a terminal shows the workers, pools and the workers peers have listed, and the human picks one with the arrow keys (`src/compose.ts`). With no text, it creates an empty Markdown draft (`<tmp>/awm-send-<time>.md`) and opens it in `$VISUAL`, else `$EDITOR`, else Notepad on Windows and vim elsewhere. When the editor exits, the file's text, trimmed, is the message. An empty draft or a non-zero exit (vim's `:cq`) sends nothing. If `sendMessage` refuses the message, the draft is kept and its path printed, so the text is not lost.
 
@@ -573,7 +585,7 @@ Notes:
 
 `awm shutdown-mode on|off` (no argument prints the current setting) turns the computer off when the team has finished: for example, start a long job in the evening and let the machine power off when it is done. The CLI sets or clears `meta.shutdown_mode`, so the daemon picks it up on its next tick. `awm status` shows it while it is on.
 
-- **Done** means: every configured worker is `CLOSED` with no attach/detach request, no session is open, no queued message is addressed to a worker or a pool, no message waits for a reachable peer machine this one connects to (§17), and no job started with `awm job` runs (§8). Mail for `human` does not count; it stays in `awm inbox`. So an `ATTACHED` worker, mail held back by the daily budget or an API outage, or mail waiting for a worker's open backoff all keep the computer on. Open todo items the keeper will still be reminded of count as work too (§19).
+- **Done** means: every configured worker is `CLOSED` with no attach/detach request, no session is open, no queued message is addressed to a worker or a pool, no message waits for a reachable peer machine this one connects to (§17), and no job started with `awm job` runs (§8). Mail for `human` does not count; it stays in `awm inbox`. So an `ATTACHED` worker, mail held back by the daily budget or an API outage, or mail waiting for a worker's open backoff all keep the computer on. Open todo items the keeper will still be reminded of count as work too (§19). A message still scheduled for a worker, a pool or a peer (§11) holds off the power-off once the mode is armed, without arming it by itself.
 - **Armed first.** The daemon powers off only when the team becomes done after it saw the team not done while the mode was on (`Manager.shutdownArmed`, in memory). Turning the mode on while everything is already closed, and a daemon start (startup marks every worker `CLOSED`), therefore never power off by themselves; the next work that finishes does.
 - Workers close on the normal schedule (idle past the cache lifetime, §8; a worker over `T1` is compacted and closed slightly earlier, §7), so the power-off comes about `cacheTtlSec` after the last turn.
 - **Kept-warm workers are compacted first.** With keep-warm (§20), a worker over `T1` closes uncompacted and is compacted only when its refreshes stop (§7). The power-off would come first (seen on heron, 2026-12-11: qa at 265K and reviewer at 292K, in mid-refresh, were left to be compacted cold the next day). So when the team is done, before powering off, each closed worker at or over `T1` whose cache keep-warm still holds is opened and compacted on that cache, then closed (`Manager.compactBeforeShutdown`, through `compactClosed`: free slots, else one session beyond `M`). This includes a worker that waits for the human: no answer comes once the computer is off. Its open session makes the team busy again, so the computer goes off when it has closed; one left over for lack of a slot is tried at that point. Not during a daily-budget or outage pause.

@@ -48,7 +48,8 @@ bin/awm supervise                         # daemon with crash restarts + rotatin
 
 | CLI command | How it reaches the daemon |
 |---|---|
-| `send` | inserts a message row |
+| `send` | inserts a message row (`--at`/`--in`: status `scheduled` with `due`; the daemon queues it when due, DESIGN.md §11) |
+| `scheduled cancel` | sets a scheduled message `cancelled` |
 | `job` / `jobs stop` | inserts / ends a `jobs` row; the detached runner (`job-run`) ends it and queues the report (DESIGN.md §8) |
 | `attach` / `detach` | sets `workers.request` |
 | `stop` | sets `meta.stop` |
@@ -64,6 +65,7 @@ The daemon writes `meta.heartbeat` every tick. The CLI treats a heartbeat older 
 **State lives in two places.** The `workers` row holds the durable state: `state`, `session_id`, `last_api_time`, `context_tokens`. The daemon's in-memory `Live` map holds per-open-session state: the `WorkerSession`, in-flight message ids, and the `compacting`/`closing` flags. On startup, `Store.resetOnStartup()` marks every worker except `ATTACHED` ones `CLOSED`, and puts `in_flight` messages back in the queue.
 
 **Scheduler loop** (`Manager.step`, serialized via `tick()`/`kick()`). Each tick does, in order:
+0. Queue scheduled messages that are due (`releaseScheduled`, `time` = now; DESIGN.md §11).
 1. Handle attach/detach requests.
 2. Handle stuck turns, then work out how many deliveries may start: none when today's spend has reached `dailyBudgetUsd`, during an API outage pause, or while shutdown mode is powering off, one at a time while probing after the pause, otherwise any number. If any may start, give each message sent to a pool to one member (`assignPoolMail`: thread affinity, then a free member, else it waits in the pool; DESIGN.md §6).
 3. Deliver to open `IDLE` workers that have mail.
@@ -71,7 +73,7 @@ The daemon writes `meta.heartbeat` every tick. The CLI treats a heartbeat older 
 5. Close idle workers whose last API call is older than the cache TTL. A worker with live background tasks is held open for up to `bgHoldMaxSec`. An idle worker at or over T2 is compacted right away, while its cache is warm (its next delivery would compact it anyway); in the last `cacheMarginSec` before the TTL, one at or over T1 is. Either is then closed (`compactIdle`; it stays open if mail arrived meanwhile or background tasks run). This only happens when deliveries may start, and once per idle period (DESIGN.md §7).
    Keep-warm (`keepWarm`, only when deliveries may start) runs just before this step: replay a resting worker's last request with `max_tokens: 0` before its cache expires (see below). While it holds a worker's cache (`keptWarm`), idle compaction at T1 waits (at T2 it does not; a closed worker at or over T2 is compacted at its refresh instead of refreshed). When the refreshes stop, it compacts in the last refresh's margin instead, opening a closed worker for it (`compactClosed`): into a free slot, else as one extra session beyond `M` that closes right after (`Live.extra`).
 6. Todo list (`checkTodo`, `src/todo.ts`): when the team has been done (`teamDone()`: all workers `CLOSED`, no worker/pool/peer mail, no running `awm job`) for `todo.quietSec` and the list has `[ ]` items, queue a `system` reminder to `todo.worker`. After `maxNudges` reminders with the file's hash unchanged (`meta.todo_nudge`), tell the human once and stop until it changes (DESIGN.md §19).
-7. Shutdown mode (`checkShutdownMode`): if it is on and the team has gone from busy to done (`teamDone()`, and no todo items still to be reminded of), first compact closed workers at or over T1 whose cache keep-warm still holds (`compactBeforeShutdown`; the team is busy again until they close), then clear the mode and start `powerOffComputer` outside the tick: the optional `shutdownScript` (`src/power.ts`, 30 s timeout), then the OS shutdown command. New turns stay paused until the countdown is over (DESIGN.md §15.5).
+7. Shutdown mode (`checkShutdownMode`): if it is on and the team has gone from busy to done (`teamDone()`, and no todo items still to be reminded of), wait while a message is still scheduled for a worker or peer, then first compact closed workers at or over T1 whose cache keep-warm still holds (`compactBeforeShutdown`; the team is busy again until they close), then clear the mode and start `powerOffComputer` outside the tick: the optional `shutdownScript` (`src/power.ts`, 30 s timeout), then the OS shutdown command. New turns stay paused until the countdown is over (DESIGN.md §15.5).
 
 `deliver()` claims the batch (`inFlight` plus DB `in_flight`) **synchronously, before its first `await`**. That is what stops a concurrent tick from delivering the same batch twice.
 

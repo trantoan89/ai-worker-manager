@@ -70,12 +70,14 @@ export function blockMessage(store: Store, cfg: Config, msg: Omit<MessageRow, "a
 /**
  * Queue a message (DESIGN.md §4, §9, §10). The caller's identity (`from`) is
  * decided by the caller's process, never by the model. A message to
- * "<peer>/<worker>" waits as `outbound` for the relay (§17).
+ * "<peer>/<worker>" waits as `outbound` for the relay (§17). With a future
+ * `due`, it waits as `scheduled` until then (§11, `releaseScheduled`); the
+ * recipient, thread and hop budget are checked now.
  */
 export function sendMessage(
   store: Store,
   cfg: Config,
-  m: { from: string; to: string; body: string; replyTo?: string | null },
+  m: { from: string; to: string; body: string; replyTo?: string | null; due?: number },
 ): SendResult {
   const addr = parsePeerAddress(m.to);
   if (addr) {
@@ -102,16 +104,19 @@ export function sendMessage(
       hops = 1;
     }
 
+    const now = Date.now();
+    const scheduled = m.due !== undefined && m.due > now;
     const msg: Omit<MessageRow, "attempts" | "pool"> = {
       id: newId("m"),
       from_name: m.from,
       to_name: m.to,
-      time: Date.now(),
+      time: now,
       body: m.body,
       reply_to: m.replyTo ?? null,
       thread_id: threadId,
       hops,
-      status: addr ? "outbound" : "queued",
+      status: scheduled ? "scheduled" : addr ? "outbound" : "queued",
+      ...(scheduled ? { due: m.due } : {}),
     };
 
     if (hops > cfg.maxHops && m.to !== "human") {
@@ -122,6 +127,14 @@ export function sendMessage(
     store.insertMessage(msg);
     return { ok: true, id: msg.id };
   });
+}
+
+/**
+ * Daemon, every tick: scheduled messages that are due become new mail
+ * (queued, or outbound for another machine) (DESIGN.md §11).
+ */
+export function releaseScheduled(store: Store, now: number): MessageRow[] {
+  return store.releaseDue(now, (to) => parsePeerAddress(to) !== null);
 }
 
 /** Text of one delivery: all queued messages in one prompt (DESIGN.md §7). */
