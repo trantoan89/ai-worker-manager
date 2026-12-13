@@ -12,7 +12,8 @@
  * handler also leaves a read mark, and applyToastReads then takes the message
  * out of the human's inbox.
  * Other platforms: no-op. A notifier never throws and never blocks the caller
- * (except once, for the few reg.exe calls that register the handler).
+ * (except once per run, to register the handler: a few reg.exe calls, and a
+ * compile of a few seconds when the handler is missing or changed).
  */
 import { createHash } from "node:crypto";
 import { execFileSync, spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from "node:child_process";
@@ -147,36 +148,57 @@ export function notifyDir(cfg: { dataDir: string }): string {
   return path.join(cfg.dataDir, "notify");
 }
 
-/** Script the toast's URI runs (run by wscript.exe, so no console window). */
-export const OPEN_SCRIPT = "open.js";
+/** The handler a toast click runs, and its C# source (kept to tell when to rebuild). */
+export const OPEN_EXE = "awm-open.exe";
+export const OPEN_SOURCE = "awm-open.cs";
 /** Subdir of the notifier's dir where the open handler leaves one empty file per message read. */
 export const READ_DIR = "read";
 
 /**
- * The open handler (JScript, run by wscript.exe //B), written to
- * <dir>/open.js. Its only input is the URI `<scheme>:<stem>`, which any
- * program or web page can launch, so it accepts only a bare file stem, opens
- * <dir>/<stem>.txt if that file exists (in the default editor) and then leaves
- * the mark <dir>/read/<stem>. It never runs anything else and never writes
- * outside its dir.
+ * The open handler: a windowless .NET Framework program compiled on this
+ * machine (Add-Type) into <dir>/awm-open.exe. Not a script run by wscript:
+ * the launcher behind a toast click (WinRT Launcher.LaunchUriAsync) refuses a
+ * URI whose handler is a Windows program in System32 (wscript, notepad), while
+ * the shell (Start-Process) runs it, so only a click shows that (checked by hand).
+ * Its only input is the URI `<scheme>:<stem>`, which any program or web page can
+ * launch, so it accepts only a bare file stem, opens <dir>/<stem>.txt if that
+ * file exists (in the default editor) and then leaves the mark
+ * <dir>/read/<stem>. It never runs anything else and never writes outside its dir.
  */
-export const OPEN_HANDLER = [
-  "// AI Worker Manager: opens a message from its toast and marks it read (DESIGN.md section 11). Rewritten by the daemon.",
-  'var arg = WScript.Arguments.length ? WScript.Arguments(0) : "";',
-  'var stem = arg.replace(/^[A-Za-z][A-Za-z0-9+.\\-]*:/, "").replace(/^\\/+|\\/+$/g, "");',
-  "if (/^[A-Za-z0-9_\\-]{1,100}$/.test(stem)) {",
-  '  var fso = new ActiveXObject("Scripting.FileSystemObject");',
-  "  var dir = fso.GetParentFolderName(WScript.ScriptFullName);",
-  '  var file = dir + "\\\\" + stem + ".txt";',
-  "  if (fso.FileExists(file)) {",
-  '    new ActiveXObject("Shell.Application").ShellExecute(file);',
-  `    var reads = dir + "\\\\${READ_DIR}";`,
-  "    if (!fso.FolderExists(reads)) fso.CreateFolder(reads);",
-  '    fso.CreateTextFile(reads + "\\\\" + stem, true).Close();',
-  "  }",
-  "}",
-  "",
-].join("\r\n");
+export const OPEN_HANDLER_SOURCE = `// AI Worker Manager: opens a message from its toast and marks it read (DESIGN.md section 11).
+// Compiled into ${OPEN_EXE} by the daemon; edits here are overwritten.
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
+
+public static class AwmOpen {
+  [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(int processId);
+
+  [STAThread]
+  public static int Main(string[] args) {
+    string arg = args.Length > 0 ? args[0] : "";
+    string stem = Regex.Replace(Regex.Replace(arg, "^[A-Za-z][A-Za-z0-9+.-]*:", ""), "^/+|/+$", "");
+    if (!Regex.IsMatch(stem, "^[A-Za-z0-9_-]{1,100}$")) return 2;
+    string dir = AppDomain.CurrentDomain.BaseDirectory;
+    string file = Path.Combine(dir, stem + ".txt");
+    if (!File.Exists(file)) return 3;
+    AllowSetForegroundWindow(-1);
+    Process.Start(new ProcessStartInfo(file) { UseShellExecute = true });
+    string reads = Path.Combine(dir, "${READ_DIR}");
+    Directory.CreateDirectory(reads);
+    File.WriteAllText(Path.Combine(reads, stem), "");
+    return 0;
+  }
+}
+`;
+
+/** Compiles the handler: source file and output path reach the fixed script only through env vars. */
+const BUILD_SCRIPT = [
+  "$ErrorActionPreference = 'Stop'",
+  "Add-Type -TypeDefinition ([System.IO.File]::ReadAllText($env:AWM_OPEN_SOURCE)) -OutputAssembly $env:AWM_OPEN_EXE -OutputType WindowsApplication",
+].join("\n");
 
 /**
  * URI scheme of a notifier dir: one per dir (so two daemons with different
@@ -189,27 +211,57 @@ export function openScheme(dir: string): string {
 
 export type RegisterFn = (dir: string) => string;
 
+export interface RegisterDeps {
+  /** Runs reg.exe with these arguments. */
+  reg?: (args: string[]) => void;
+  /** Compiles the C# file `source` into the windowless program `exe`. */
+  build?: (source: string, exe: string) => void;
+}
+
 /**
- * Writes <dir>/open.js and registers its URI scheme for the current user
- * (HKCU\Software\Classes, no elevation), overwriting any earlier registration.
- * Returns the scheme. Throws if a step fails.
+ * Builds <dir>/awm-open.exe (only when it is missing or its source changed)
+ * and registers its URI scheme for the current user (HKCU\Software\Classes,
+ * no elevation), overwriting any earlier registration. Returns the scheme.
+ * Throws if a step fails.
  */
-export function registerOpenHandler(dir: string, run: (args: string[]) => void = regExe): string {
-  fs.mkdirSync(dir, { recursive: true });
-  const script = path.join(path.resolve(dir), OPEN_SCRIPT);
-  fs.writeFileSync(script, OPEN_HANDLER, "utf8");
-  const scheme = openScheme(dir);
-  const root = process.env.SystemRoot ?? process.env.windir ?? "C:\\Windows";
-  const wscript = path.win32.join(root, "System32", "wscript.exe");
+export function registerOpenHandler(dir: string, deps: RegisterDeps = {}): string {
+  const reg = deps.reg ?? regExe;
+  const build = deps.build ?? buildExe;
+  const abs = path.resolve(dir);
+  fs.mkdirSync(abs, { recursive: true });
+  fs.rmSync(path.join(abs, "open.js"), { force: true }); // the earlier wscript handler
+  const source = path.join(abs, OPEN_SOURCE);
+  const exe = path.join(abs, OPEN_EXE);
+  const current = fs.existsSync(exe) && fs.existsSync(source) && fs.readFileSync(source, "utf8") === OPEN_HANDLER_SOURCE;
+  if (!current) {
+    fs.writeFileSync(source, OPEN_HANDLER_SOURCE, "utf8");
+    fs.rmSync(exe, { force: true });
+    build(source, exe);
+    if (!fs.existsSync(exe)) throw new Error(`building ${exe} produced no file`);
+  }
+  const scheme = openScheme(abs);
   const key = `HKCU\\Software\\Classes\\${scheme}`;
-  run(["add", key, "/ve", "/d", "URL:AI Worker Manager message", "/f"]);
-  run(["add", key, "/v", "URL Protocol", "/d", "", "/f"]);
-  run(["add", `${key}\\shell\\open\\command`, "/ve", "/d", `"${wscript}" //B //Nologo //E:jscript "${script}" "%1"`, "/f"]);
+  reg(["add", key, "/ve", "/d", "URL:AI Worker Manager message", "/f"]);
+  reg(["add", key, "/v", "URL Protocol", "/d", "", "/f"]);
+  reg(["add", `${key}\\shell\\open\\command`, "/ve", "/d", `"${exe}" "%1"`, "/f"]);
   return scheme;
 }
 
 function regExe(args: string[]) {
   execFileSync("reg.exe", args, { windowsHide: true, stdio: ["ignore", "ignore", "pipe"], timeout: 10_000 });
+}
+
+function buildExe(source: string, exe: string) {
+  execFileSync(
+    powershellPath(),
+    ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(BUILD_SCRIPT, "utf16le").toString("base64")],
+    {
+      env: { ...process.env, AWM_OPEN_SOURCE: source, AWM_OPEN_EXE: exe },
+      windowsHide: true,
+      stdio: ["ignore", "ignore", "pipe"],
+      timeout: 120_000,
+    },
+  );
 }
 
 /**

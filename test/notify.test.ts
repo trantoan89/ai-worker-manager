@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import type { ChildProcess, SpawnOptions } from "node:child_process";
+import { spawnSync, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
@@ -13,8 +13,9 @@ import {
   BODY_MAX_CHARS,
   KEEP_FILES,
   LAUNCH_ENV,
-  OPEN_HANDLER,
-  OPEN_SCRIPT,
+  OPEN_EXE,
+  OPEN_HANDLER_SOURCE,
+  OPEN_SOURCE,
   READ_DIR,
   TITLE_ENV,
   applyToastReads,
@@ -378,26 +379,70 @@ describe("notifier", () => {
       assert.notEqual(openScheme("C:\\data\\smoke\\notify"), a);
     });
 
-    test("registerOpenHandler writes the handler and registers it for the current user", () => {
+    test("registerOpenHandler builds the handler once and registers it for the current user", () => {
+      const dir = tmp();
+      fs.writeFileSync(path.join(dir, "open.js"), "old");
+      const runs: string[][] = [];
+      const builds: string[][] = [];
+      const deps = {
+        reg: (a: string[]) => void runs.push(a),
+        build: (source: string, exe: string) => {
+          builds.push([source, exe]);
+          fs.writeFileSync(exe, "MZ");
+        },
+      };
+      const scheme = registerOpenHandler(dir, deps);
+      assert.equal(scheme, openScheme(dir));
+      const source = path.join(dir, OPEN_SOURCE);
+      const exe = path.join(dir, OPEN_EXE);
+      assert.deepEqual(builds, [[source, exe]]);
+      assert.equal(fs.readFileSync(source, "utf8"), OPEN_HANDLER_SOURCE);
+      assert.ok(!fs.existsSync(path.join(dir, "open.js")), "the earlier wscript handler is removed");
+      const key = `HKCU\\Software\\Classes\\${scheme}`;
+      assert.deepEqual(runs, [
+        ["add", key, "/ve", "/d", "URL:AI Worker Manager message", "/f"],
+        ["add", key, "/v", "URL Protocol", "/d", "", "/f"],
+        ["add", `${key}\\shell\\open\\command`, "/ve", "/d", `"${exe}" "%1"`, "/f"],
+      ]);
+
+      registerOpenHandler(dir, deps);
+      assert.equal(builds.length, 1, "up to date: not rebuilt");
+      assert.equal(runs.length, 6, "registered again");
+      fs.writeFileSync(source, "// older version");
+      registerOpenHandler(dir, deps);
+      assert.equal(builds.length, 2, "source changed: rebuilt");
+      fs.rmSync(exe);
+      registerOpenHandler(dir, deps);
+      assert.equal(builds.length, 3, "program missing: rebuilt");
+    });
+
+    test("a build that fails or makes no program throws, and registers nothing", () => {
       const dir = tmp();
       const runs: string[][] = [];
-      const scheme = registerOpenHandler(dir, (a) => void runs.push(a));
-      assert.equal(scheme, openScheme(dir));
-      const script = path.join(dir, OPEN_SCRIPT);
-      assert.equal(fs.readFileSync(script, "utf8"), OPEN_HANDLER);
-      const key = `HKCU\\Software\\Classes\\${scheme}`;
-      assert.deepEqual(runs[0], ["add", key, "/ve", "/d", "URL:AI Worker Manager message", "/f"]);
-      assert.deepEqual(runs[1], ["add", key, "/v", "URL Protocol", "/d", "", "/f"]);
-      assert.deepEqual(runs[2].slice(0, 3), ["add", `${key}\\shell\\open\\command`, "/ve"]);
-      assert.match(runs[2][4], /^"[^"]*wscript\.exe" \/\/B \/\/Nologo \/\/E:jscript "([^"]+)" "%1"$/);
-      assert.equal(runs[2][4].match(/jscript "([^"]+)"/)![1], script);
+      const reg = (a: string[]) => void runs.push(a);
+      assert.throws(() => registerOpenHandler(dir, { reg, build: () => { throw new Error("csc: error CS1002"); } }), /CS1002/);
+      assert.throws(() => registerOpenHandler(dir, { reg, build: () => {} }), /produced no file/);
+      assert.deepEqual(runs, []);
     });
 
     test("the handler accepts only a bare file stem and marks only a message it opened", () => {
-      assert.match(OPEN_HANDLER, /\/\^\[A-Za-z0-9_\\-\]\{1,100\}\$\//);
-      assert.ok(OPEN_HANDLER.indexOf("FileExists(file)") < OPEN_HANDLER.indexOf("ShellExecute(file)"));
-      assert.ok(OPEN_HANDLER.indexOf("ShellExecute(file)") < OPEN_HANDLER.indexOf("CreateTextFile"));
-      assert.ok(!/[^\x00-\x7F]/.test(OPEN_HANDLER), "ASCII only: wscript reads it in the ANSI code page");
+      assert.ok(OPEN_HANDLER_SOURCE.includes('"^[A-Za-z0-9_-]{1,100}$"'));
+      const at = (s: string) => OPEN_HANDLER_SOURCE.indexOf(s);
+      assert.ok(at("File.Exists(file)") < at("Process.Start("));
+      assert.ok(at("Process.Start(") < at("File.WriteAllText("));
+      assert.ok(OPEN_HANDLER_SOURCE.includes(`"${READ_DIR}"`));
+    });
+
+    test("the real handler compiles and refuses bad or unknown stems (Windows)", { skip: process.platform !== "win32" }, () => {
+      const dir = tmp();
+      registerOpenHandler(dir, { reg: () => {} });
+      const exe = path.join(dir, OPEN_EXE);
+      // Never a stem with a file: that would open an editor.
+      for (const [arg, code] of [["awm-x:../evil", 2], ["awm-x:a b", 2], ["", 2], ["awm-x:missing", 3], ["awm-x:/missing/", 3]] as const) {
+        const r = spawnSync(exe, [arg], { windowsHide: true, timeout: 30_000 });
+        assert.equal(r.status, code, `${JSON.stringify(arg)} -> exit ${r.status}`);
+      }
+      assert.ok(!fs.existsSync(path.join(dir, READ_DIR)), "no marks");
     });
 
     test("applyToastReads sets marked inbox messages done and removes every mark", () => {
