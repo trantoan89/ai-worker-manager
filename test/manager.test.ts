@@ -222,6 +222,22 @@ describe("slots and preemption", () => {
     assert.ok(h.session("alice").closed, "alice closed");
   });
 
+  test("a worker at or over T1 is preempted for a waiting worker with a larger context", async () => {
+    h = new Harness({ maxOpen: 1, preempt: true, cacheTtlSec: 5, t1: 30_000, t2: 80_000 });
+    h.behaviors.set("alice", (s, text) => {
+      if (text === "/compact") return s.compact(10_000);
+      s.turn({ during: () => s.apiCall(40_000) });
+    });
+    h.start();
+    const a = h.send("alice", "one");
+    await h.until(() => h.msg(a).status === "done", "alice done");
+    h.store.updateWorker("bob", { context_tokens: 50_000 });
+    const b = h.send("bob", "two");
+    await h.until(() => h.msg(b).status === "done", "bob done");
+    assert.match(h.events("close", "alice")[0].detail!, /preempted for bob/);
+    assert.deepEqual(h.session("alice").sent.slice(1), [], "alice closed without compacting");
+  });
+
   test("an attached worker holds a slot", async () => {
     h = new Harness({ maxOpen: 1 }).start();
     const a = h.send("alice", "hi");

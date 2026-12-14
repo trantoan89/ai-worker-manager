@@ -406,7 +406,7 @@ const CONFIG_KEYS: [keyof typeof DEFAULTS | "dailyBudgetUsd" | "shutdownScript" 
   ["autoCompactWindow", "SDK auto-compaction window; it fires ~33K below. Must be >= t2 + turnHeadroom + 33K"],
   ["turnHeadroom", "Tokens one turn may add past t2 before auto-compaction"],
   ["bgHoldMaxSec", "Keep an idle worker with running background tasks open up to this long"],
-  ["preempt", "At maxOpen, close the least-recently-used idle worker (context < t1) for one with mail"],
+  ["preempt", "At maxOpen, close the least-recently-used idle worker (context < t1, or < the waiting worker's) for one with mail"],
   ["keepWarm", "Keep resting workers' prompt caches warm (no slot used); see below. Off by default"],
   ["maxHops", "Messages per thread before it is stopped and escalated to the human"],
   ["busyTimeoutSec", "A turn running longer is interrupted and the human told"],

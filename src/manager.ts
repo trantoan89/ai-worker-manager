@@ -367,7 +367,7 @@ export class Manager {
       if (slots <= 0) break;
       slots--;
       if (this.openCount() >= cfg.maxOpen) {
-        const victim = this.pickVictim(oldest);
+        const victim = this.pickVictim(oldest, w.name);
         if (!victim) break;
         await this.closeWorker(victim, `preempted for ${w.name}`);
       }
@@ -738,22 +738,28 @@ export class Manager {
 
   /**
    * An open worker that may be closed to make room: idle, no mail, no background
-   * tasks, context below T1. A worker at or over T1 would need a cold compaction
-   * on resume; it is left for idle compaction (step 3) to compact while warm.
+   * tasks, and context below T1 or below `forContext`, the context of the worker
+   * waiting for the slot. A worker at or over T1 would need a cold compaction on
+   * resume, so it is otherwise left for idle compaction (step 3) to compact while
+   * warm; it still gives way to a waiting worker with a larger context.
+   * Without `forContext` (counting spare slots for pool mail) only the T1 rule applies.
    */
-  private isVictim(name: string, oldest: Map<string, number>): boolean {
+  private isVictim(name: string, oldest: Map<string, number>, forContext?: number): boolean {
     const live = this.live.get(name);
     const r = this.store.worker(name);
     if (!live || r?.state !== "IDLE" || oldest.has(name) || live.inFlight || live.compacting || live.closing) return false;
-    return !live.session.bgTasks.length && (r.context_tokens ?? 0) < this.cfg.t1;
+    if (live.session.bgTasks.length) return false;
+    const ctx = r.context_tokens ?? 0;
+    return ctx < this.cfg.t1 || (forContext !== undefined && ctx < forContext);
   }
 
-  /** The idle worker unused the longest among the victims (`isVictim`). None when preemption is off. */
-  private pickVictim(oldest: Map<string, number>): string | undefined {
+  /** The idle worker unused the longest among the victims (`isVictim`) for closed worker `forName`. None when preemption is off. */
+  private pickVictim(oldest: Map<string, number>, forName: string): string | undefined {
     if (!this.cfg.preempt) return undefined;
+    const forContext = this.store.worker(forName)?.context_tokens ?? 0;
     let best: { name: string; t: number } | undefined;
     for (const [name, live] of this.live) {
-      if (!this.isVictim(name, oldest)) continue;
+      if (!this.isVictim(name, oldest, forContext)) continue;
       const t = live.session.lastApiTime ?? this.store.worker(name)?.last_api_time ?? 0;
       if (!best || t < best.t) best = { name, t };
     }
