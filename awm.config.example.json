@@ -11,22 +11,49 @@
   "turnHeadroom": 50000,
   "bgHoldMaxSec": 1800,
   "preempt": false,
+  "keepWarm": { "enabled": false, "maxIdleMin": null, "minContextTokens": 30000 },
   "maxHops": 20,
   "busyTimeoutSec": 3600,
   "goalTimeoutSec": 14400,
   "maxRetries": 3,
   "notify": true,
   "dailyBudgetUsd": 20,
+  "shutdownScript": null,
+  "shutdownScriptTimeoutSec": 30,
+  "claudeConfigDir": null,
   "inheritAuthFromUserSettings": true,
   "env": {},
   "settings": {},
-  "todo": { "file": "../my-project/TODO.md", "worker": "planner" },
+  "machine": "laptop",
+  "peers": {
+    "desktop": {
+      "passive": false,
+      "workers": ["planner"],
+      "ssh": "me@desktop.local",
+      "identity": "~/.ssh/id_ed25519",
+      "sshArgs": ["-p", "22"],
+      "as": null,
+      "awmDir": "/home/me/ai_worker_manager",
+      "config": "/home/me/ai_worker_manager/awm.config.json",
+      "command": null,
+      "pollSec": 45,
+      "timeoutSec": 60,
+      "forwardHuman": false
+    }
+  },
+  "todo": {
+    "file": "../my-project/TODO.md",
+    "worker": "planner",
+    "prompt": "The team has stopped, but {file} still has open items:\n{open}\n\nStart the next one or assign it, and update the file. Reminder {nudge} of {maxNudges}.",
+    "quietSec": 60,
+    "maxNudges": 2
+  },
   "workers": [
     {
       "name": "planner",
       "role": "Breaks requests from the human into tasks, assigns implementation to coder and review to reviewer, and reports results back to the human.",
       "workdir": "../my-project",
-      "instructions": "Keep the plan small and concrete. If the request is already a clear spec, pass it to the coder as it is instead of rewriting it. Let the coder and the reviewer run the review loop directly: tell the coder to send its finished change straight to the reviewer, to commit on the current branch once the reviewer approves, and only then to report to you with the commit id and test results. Do not re-check what the reviewer checks. When the coder reports the commit, send the human a summary: what changed, test results, and the commit id. Only escalate questions to the human that you cannot reasonably decide yourself."
+      "instructions": "Keep the plan small and concrete. If the request is already a clear spec, pass it to the coder as it is instead of rewriting it. Let the coder and the reviewer run the review loop directly: tell the coder to send its finished change straight to the reviewer, to commit on the current branch once the reviewer approves, and only then to report to you with the commit id and test results. Do not re-check what the reviewer checks. When the coder reports the commit, send the human a summary: what changed, test results, and the commit id. Ask the researcher pool when a task needs facts nobody on the team has checked. Only escalate questions to the human that you cannot reasonably decide yourself."
     },
     {
       "name": "coder",
@@ -41,6 +68,24 @@
       "workdir": "../my-project",
       "instructions": "Before approving, check that every risky behaviour in the change (security, data loss, or anything the tests do not cover) is shown by a test. If checking it would need code you are not allowed to run (a script, node -e, a manual try), do not approve on reading alone: list it as a numbered required change asking the coder to add a test that shows it, then run that test through npm test in the next review. Run each allowed command on its own, not chained with ;, && or loops, and use the Grep, Glob and Read tools to search files. Reply to whoever asked for the review.",
       "allowedTools": ["Read", "Glob", "Grep", "Bash(git diff:*)", "Bash(git log:*)", "Bash(git status:*)", "Bash(git show:*)", "Bash(npm test:*)", "Bash(npm run typecheck:*)"]
+    },
+    {
+      "name": "researcher",
+      "role": "Looks things up for the other workers (library and API behaviour, documentation, web pages, where something is in the code) and answers with the sources it checked. Does not edit files.",
+      "workdir": "../my-project",
+      "count": 2,
+      "sharedWorkdir": true,
+      "model": "claude-sonnet-5-5",
+      "effort": "medium",
+      "instructionsFile": "examples/prompts/researcher.md",
+      "allowedTools": ["Read", "Glob", "Grep", "WebSearch", "WebFetch"],
+      "disallowedTools": ["mcp__playwright__browser_file_upload"],
+      "mcpServers": {
+        "playwright": { "command": "cmd", "args": ["/c", "npx", "-y", "@playwright/mcp@0.0.86", "--browser", "chrome", "--headless", "--isolated"] }
+      },
+      "env": { "CLAUDE_CODE_SUBAGENT_MODEL": "sonnet", "GITHUB_TOKEN": null },
+      "keepWarm": false,
+      "notes": ".awm/notes/{name}.md"
     }
   ]
 }

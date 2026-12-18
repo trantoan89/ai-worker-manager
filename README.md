@@ -14,6 +14,8 @@ npm install
 cp awm.config.example.json awm.config.json   # then edit the workers
 ```
 
+The example sets every config key, most of them to their defaults. `null` means "unset", i.e. the default. Before you start, drop or edit the parts you don't use: the `peers` entry (otherwise the daemon tries to reach `desktop` over ssh), the `todo` path, and the `researcher` pool. That pool needs `examples/prompts/researcher.md`, and on Windows its Playwright MCP server runs through `cmd /c`. `awm help config` describes each key.
+
 Each worker has a `name` (its address), a `role`, a `workdir`, and optionally `model`, `effort`, `instructions` (or `instructionsFile`), `allowedTools`, `disallowedTools`, `mcpServers`, `env` and `notes`. Workers run with `permissionMode: "dontAsk"`, so anything not in `allowedTools` is denied, never asked.
 
 Long instructions are easier to read and edit in their own file: use `"instructionsFile": "prompts/planner.md"` (relative to the config file) instead of `"instructions"`. The file is read when the daemon starts, so restart it after editing; a worker whose instructions changed starts a new session from its notes file (DESIGN.md §9).
