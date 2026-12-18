@@ -28,6 +28,7 @@ import { newId, startOfToday, type MessageRow, type Store, type TurnKind, type W
 import { SEND_MESSAGE_TOOL, awmServer } from "./tools.ts";
 import { nudgeBody, nudgesFor, parseNudgeState, parseTodo, readTodo, todoHash, type TodoList } from "./todo.ts";
 import { transcriptFile } from "./watch.ts";
+import { transcriptCost } from "./adopt.ts";
 
 /** Injectable dependencies and timings (tests shrink the timings and fake the sessions). */
 export interface ManagerDeps {
@@ -896,13 +897,39 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
       promptHash: hash,
       retryAt: 0,
       failuresInRow: 0,
-      // A resumed session's total continues from what its transcript saved (DESIGN.md §14).
-      costBase: resume ? (r.session_cost ?? 0) : 0,
+      costBase: resume ? this.resumeCostBase(name, r, resume) : 0,
       lastOutage: null,
     });
     this.store.updateWorker(name, { state: "IDLE", idle_since: Date.now(), bg_tasks: 0, compacting_since: null });
     this.info(name, "open", resume ? `resume ${resume}` : "new session");
     return true;
+  }
+
+  /**
+   * A resumed session's running total continues from the transcript's last `cost-state`
+   * record (DESIGN.md §14). Claude Code writes that record as its process exits, and
+   * `close()` kills the process, so the record can miss the last turns. Then the
+   * resumed total starts below `workers.session_cost`. The old base would make the next
+   * total look like a reset (counted in full) or hide that turn's cost, so the base
+   * becomes the saved total. A saved total above ours (an attach) keeps ours, so the
+   * attached spend counts with the next turn (§11).
+   */
+  private resumeCostBase(name: string, r: WorkerRow, sessionId: string): number {
+    const ours = r.session_cost;
+    let saved: number | null = null;
+    try {
+      const file = transcriptFile(claudeConfigDir(this.cfg), this.workerConfig(name).workdir, sessionId);
+      saved = file ? transcriptCost(file) : null;
+    } catch {
+      /* unreadable: keep ours */
+    }
+    if (saved == null) return ours ?? 0;
+    if (ours == null) return saved;
+    if (saved < ours) {
+      this.info(name, "cost-base", `transcript saved $${saved.toFixed(2)}, $${(ours - saved).toFixed(2)} below the last recorded total: its last turns were not saved; counting from the saved total`);
+      return saved;
+    }
+    return ours;
   }
 
   private async deliver(name: string) {

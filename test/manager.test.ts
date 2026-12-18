@@ -845,6 +845,42 @@ describe("cost tracking", () => {
     assert.equal(h.store.costSince(0), 0.75);
   });
 
+  /** alice works, is preempted for bob, then resumed after `between` changes what her transcript saved. */
+  const resumeAfter = async (turnsBefore: number, between: (id: string) => void) => {
+    h = new Harness({ maxOpen: 1, preempt: true }).start();
+    for (let i = 0; i < turnsBefore; i++) {
+      const a = h.send("alice", `turn ${i}`);
+      await h.until(() => h.msg(a).status === "done", `alice turn ${i}`);
+    }
+    const id = h.session("alice").sessionId!;
+    const b = h.send("bob", "two");
+    await h.until(() => h.msg(b).status === "done" && h.worker("alice").state === "CLOSED", "bob done, alice closed");
+    between(id);
+    const a = h.send("alice", "again");
+    await h.until(() => h.msg(a).status === "done", "alice done again");
+  };
+
+  test("a resumed session whose transcript lost its last turns' cost counts only the new turn", async () => {
+    // Claude Code saved $0.10 (its process was killed before writing the rest), so the resumed
+    // total restarts there: $0.35 after the new turn, below our base of $0.50.
+    await resumeAfter(2, (id) => {
+      h.costBySession.set(id, 0.1);
+      h.appendTranscript(id, { type: "cost-state", sessionId: id, totalCostUSD: 0.1 });
+    });
+    assert.equal(spent("alice"), 0.75, "3 turns at $0.25, not $0.50 + $0.35");
+    assert.equal(h.worker("alice").session_cost, 0.35);
+    assert.equal(h.events("cost-base").length, 1);
+  });
+
+  test("spend in the transcript beyond our total (an attach) counts with the next turn", async () => {
+    await resumeAfter(1, (id) => {
+      h.costBySession.set(id, 0.65);
+      h.appendTranscript(id, { type: "cost-state", sessionId: id, totalCostUSD: 0.65 });
+    });
+    assert.equal(spent("alice"), 0.9, "$0.25 + $0.40 attached + $0.25");
+    assert.equal(h.events("cost-base").length, 0);
+  });
+
   test("a /compact turn is counted", async () => {
     h = new Harness({ t1: 30_000, t2: 80_000 });
     h.initialTokens = 40_000;
