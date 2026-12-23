@@ -57,6 +57,7 @@ bin/awm supervise                         # daemon with crash restarts + rotatin
 | `adopt` | refuses while the daemon runs; sets the worker's `session_id` and `session_cost` |
 | `reset` | sets `workers.request = reset`; without a daemon, clears the session itself (`Store.dropSession`) |
 | `compact` | sets `workers.request = compact`; the daemon clears it when the compaction has ended, and the CLI reads the outcome from the events (DESIGN.md §7) |
+| (`compact_context` tool) | not a command: a worker with `selfCompact` sets the same request itself, plus `workers.self_compact` (DESIGN.md §7) |
 | `goal` | inserts a message with `kind = goal` (DESIGN.md §18) |
 | `relay --peer <p>` | run by a peer machine over ssh: stores its pushed messages, returns ours (DESIGN.md §17) |
 | `sync [<p>]` | one relay round with a peer, like the daemon's |
@@ -100,6 +101,8 @@ The daemon writes `meta.heartbeat` every tick. The CLI treats a heartbeat older 
 - `workerEnv` sets `AWM_WORKER`, which `awm send` uses as the sender and `awm job` as the job's owner.
 
 **Keeping caches warm** (`src/keepwarm.ts`, DESIGN.md §20, off by default). When a worker has `keepWarm` on, `options()` points its `ANTHROPIC_BASE_URL` at `CacheProxy` (127.0.0.1, path `/w/<worker>`), which forwards to the real base URL and keeps the worker's last main-thread request in memory. `Manager.keepWarm` re-sends it with `max_tokens: 0` every `cacheTtlSec − cacheMarginSec` while the worker is closed or idle, up to `maxIdleMin` (default: the model's break-even, 24 refreshes on Opus 5.5), and not when the team is done unless the worker's newest message went to the human. A refresh moves `workers.last_api_time` (so `deliver()` takes the later of it and the session's time) and adds a `usage` row with kind `keep-warm`, priced by the `PRICES` table. Compaction, attach and reset invalidate the stored request. Tests fake the proxy through `ManagerDeps.cacheProxy` and `Harness.onApi`.
+
+**Self-compaction** (`src/self-compact.ts`, DESIGN.md §7, off by default). With `selfCompact` on, the worker's `awm` server also has `compact_context(keep?, next?)`. It only sets `workers.request = compact` and `workers.self_compact` (= `keep`, the focus text of `/compact`), so `compactRequested` runs it once the turn has ended. `next` is queued at once as a `kind = continue` message, which the pending request holds back until after the compaction. `checkHumanReply` skips a turn that ended this way and counts its human mail for the next one (`live.owedReply`). Tests: `test/self-compact.test.ts`, which calls the tool through the registered MCP server.
 
 **Detached jobs** (`src/jobs.ts`, DESIGN.md §8). `awm job <name> '<cmd>'` records a `jobs` row and starts `awm job-run <id>` detached (own process group / session), which runs the command with output to a log, then ends the row and mails the owner in one transaction (`endJob`; only the first end counts, so a stop, a sweep and the runner cannot both report). The daemon's `sweepJobs` (every `jobSweepMs`) marks jobs whose runner died `lost`. Running jobs make `teamDone()` false. Tests fake runner liveness via `ManagerDeps.jobAlive`.
 

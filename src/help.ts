@@ -8,6 +8,7 @@ import path from "node:path";
 import { configPath, DEFAULT_ALLOWED_TOOLS, DEFAULTS, loadConfig, ROOT, type Config } from "./config.ts";
 import { paint } from "./format.ts";
 import { KEEP_WARM_DEFAULTS } from "./keepwarm.ts";
+import { SELF_COMPACT_DEFAULTS } from "./self-compact.ts";
 import { TODO_DEFAULTS } from "./todo.ts";
 
 type Row = [term: string, text: string];
@@ -431,6 +432,7 @@ const CONFIG_KEYS: [keyof typeof DEFAULTS | "dailyBudgetUsd" | "shutdownScript" 
   ["bgHoldMaxSec", "Keep an idle worker with running background tasks open up to this long"],
   ["preempt", "At maxOpen, close the least-recently-used idle worker (context < t1) for one with mail"],
   ["keepWarm", "Keep resting workers' prompt caches warm (no slot used); see below. Off by default"],
+  ["selfCompact", "Let workers decide when to compact their own context (compact_context tool); see below. Off by default"],
   ["maxHops", "Messages per thread before it is stopped and escalated to the human"],
   ["busyTimeoutSec", "A turn running longer is interrupted and the human told"],
   ["goalTimeoutSec", "The same for a worker with a goal (awm goal), whose turn runs until the goal is met"],
@@ -461,6 +463,7 @@ const WORKER_KEYS: Row[] = [
   ["mcpServers", "Extra MCP servers, as in .mcp.json; their tools are allowed."],
   ["env", "Env vars over the top-level env (its value wins); null drops a key.\nApplies at the worker's next session open."],
   ["keepWarm", "true / false, or keepWarm keys over the top-level ones (see below)."],
+  ["selfCompact", "true / false, or selfCompact keys over the top-level ones (see below)."],
   ["notes", "Its notes/handoff file. Default: <dataDir>/notes/<name>.md."],
   ["count", "Make a pool: workers <name>-1..<name>-N; put {name} in workdir."],
   ["sharedWorkdir", "With count: let the members share one workdir."],
@@ -478,6 +481,11 @@ const KEEP_WARM_KEYS: Row[] = [
   ["enabled", `Route the worker's API calls through a local proxy and, while it rests,\nreplay its last request with max_tokens 0 shortly before the cache expires.\nEach refresh costs one cache read ($0.20 per million context tokens on Opus 5.5). Default: false.`],
   ["maxIdleMin", "Stop refreshing after this many idle minutes.\nDefault: unset = the model's break-even point (24 refreshes, ~110 min, on Opus 5.5)."],
   ["minContextTokens", `Do not keep a smaller context warm. Default: ${KEEP_WARM_DEFAULTS.minContextTokens}.`],
+];
+
+const SELF_COMPACT_KEYS: Row[] = [
+  ["enabled", `Give the worker a compact_context tool, its context size with each delivery, and\nguidance on when to compact. It runs when the turn ends; the worker can leave itself\na note to go on with. t1/t2 still apply. Default: false.`],
+  ["minContextTokens", `Refuse to compact a smaller context. Default: ${SELF_COMPACT_DEFAULTS.minContextTokens}.`],
 ];
 
 const show = (v: unknown) => (v === undefined ? "unset" : JSON.stringify(v));
@@ -522,6 +530,7 @@ function configLines(full: boolean): string[] {
   out.push("", bold("Worker keys") + gray(" (each entry of `workers`)"), ...rows(WORKER_KEYS, 2, 16));
   out.push("", bold("Todo keys") + gray(" (the `todo` object; DESIGN.md §19)"), ...rows(TODO_KEYS, 2, 16));
   out.push("", bold("Keep-warm keys") + gray(" (the `keepWarm` object, top level or per worker; DESIGN.md §20)"), ...rows(KEEP_WARM_KEYS, 2, 18));
+  out.push("", bold("Self-compact keys") + gray(" (the `selfCompact` object, top level or per worker; DESIGN.md §7)"), ...rows(SELF_COMPACT_KEYS, 2, 18));
   return out;
 }
 

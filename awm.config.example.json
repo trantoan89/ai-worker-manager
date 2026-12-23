@@ -12,6 +12,7 @@
   "bgHoldMaxSec": 1800,
   "preempt": false,
   "keepWarm": { "enabled": false, "maxIdleMin": null, "minContextTokens": 30000 },
+  "selfCompact": { "enabled": false, "minContextTokens": 60000 },
   "maxHops": 20,
   "busyTimeoutSec": 3600,
   "goalTimeoutSec": 14400,
@@ -85,6 +86,7 @@
       },
       "env": { "CLAUDE_CODE_SUBAGENT_MODEL": "sonnet", "GITHUB_TOKEN": null },
       "keepWarm": false,
+      "selfCompact": false,
       "notes": ".awm/notes/{name}.md"
     }
   ]

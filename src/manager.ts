@@ -9,6 +9,7 @@ import {
   keepWarmFor,
   pools,
   readUserAuth,
+  selfCompactFor,
   transcriptExists,
   workerEnv,
   type Config,
@@ -25,7 +26,7 @@ import { breakEvenRefreshes, CacheProxy, priceOf, refreshCost, type CacheProxyLi
 import { relayRound, sshTransport, type RelayTransport } from "./peers.ts";
 import { runScript, SHUTDOWN_DELAY_SEC, shutdownCommand, shutdownComputer } from "./power.ts";
 import { newId, startOfToday, type MessageRow, type Store, type TurnKind, type WorkerRow } from "./store.ts";
-import { SEND_MESSAGE_TOOL, awmServer } from "./tools.ts";
+import { COMPACT_TOOL, SEND_MESSAGE_TOOL, awmServer } from "./tools.ts";
 import { nudgeBody, nudgesFor, parseNudgeState, parseTodo, readTodo, todoHash, type TodoList } from "./todo.ts";
 import { transcriptFile } from "./watch.ts";
 import { transcriptCost } from "./adopt.ts";
@@ -194,6 +195,8 @@ interface Live {
   turnStart?: number;
   /** deliver() sent a note as a turn of its own before a goal, and awaits its result itself. */
   prep?: boolean;
+  /** Human mail of a turn that ended to compact itself and go on after: still to be answered (`checkHumanReply`). */
+  owedReply?: string[];
 }
 
 /** The scheduler daemon (DESIGN.md §5–§8). */
@@ -988,7 +991,11 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
           const g: WorkerGoal = { condition: goalCondition(goal.body), from: goal.from_name, msgId: goal.id, setAt: Date.now() };
           this.store.updateWorker(name, { goal: JSON.stringify(g) });
         }
-      } else s.send(formatBatch(msgs, live.preface));
+      } else {
+        // A worker that decides when to compact is told its size (after a compaction just now: the new one).
+        const size = selfCompactFor(this.cfg, this.workerConfig(name)).enabled ? this.store.worker(name)?.context_tokens : null;
+        s.send(formatBatch(msgs, live.preface, size ?? undefined));
+      }
       live.preface = undefined;
       if (live.promptHash) {
         this.store.updateWorker(name, { prompt_hash: live.promptHash });
@@ -1007,13 +1014,16 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
   /**
    * Sends /compact and waits for its result. The caller sets `live.compacting`
    * synchronously, before its first await. Throws if the compaction did not
-   * finish or failed. Success also answers a pending `awm compact`.
+   * finish or failed. Success also answers a pending `awm compact`, or the
+   * worker's own request, whose `keep` text goes to /compact as its focus.
    */
   private async compact(name: string, live: Live, tokens: number, why: string) {
     const s = live.session;
     this.store.updateWorker(name, { state: "COMPACTING" });
     this.info(name, "compact-start", `${tokens} tokens ${why}`);
-    s.send("/compact");
+    const row = this.store.worker(name);
+    const keep = row?.request === "compact" ? row.self_compact : null;
+    s.send(keep ? `/compact ${keep}` : "/compact");
     const cr = await s.nextResult(this.deps.compactTimeoutMs);
     live.compacting = false;
     if (!cr || s.ended || live.closing) throw new Error("compaction did not finish");
@@ -1034,20 +1044,22 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
    * for the small compacted context's cache is not worth it. It stays open when
    * mail arrived meanwhile (delivered next, warm) or background tasks run
    * (closing would stop them; step 3 closes it as usual). `at = "request"`
-   * (`awm compact`): the same, whatever the context size.
+   * (`awm compact`, or the worker's own compact_context): the same, whatever
+   * the context size.
    */
   private async compactIdle(name: string, lastApi: number, at: "T1" | "T2" | "request" = "T1") {
     const live = this.live.get(name);
     if (!live) return;
     const s = live.session;
     const asked = at === "request";
+    const self = asked && this.store.worker(name)?.self_compact != null;
     const limit = asked ? 0 : at === "T2" ? this.cfg.t2 : this.cfg.t1;
     let failed = false;
     // Claim synchronously, before the first await.
     live.compacting = true;
     live.idleCompactFor = lastApi;
     this.store.updateWorker(name, { state: "COMPACTING" });
-    let reason = asked ? "compacted on request" : at === "T2" ? "compacted while idle, over T2" : "compacted while idle, before the cache expired";
+    let reason = self ? "compacted at its own request" : asked ? "compacted on request" : at === "T2" ? "compacted while idle, over T2" : "compacted while idle, before the cache expired";
     try {
       const tokens = (await s.contextTokens()) ?? this.store.worker(name)?.context_tokens ?? 0;
       if (tokens < limit) {
@@ -1060,7 +1072,7 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
         return;
       }
       const left = Math.max(0, Math.round((lastApi + this.cfg.cacheTtlSec * 1000 - Date.now()) / 1000));
-      const why = asked ? "on request (awm compact)" : `>= ${at} (${limit})`;
+      const why = self ? "at its own request (compact_context)" : asked ? "on request (awm compact)" : `>= ${at} (${limit})`;
       await this.compact(name, live, tokens, `${why}, idle, ${asked && !left ? "cache cold" : `cache expires in ${left} s`}${live.extra ? ", opened beyond M" : ""}`);
     } catch (e) {
       live.compacting = false;
@@ -1138,13 +1150,22 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
    * turn handled mail from the human (here or `<peer>/human`) and the worker sent
    * nothing at all since the batch was claimed, its final text goes to the human
    * as its reply. A turn that sent anything (e.g. passed the work on) is left alone.
+   * So is one that ended to compact itself and go on (DESIGN.md §7): its text is no
+   * answer. The mail counts for the turn after the compaction instead (`owedReply`).
    */
   private checkHumanReply(name: string, ids: string[], since: number, text: string) {
     // A goal gets its own report (afterGoalTurn), not the final text as a reply.
+    const live = this.live.get(name);
+    const owed = live?.owedReply ?? [];
+    if (live) live.owedReply = undefined;
     const fromHuman = this.store
-      .messages(ids)
+      .messages([...new Set([...owed, ...ids])])
       .filter((m) => m.kind !== "goal" && (m.from_name === "human" || m.from_name.endsWith("/human")));
     if (!fromHuman.length || this.store.sentSince(name, since) > 0) return;
+    if (live && this.store.queued(name).some((m) => m.kind === "continue")) {
+      live.owedReply = fromHuman.map((m) => m.id);
+      return;
+    }
     const last = fromHuman.at(-1)!;
     if (!text.trim()) {
       this.info(name, "no-reply", `turn ended without a message or final text; human message(s) ${fromHuman.map((m) => m.id).join(",")}`);
@@ -1540,6 +1561,7 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
       allowedTools: [
         ...(w.allowedTools ?? DEFAULT_ALLOWED_TOOLS),
         SEND_MESSAGE_TOOL,
+        ...(selfCompactFor(cfg, w).enabled ? [COMPACT_TOOL] : []),
         ...Object.keys(w.mcpServers ?? {}).map((s) => `mcp__${s}`),
       ],
       disallowedTools: w.disallowedTools ?? [],
@@ -1713,7 +1735,8 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
   }
 
   /**
-   * Starts the compactions asked for with `awm compact` (DESIGN.md §7), at most
+   * Starts the compactions asked for with `awm compact`, or by a worker itself
+   * with compact_context (`self_compact`; DESIGN.md §7), at most
    * `slots` of them: they are API calls, held back like deliveries. An idle
    * worker is compacted in place, a closed one through `compactClosed` (a free
    * slot, else the one session beyond M; without either it waits for a later

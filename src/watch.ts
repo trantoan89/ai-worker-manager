@@ -10,7 +10,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { findTranscripts, projectDirName } from "./adopt.ts";
 import { ktok, paint, type Style } from "./format.ts";
 import type { Store } from "./store.ts";
-import { SEND_MESSAGE_TOOL } from "./tools.ts";
+import { COMPACT_TOOL, SEND_MESSAGE_TOOL } from "./tools.ts";
 
 /** One line of output: its parts are painted separately, the text is cut to the width. */
 interface Line {
@@ -51,6 +51,7 @@ function clip(text: string, max: number, verbose?: boolean): string[] {
 /** `mcp__awm__send_message` → `send_message`, `mcp__github__get_issue` → `github:get_issue`. */
 export function toolLabel(name: string): string {
   if (name === SEND_MESSAGE_TOOL) return "send_message";
+  if (name === COMPACT_TOOL) return "compact_context";
   const m = /^mcp__(.+?)__(.+)$/.exec(name);
   return m ? `${m[1]}:${m[2]}` : name;
 }

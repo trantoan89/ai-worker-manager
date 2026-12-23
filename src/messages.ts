@@ -1,4 +1,5 @@
 import { mayUsePeer, NAME_RE, parsePeerAddress, pools, RESERVED_NAMES, type Config } from "./config.ts";
+import { ktok } from "./format.ts";
 import { CLEAR_GOAL, goalCondition, isClear } from "./goal.ts";
 import { newId, type MessageRow, type Store } from "./store.ts";
 
@@ -137,11 +138,15 @@ export function releaseScheduled(store: Store, now: number): MessageRow[] {
   return store.releaseDue(now, (to) => parsePeerAddress(to) !== null);
 }
 
-/** Text of one delivery: all queued messages in one prompt (DESIGN.md §7). */
-export function formatBatch(msgs: MessageRow[], preface?: string): string {
+/**
+ * Text of one delivery: all queued messages in one prompt (DESIGN.md §7).
+ * `contextTokens`: the worker's context size, told to one that decides itself when to compact.
+ */
+export function formatBatch(msgs: MessageRow[], preface?: string, contextTokens?: number): string {
   const parts: string[] = [];
   if (preface) parts.push(preface, "");
   parts.push(`You have ${msgs.length} new message${msgs.length === 1 ? "" : "s"}.`);
+  if (contextTokens) parts.push(`Your context is about ${ktok(contextTokens)} tokens.`);
   for (const m of msgs) {
     const head = [
       `--- message id=${m.id}`,

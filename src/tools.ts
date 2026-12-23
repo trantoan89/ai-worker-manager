@@ -1,16 +1,20 @@
 import { createSdkMcpServer, tool } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
-import { AWM_SERVER, type Config } from "./config.ts";
+import { AWM_SERVER, selfCompactFor, type Config } from "./config.ts";
 import { sendMessage } from "./messages.ts";
+import { requestSelfCompact } from "./self-compact.ts";
 import type { Store } from "./store.ts";
 
 export const SEND_MESSAGE_TOOL = `mcp__${AWM_SERVER}__send_message`;
+export const COMPACT_TOOL = `mcp__${AWM_SERVER}__compact_context`;
 
 /**
  * One server per worker: the handler is not told which session called it, so
  * the worker's name is captured here (DESIGN.md §9).
  */
 export function awmServer(store: Store, cfg: Config, worker: string, onSent: (to: string) => void) {
+  const self = cfg.workers.find((w) => w.name === worker);
+  const compact = self && selfCompactFor(cfg, self);
   return createSdkMcpServer({
     name: AWM_SERVER,
     version: "1.0.0",
@@ -31,6 +35,24 @@ export function awmServer(store: Store, cfg: Config, worker: string, onSent: (to
           return { content: [{ type: "text", text: `Sent. message id=${r.id}` }] };
         },
       ),
+      // Only for a worker that may compact itself (`selfCompact`, DESIGN.md §7).
+      ...(compact?.enabled
+        ? [
+            tool(
+              "compact_context",
+              "Compact your own conversation: it is replaced by a summary once your turn ends. Update your notes file first, call this last, then end your turn.",
+              {
+                keep: z.string().optional().describe("What the summary must keep, e.g. the open task, decisions, file paths, ids of messages still to answer"),
+                next: z.string().optional().describe("If you have work left: what to go on with. You get it as a message right after the compaction. Without it you stop until new mail arrives"),
+              },
+              async (args) => {
+                const r = requestSelfCompact(store, compact, worker, args);
+                if (!r.ok) return { content: [{ type: "text", text: `Error: ${r.error}` }], isError: true };
+                return { content: [{ type: "text", text: r.text }] };
+              },
+            ),
+          ]
+        : []),
     ],
   });
 }

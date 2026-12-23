@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { protectedDir } from "./hooks.ts";
 import { KEEP_WARM_DEFAULTS, type KeepWarmConfig } from "./keepwarm.ts";
+import { SELF_COMPACT_DEFAULTS, type SelfCompactConfig } from "./self-compact.ts";
 import { checkTodo, type TodoConfig } from "./todo.ts";
 
 export const ROOT = path.resolve(import.meta.dirname, "..");
@@ -52,6 +53,8 @@ export interface WorkerConfig {
   env?: Record<string, string | null>;
   /** Keep this worker's cache warm while it rests (DESIGN.md §20): true/false, or keys over the top-level `keepWarm`. */
   keepWarm?: boolean | Partial<KeepWarmConfig>;
+  /** Let this worker decide when to compact its context (DESIGN.md §7): true/false, or keys over the top-level `selfCompact`. */
+  selfCompact?: boolean | Partial<SelfCompactConfig>;
   /** Notes/handoff file. Default: <dataDir>/notes/<name>.md */
   notes?: string;
   /**
@@ -124,6 +127,8 @@ export interface Config {
   preempt: boolean;
   /** Keeping caches warm while workers rest (DESIGN.md §20); each worker may override it. */
   keepWarm: KeepWarmConfig;
+  /** Workers may compact their own context with a compact_context tool (DESIGN.md §7); each worker may override it. */
+  selfCompact: SelfCompactConfig;
   maxHops: number;
   busyTimeoutSec: number;
   /**
@@ -174,6 +179,7 @@ export const DEFAULTS = {
   bgHoldMaxSec: 1800,
   preempt: false,
   keepWarm: KEEP_WARM_DEFAULTS,
+  selfCompact: SELF_COMPACT_DEFAULTS,
   maxHops: 20,
   busyTimeoutSec: 3600,
   goalTimeoutSec: 14_400,
@@ -235,7 +241,10 @@ export function loadConfig(file = configPath()): Config {
   if (todo) c.todo = todo;
   else delete c.todo;
   c.keepWarm = { ...KEEP_WARM_DEFAULTS, ...checkKeepWarm(c.keepWarm, "keepWarm") };
+  c.selfCompact = { ...SELF_COMPACT_DEFAULTS, ...checkSelfCompact(c.selfCompact, "selfCompact") };
   for (const w of c.workers) {
+    if (w.selfCompact === null) delete w.selfCompact;
+    if (w.selfCompact !== undefined) w.selfCompact = checkSelfCompact(w.selfCompact, `${w.name}: selfCompact`);
     if (w.keepWarm === null) delete w.keepWarm;
     if (w.keepWarm !== undefined && typeof w.keepWarm !== "boolean") w.keepWarm = checkKeepWarm(w.keepWarm, `${w.name}: keepWarm`);
   }
@@ -287,6 +296,28 @@ function checkKeepWarm(v: unknown, where: string): Partial<KeepWarmConfig> {
     throw new Error(`${where}.minContextTokens must be a number >= 0, got ${JSON.stringify(o.minContextTokens)}`);
   }
   return o as Partial<KeepWarmConfig>;
+}
+
+/** Validates a `selfCompact` block (all keys optional). */
+function checkSelfCompact(v: unknown, where: string): Partial<SelfCompactConfig> {
+  if (v === undefined || v === null) return {};
+  if (typeof v === "boolean") return { enabled: v };
+  if (typeof v !== "object" || Array.isArray(v)) throw new Error(`${where} must be true, false or an object, got ${JSON.stringify(v)}`);
+  const o = v as Record<string, unknown>;
+  for (const k of Object.keys(o)) {
+    if (!["enabled", "minContextTokens"].includes(k)) throw new Error(`${where}: unknown key "${k}" (enabled, minContextTokens)`);
+  }
+  if (o.enabled !== undefined && typeof o.enabled !== "boolean") throw new Error(`${where}.enabled must be true or false, got ${JSON.stringify(o.enabled)}`);
+  if (o.minContextTokens !== undefined && !(typeof o.minContextTokens === "number" && o.minContextTokens >= 0)) {
+    throw new Error(`${where}.minContextTokens must be a number >= 0, got ${JSON.stringify(o.minContextTokens)}`);
+  }
+  return o as Partial<SelfCompactConfig>;
+}
+
+/** A worker's self-compaction settings: the top-level block, then the worker's own (DESIGN.md §7). */
+export function selfCompactFor(cfg: Pick<Config, "selfCompact">, w: Pick<WorkerConfig, "selfCompact">): SelfCompactConfig {
+  const own = w.selfCompact;
+  return { ...cfg.selfCompact, ...(typeof own === "boolean" ? { enabled: own } : own) };
 }
 
 /** A worker's keep-warm settings: the top-level block, then the worker's own (DESIGN.md §20). */

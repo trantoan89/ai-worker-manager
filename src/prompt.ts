@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { CLI_PATH, mayUsePeer, pools, type Config, type WorkerConfig } from "./config.ts";
+import { CLI_PATH, mayUsePeer, pools, selfCompactFor, type Config, type WorkerConfig } from "./config.ts";
+import { ktok } from "./format.ts";
 import type { DirEntry } from "./store.ts";
 
 const fwd = (p: string) => p.replaceAll("\\", "/");
@@ -74,6 +75,22 @@ When every worker has stopped and [ ] items are left, the manager sends you a re
 `;
 }
 
+/** How the worker decides when to compact its own context (DESIGN.md §7). Empty without `selfCompact`. */
+function compactSection(cfg: Config, w: WorkerConfig): string {
+  const c = selfCompactFor(cfg, w);
+  if (!c.enabled) return "";
+  return `
+## Compacting your context
+
+You decide when your conversation is compacted (replaced by a summary), with the \`compact_context\` tool. Every step you take reads the whole conversation again, so one full of things you no longer need costs money and distracts you. Each delivery tells you how large your context is.
+- Compact at a break in the work, when much of the conversation is no longer needed: a task is finished and the next one does not build on its details, or a long investigation has led to a conclusion you have written down.
+- Do not compact in the middle of a step, or while you still need the details (exact code, output, wording) you have read. It is refused below ${ktok(c.minContextTokens)} tokens.
+- Before it, bring your notes file up to date and send the messages you owe. Then call \`compact_context\` last and end your turn: the compaction runs when the turn ends.
+- In \`keep\`, say what the summary must keep. If you have work left, say in \`next\` what to go on with: you get it as a message right after. Without \`next\` you stop until new mail arrives.
+- You do not have to compact: the manager does it before a delivery above ${ktok(cfg.t2)} tokens (${ktok(cfg.t1)} when you have rested for more than ${Math.round(cfg.cacheTtlSec / 60)} min), but then not at a moment you chose.
+`;
+}
+
 /** Appended to the Claude Code preset system prompt (DESIGN.md §9). Kept stable so it caches. */
 export function systemPromptAppend(cfg: Config, w: WorkerConfig, peerDirs = new Map<string, DirEntry[] | undefined>()): string {
   const poolLines = [...pools(cfg)].map(([pool, members]) => {
@@ -123,7 +140,7 @@ ${peerSection(cfg, w, peerDirs)}
 
 Keep your notes file up to date: ${fwd(w.notes!)}
 Record goals, decisions, current state and open items there. Update it at milestones (a new task, a decision, a finished step), not after every message. Your conversation may be compacted or lost; the notes file is how you recover. You may always read and write it, whatever your other tool permissions.
-${todoSection(cfg, w)}
+${compactSection(cfg, w)}${todoSection(cfg, w)}
 ## Long-running jobs
 
 Do not leave background shells running when you end your turn: they are stopped when your session closes.

@@ -11,7 +11,7 @@ export type WorkerState = "CLOSED" | "STARTING" | "IDLE" | "BUSY" | "COMPACTING"
 export type MessageStatus = "queued" | "in_flight" | "done" | "failed" | "blocked" | "outbound" | "scheduled" | "cancelled";
 /**
  * reset: drop the session, so the next open starts a new one from the notes file (`awm reset`).
- * compact: compact the session whatever its size (`awm compact`); stays set until the compaction has ended.
+ * compact: compact the session whatever its size (`awm compact`, or the worker's own compact_context); stays set until the compaction has ended.
  */
 export type WorkerRequest = "attach" | "attach-interrupt" | "detach" | "reset" | "compact";
 
@@ -44,6 +44,12 @@ export interface WorkerRow {
    * JSON WorkerGoal (src/goal.ts), or null when none is set.
    */
   goal: string | null;
+  /**
+   * Who asked for the pending `compact` request (DESIGN.md §7): null = the human
+   * (`awm compact`); else the worker itself, and what it wants the summary to
+   * keep ("" = nothing in particular). Means nothing without that request.
+   */
+  self_compact: string | null;
 }
 
 /** One finished turn (including /compact turns) and what it cost. */
@@ -123,13 +129,17 @@ export interface MessageRow {
   attempts: number;
   /** For a message sent to a pool: the pool's name, kept after to_name is set to the member it was assigned to. */
   pool?: string | null;
-  /** "goal": `awm goal`, delivered alone as a bare /goal command (DESIGN.md §18); null for a normal message. */
+  /**
+   * "goal": `awm goal`, delivered alone as a bare /goal command (DESIGN.md §18).
+   * "continue": a worker's note to itself for after the compaction it asked for (§7), delivered like any mail.
+   * null for a normal message.
+   */
   kind?: MessageKind | null;
   /** For a scheduled message: when it is queued (ms). Kept after that. */
   due?: number | null;
 }
 
-export type MessageKind = "goal";
+export type MessageKind = "goal" | "continue";
 
 /** Relay state of another machine (DESIGN.md §17). */
 export interface PeerRow {
@@ -179,6 +189,7 @@ const WORKER_COLUMNS = new Set([
   "prompt_hash",
   "compacting_since",
   "goal",
+  "self_compact",
 ]);
 
 /** Local midnight of the current day, in ms. */
@@ -303,6 +314,7 @@ export class Store {
     if (!cols.some((c) => c.name === "prompt_hash")) this.db.exec("ALTER TABLE workers ADD COLUMN prompt_hash TEXT");
     if (!cols.some((c) => c.name === "compacting_since")) this.db.exec("ALTER TABLE workers ADD COLUMN compacting_since INTEGER");
     if (!cols.some((c) => c.name === "goal")) this.db.exec("ALTER TABLE workers ADD COLUMN goal TEXT");
+    if (!cols.some((c) => c.name === "self_compact")) this.db.exec("ALTER TABLE workers ADD COLUMN self_compact TEXT");
     const mcols = this.db.prepare("PRAGMA table_info(messages)").all() as unknown as { name: string }[];
     if (!mcols.some((c) => c.name === "pool")) this.db.exec("ALTER TABLE messages ADD COLUMN pool TEXT");
     if (!mcols.some((c) => c.name === "kind")) this.db.exec("ALTER TABLE messages ADD COLUMN kind TEXT");
@@ -369,8 +381,18 @@ export class Store {
   /** Sets `request` if the worker is not attached and has no other request pending. Returns whether it did. */
   requestIfFree(name: string, request: WorkerRequest): boolean {
     const r = this.db
-      .prepare("UPDATE workers SET request = ? WHERE name = ? AND state != 'ATTACHED' AND (request IS NULL OR request = ?)")
+      .prepare(
+        "UPDATE workers SET request = ?, self_compact = CASE WHEN request IS NULL THEN NULL ELSE self_compact END WHERE name = ? AND state != 'ATTACHED' AND (request IS NULL OR request = ?)",
+      )
       .run(request, name, request);
+    return Number(r.changes) === 1;
+  }
+
+  /** requestIfFree("compact") by the worker itself: `keep` is what the summary must keep ("" = nothing given). */
+  requestSelfCompact(name: string, keep: string): boolean {
+    const r = this.db
+      .prepare("UPDATE workers SET request = 'compact', self_compact = ? WHERE name = ? AND state != 'ATTACHED' AND (request IS NULL OR request = 'compact')")
+      .run(keep, name);
     return Number(r.changes) === 1;
   }
 

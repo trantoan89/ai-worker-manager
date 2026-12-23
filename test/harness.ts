@@ -18,7 +18,7 @@ import { Store, type MessageRow, type WorkerRow } from "../src/store.ts";
 export type Behavior = (s: FakeSession, text: string) => void;
 
 /** Default: "/compact" compacts to 10K tokens, anything else is answered successfully. */
-export const answer: Behavior = (s, text) => (text === "/compact" ? s.compact(10_000) : s.turn());
+export const answer: Behavior = (s, text) => (/^\/compact\b/.test(text) ? s.compact(10_000) : s.turn());
 
 type ResultSubtype = "success" | "error_during_execution";
 
@@ -251,6 +251,7 @@ export class Harness {
       bgHoldMaxSec: 60,
       preempt: false,
       keepWarm: { enabled: false, minContextTokens: 0 },
+      selfCompact: { enabled: false, minContextTokens: 0 },
       maxHops: 20,
       busyTimeoutSec: 60,
       goalTimeoutSec: 120,

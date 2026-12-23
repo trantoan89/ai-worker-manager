@@ -32,6 +32,7 @@ AI Worker Manager runs a team of AI workers (Claude sessions) under these limits
 | `T2` | 393K | Compaction threshold when the cache is warm. |
 | `BG_HOLD_MAX` | 30 min | Longest time an idle worker is kept open because one of its in-session background shells is still running. |
 | `PREEMPT` | off | Close the least-recently-used idle worker with context below `T1` at once when all `M` slots are taken and a closed worker has mail (`preempt`, §6). |
+| `SELF_COMPACT` | off | Workers decide themselves when to compact their context, with a `compact_context` tool; not below `minContextTokens` (60K) (`selfCompact`, §7). |
 | `MAX_HOPS` | 20 | Message budget per thread before the thread is escalated to the human. |
 | `BUSY_TIMEOUT` | 60 min | A turn running longer than this is treated as stuck. |
 | `MAX_RETRIES` | 3 | Delivery attempts before a message is marked failed. |
@@ -73,6 +74,7 @@ Validation at startup:
 | `idle_since` | When the current `IDLE` period started. |
 | `turn_started_at` | Used for `BUSY_TIMEOUT`. |
 | `compacting_since` | Set while the SDK reports it is compacting (`system/status` `compacting`), e.g. an auto-compaction mid-turn; cleared by the next status, the compact boundary, the turn's result, or close. Shown only by `awm status`. |
+| `self_compact` | With `request = compact`: the worker asked for it itself, and what its summary should keep (§7). Empty when the human did. |
 | `goal` | The goal set with `awm goal` and its last state (§18), or empty. |
 
 ### Message
@@ -170,7 +172,7 @@ on wake:
           else:
               break                     # no slot; wait for next event (step 3 frees one)
 
-  # 2b. Compactions asked for with awm compact (§7): idle workers in place, closed
+  # 2b. Compactions asked for with awm compact or compact_context (§7): idle workers in place, closed
   #     ones in a free slot or as the one session beyond M
 
   # 3a. Keep caches warm (§20, keepWarm on): a resting worker whose last request is
@@ -285,6 +287,17 @@ You have 2 new messages.
   - It is an API call, so it starts only when a delivery could (budget, outage and power-off pauses). After an outage's pause it may be the probe (§13): the worker's own mail waits behind it, so holding it back until the outage ends could hold both forever.
   - One try: the request is cleared when the compaction ends, well (`compact-done`) or not (`compact-failed`), so a failure does not hold the worker's mail. Any other compaction that finishes meanwhile answers it too. It survives a daemon restart, and `awm attach` or, without a daemon, `awm reset` replaces it.
   - The CLI waits and prints each outcome from the events. With `--no-wait`, or run by a worker (`AWM_WORKER`), it returns at once: a worker's own compaction only starts after the turn that asked for it.
+- **By the worker itself** (`selfCompact`, top level or per worker, off by default; `src/self-compact.ts`). Only the worker knows when it is done with what it has read; the thresholds only know the size. With it on, the worker gets:
+  - a tool `compact_context(keep?, next?)` in its `awm` MCP server,
+  - a prompt section on when to compact (a finished task, a concluded investigation) and when not to (mid-step),
+  - its context size with every delivery ("Your context is about 213K tokens."), since a session does not see its own.
+  - The tool only records the request, as `awm compact` does (`workers.request = compact`, with `workers.self_compact` = `keep`), so everything under *On request* applies: it runs when the turn ends, needs no slot, waits for budget and outage pauses, and is tried once. `keep` goes to `/compact` as its focus text, on one line.
+  - `next` is for a worker that still has work. It is queued at once as mail from `system` to the worker (`kind = continue`). Mail waits while the request is pending, so it arrives right after the compaction, in the same session. It also arrives when the compaction fails, or after a daemon restart. Without `next` the worker closes.
+  - Refused: below `minContextTokens` (little to gain, and it stops a compact-and-continue loop that does no work in between), while a goal is set (§18: its turn does not end until the goal is met), when already asked for, and while another request is pending. A refused call queues nothing.
+  - A turn that ends this way with `next` has not answered the human yet, so its final text is not forwarded as the reply (§11). The human's mail counts for the turn after the compaction.
+  - `T1`, `T2` and idle compaction stay as they are, as the safety net for a worker that never compacts.
+  - Turning it on changes only the shared part of the prompt (§9), so a worker keeps its conversation and gets the new text with its next delivery.
+  - Checked with the real API (2026-12-23): Claude Code takes the focus text, and a worker told to compact midway kept what it named in `keep` and went on from `next`.
 
 ## 8. Closing and background work
 
@@ -324,6 +337,8 @@ Expose it as a custom tool (Agent SDK / MCP) named `send_message`, and also as a
 send_message(to: string, body: string, reply_to?: string) -> message_id
 awm send --to <name> [--reply-to <id>] "<body>"
 ```
+
+With `selfCompact` on, the same server also has `compact_context(keep?, next?)` (§7).
 
 The tool handler is not told which session called it.
 
