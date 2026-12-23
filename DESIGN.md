@@ -74,6 +74,7 @@ Validation at startup:
 | `idle_since` | When the current `IDLE` period started. |
 | `turn_started_at` | Used for `BUSY_TIMEOUT`. |
 | `compacting_since` | Set while the SDK reports it is compacting (`system/status` `compacting`), e.g. an auto-compaction mid-turn; cleared by the next status, the compact boundary, the turn's result, or close. Shown only by `awm status`. |
+| `self_compact_on` | `awm self-compact on\|off`: overrides the config's `selfCompact` (§7). Empty = follow the config. |
 | `self_compact` | With `request = compact`: the worker asked for it itself, and what its summary should keep (§7). Empty when the human did. |
 | `goal` | The goal set with `awm goal` and its last state (§18), or empty. |
 
@@ -297,6 +298,12 @@ You have 2 new messages.
   - A turn that ends this way with `next` has not answered the human yet, so its final text is not forwarded as the reply (§11). The human's mail counts for the turn after the compaction.
   - `T1`, `T2` and idle compaction stay as they are, as the safety net for a worker that never compacts.
   - Turning it on changes only the shared part of the prompt (§9), so a worker keeps its conversation and gets the new text with its next delivery.
+  - **At run time:** `awm self-compact on|off [worker|pool...]` sets `workers.self_compact_on`, which wins over the config until `awm self-compact config` clears it. It is durable, so a restart keeps it. The daemon reads it every tick.
+    - A session's tools and prompt are fixed when it opens. So an open worker whose session has the other setting is closed and resumed at its next delivery (`close` says "self-compact turned on, reopening"), and gets the new instructions with that delivery (§9). While background tasks run, it is not reopened, since closing would stop them; a later delivery does it.
+    - Between the two (`Manager.reopen`) it stays `CLOSING`, keeping its slot, until the old process has saved its cost total in the transcript, at most 3 s. The process writes it as it exits (§14). Resumed 40 ms after `close()`, the session once took the older total as its base, and a $0.02 turn was counted as $0.19 (measured 2026-12-23).
+    - Off does not wait for that: the tool checks the setting at each call and refuses. A compaction already asked for still runs, and its `next` note is delivered.
+    - A worker cannot run the command (`AWM_WORKER`): the switch is the human's.
+    - Switching kept the prompt cache in that test: the first turn after each reopening wrote about 2K tokens of a 30K context.
   - Checked with the real API (2026-12-23): Claude Code takes the focus text, and a worker told to compact midway kept what it named in `keep` and went on from `next`.
 
 ## 8. Closing and background work
@@ -574,7 +581,7 @@ Notes:
 
 ### 15.2 Manager CLI
 
-`awm start`, `awm supervise`, `awm stop`, `awm send` (`--at`/`--in` and `awm scheduled`, §11), `awm job`/`awm jobs` (§8), `awm status`, `awm cost`, `awm context`, `awm inbox`, `awm log`, `awm events`, `awm watch`, `awm attach`, `awm detach`, `awm adopt`, `awm reset` (§11), `awm compact` (§7), `awm shutdown-mode` (§15.5), `awm sync`/`awm relay` (§17), `awm goal` (§18).
+`awm start`, `awm supervise`, `awm stop`, `awm send` (`--at`/`--in` and `awm scheduled`, §11), `awm job`/`awm jobs` (§8), `awm self-compact` (§7), `awm status`, `awm cost`, `awm context`, `awm inbox`, `awm log`, `awm events`, `awm watch`, `awm attach`, `awm detach`, `awm adopt`, `awm reset` (§11), `awm compact` (§7), `awm shutdown-mode` (§15.5), `awm sync`/`awm relay` (§17), `awm goal` (§18).
 
 `awm send` with no `--to` in a terminal shows the workers, pools and the workers peers have listed, and the human picks one with the arrow keys (`src/compose.ts`). With no text, it creates an empty Markdown draft (`<tmp>/awm-send-<time>.md`) and opens it in `$VISUAL`, else `$EDITOR`, else Notepad on Windows and vim elsewhere. When the editor exits, the file's text, trimmed, is the message. An empty draft or a non-zero exit (vim's `:cq`) sends nothing. If `sendMessage` refuses the message, the draft is kept and its path printed, so the text is not lost.
 

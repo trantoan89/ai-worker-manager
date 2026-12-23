@@ -10,7 +10,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 import { adoptSession } from "./adopt.ts";
 import { editMessage, pickTarget, sendTargets } from "./compose.ts";
-import { claudeConfigDir, CLI_PATH, loadConfig, parsePeerAddress, pools, type Config } from "./config.ts";
+import { claudeConfigDir, CLI_PATH, loadConfig, parsePeerAddress, pools, selfCompactFor, type Config } from "./config.ts";
 import { contextReport, parseWhen } from "./context-report.ts";
 import { costReport } from "./cost-report.ts";
 import { duration, ktok, paint, stateLabel, tableLines, usd, type Cell, type Style } from "./format.ts";
@@ -25,6 +25,7 @@ import { CLEAR_GOAL, parseGoal } from "./goal.ts";
 import { sendGoal, sendMessage } from "./messages.ts";
 import { supervise } from "./supervise.ts";
 import { nudgesFor, parseNudgeState, parseTodo, readTodo, todoHash } from "./todo.ts";
+import { syncSelfCompact } from "./self-compact.ts";
 import { startOfToday, Store, type JobRow, type MessageRow, type WorkerRow } from "./store.ts";
 import { printer, watch } from "./watch.ts";
 
@@ -642,6 +643,31 @@ async function main() {
       if (values["no-wait"] || process.env.AWM_WORKER) return;
       console.log("waiting (Ctrl+C stops only the waiting, not the compactions)...");
       if (!(await waitForCompactions(store, asked, since))) process.exitCode = 1;
+      return;
+    }
+
+    case "self-compact": {
+      const [arg, ...names] = args;
+      if (arg) {
+        const value = { on: 1, off: 0, config: null }[arg];
+        if (value === undefined) fail("usage: awm self-compact [on|off|config] [<worker|pool>...]");
+        if (process.env.AWM_WORKER) fail("self-compact is the human's switch; a worker cannot change it");
+        const groups = pools(cfg);
+        const targets = names.length ? names.flatMap((p) => groups.get(p)?.map((m) => m.name) ?? [needWorker(p).name]) : cfg.workers.map((w) => w.name);
+        for (const name of new Set(targets)) {
+          if (store.worker(name)!.self_compact_on === value) continue;
+          store.updateWorker(name, { self_compact_on: value });
+          store.event(name, "self-compact", arg === "config" ? "follows the config again" : `turned ${arg}`);
+        }
+      }
+      syncSelfCompact(store, cfg);
+      const rows: Cell[][] = [["WORKER", "SELF-COMPACT", "SET BY"].map((x): Cell => [x, "bold"])];
+      for (const w of cfg.workers) {
+        const on = selfCompactFor(cfg, w).enabled;
+        rows.push([w.name, [on ? "on" : "off", on ? "green" : "gray"], w.selfCompactOverride === undefined ? "config" : "awm self-compact"]);
+      }
+      console.log(tableLines(rows).join("\n"));
+      if (arg) console.log(paint("gray", daemonAlive(store) ? "Off applies at once, on from a worker's next delivery." : "No daemon is running: it applies when it starts."));
       return;
     }
 

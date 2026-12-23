@@ -290,6 +290,7 @@ export class Harness {
       log: (line) => this.logs.push(line),
       tickMs: 10,
       compactTimeoutMs: 2_000,
+      closeSettleMs: 50,
       interruptGraceMs: 150,
       shutdownWaitMs: 1_000,
       retryBaseMs: 30,

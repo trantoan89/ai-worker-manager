@@ -50,6 +50,8 @@ export interface WorkerRow {
    * keep ("" = nothing in particular). Means nothing without that request.
    */
   self_compact: string | null;
+  /** `awm self-compact on|off` for this worker: 1 or 0, over the config's `selfCompact`; null = follow the config. */
+  self_compact_on: number | null;
 }
 
 /** One finished turn (including /compact turns) and what it cost. */
@@ -190,6 +192,7 @@ const WORKER_COLUMNS = new Set([
   "compacting_since",
   "goal",
   "self_compact",
+  "self_compact_on",
 ]);
 
 /** Local midnight of the current day, in ms. */
@@ -315,6 +318,7 @@ export class Store {
     if (!cols.some((c) => c.name === "compacting_since")) this.db.exec("ALTER TABLE workers ADD COLUMN compacting_since INTEGER");
     if (!cols.some((c) => c.name === "goal")) this.db.exec("ALTER TABLE workers ADD COLUMN goal TEXT");
     if (!cols.some((c) => c.name === "self_compact")) this.db.exec("ALTER TABLE workers ADD COLUMN self_compact TEXT");
+    if (!cols.some((c) => c.name === "self_compact_on")) this.db.exec("ALTER TABLE workers ADD COLUMN self_compact_on INTEGER");
     const mcols = this.db.prepare("PRAGMA table_info(messages)").all() as unknown as { name: string }[];
     if (!mcols.some((c) => c.name === "pool")) this.db.exec("ALTER TABLE messages ADD COLUMN pool TEXT");
     if (!mcols.some((c) => c.name === "kind")) this.db.exec("ALTER TABLE messages ADD COLUMN kind TEXT");

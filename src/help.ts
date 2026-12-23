@@ -307,6 +307,23 @@ export const COMMANDS: Command[] = [
     ],
   },
   {
+    name: "self-compact",
+    group: "Sessions",
+    usage: "awm self-compact [on|off|config] [<worker|pool>...]",
+    summary: "Let workers compact their own context, or stop it, at run time",
+    about: [
+      "Sets selfCompact (awm help config) without a daemon restart, for the named workers or all.",
+      "With no argument it prints each worker's setting and where it comes from.",
+    ],
+    args: [
+      ["on", "From its next delivery on, the worker has the compact_context tool. Its session is resumed with it."],
+      ["off", "The tool refuses at once. A compaction already asked for still runs."],
+      ["config", "Follow the config file again."],
+      ["<worker|pool>...", "Default: every worker."],
+    ],
+    notes: ["The setting wins over the config and stays until changed, also after a restart. Only the human can change it."],
+  },
+  {
     name: "shutdown-mode",
     group: "Machine",
     usage: "awm shutdown-mode [on|off]",
@@ -432,7 +449,7 @@ const CONFIG_KEYS: [keyof typeof DEFAULTS | "dailyBudgetUsd" | "shutdownScript" 
   ["bgHoldMaxSec", "Keep an idle worker with running background tasks open up to this long"],
   ["preempt", "At maxOpen, close the least-recently-used idle worker (context < t1) for one with mail"],
   ["keepWarm", "Keep resting workers' prompt caches warm (no slot used); see below. Off by default"],
-  ["selfCompact", "Let workers decide when to compact their own context (compact_context tool); see below. Off by default"],
+  ["selfCompact", "Let workers decide when to compact their own context (compact_context tool); see below. Off by default.\nAt run time: awm self-compact on|off"],
   ["maxHops", "Messages per thread before it is stopped and escalated to the human"],
   ["busyTimeoutSec", "A turn running longer is interrupted and the human told"],
   ["goalTimeoutSec", "The same for a worker with a goal (awm goal), whose turn runs until the goal is met"],

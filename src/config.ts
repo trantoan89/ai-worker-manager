@@ -55,6 +55,8 @@ export interface WorkerConfig {
   keepWarm?: boolean | Partial<KeepWarmConfig>;
   /** Let this worker decide when to compact its context (DESIGN.md §7): true/false, or keys over the top-level `selfCompact`. */
   selfCompact?: boolean | Partial<SelfCompactConfig>;
+  /** Not a config key: `awm self-compact on|off`, copied from the database at run time (`syncSelfCompact`). Wins over `selfCompact`. */
+  selfCompactOverride?: boolean;
   /** Notes/handoff file. Default: <dataDir>/notes/<name>.md */
   notes?: string;
   /**
@@ -243,6 +245,7 @@ export function loadConfig(file = configPath()): Config {
   c.keepWarm = { ...KEEP_WARM_DEFAULTS, ...checkKeepWarm(c.keepWarm, "keepWarm") };
   c.selfCompact = { ...SELF_COMPACT_DEFAULTS, ...checkSelfCompact(c.selfCompact, "selfCompact") };
   for (const w of c.workers) {
+    delete w.selfCompactOverride;
     if (w.selfCompact === null) delete w.selfCompact;
     if (w.selfCompact !== undefined) w.selfCompact = checkSelfCompact(w.selfCompact, `${w.name}: selfCompact`);
     if (w.keepWarm === null) delete w.keepWarm;
@@ -314,10 +317,11 @@ function checkSelfCompact(v: unknown, where: string): Partial<SelfCompactConfig>
   return o as Partial<SelfCompactConfig>;
 }
 
-/** A worker's self-compaction settings: the top-level block, then the worker's own (DESIGN.md §7). */
-export function selfCompactFor(cfg: Pick<Config, "selfCompact">, w: Pick<WorkerConfig, "selfCompact">): SelfCompactConfig {
+/** A worker's self-compaction settings now: the top-level block, then the worker's own, then `awm self-compact` (DESIGN.md §7). */
+export function selfCompactFor(cfg: Pick<Config, "selfCompact">, w: Pick<WorkerConfig, "selfCompact" | "selfCompactOverride">): SelfCompactConfig {
   const own = w.selfCompact;
-  return { ...cfg.selfCompact, ...(typeof own === "boolean" ? { enabled: own } : own) };
+  const c = { ...cfg.selfCompact, ...(typeof own === "boolean" ? { enabled: own } : own) };
+  return w.selfCompactOverride === undefined ? c : { ...c, enabled: w.selfCompactOverride };
 }
 
 /** A worker's keep-warm settings: the top-level block, then the worker's own (DESIGN.md §20). */

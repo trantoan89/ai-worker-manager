@@ -4,6 +4,7 @@
  * only records the request, like `awm compact`; the scheduler compacts once the
  * worker's turn has ended (`Manager.compactRequested`).
  */
+import type { Config } from "./config.ts";
 import { ktok } from "./format.ts";
 import { newId, type Store } from "./store.ts";
 
@@ -18,6 +19,15 @@ export interface SelfCompactConfig {
 }
 
 export const SELF_COMPACT_DEFAULTS: SelfCompactConfig = { enabled: false, minContextTokens: 60_000 };
+
+/** Takes over what `awm self-compact on|off` set in the database; the daemon does it every tick, so no restart is needed. */
+export function syncSelfCompact(store: Store, cfg: Pick<Config, "workers">) {
+  const set = new Map(store.workers().map((r) => [r.name, r.self_compact_on]));
+  for (const w of cfg.workers) {
+    const v = set.get(w.name);
+    w.selfCompactOverride = v == null ? undefined : v === 1;
+  }
+}
 
 /**
  * A worker's own compaction request, made during its turn. `keep`: what the
@@ -37,6 +47,8 @@ export function requestSelfCompact(
   return store.tx(() => {
     const r = store.worker(worker);
     if (!r) return { ok: false, error: `unknown worker ${worker}` };
+    // Turned off while this session was open; the session keeps the tool until it is reopened.
+    if (!cfg.enabled) return { ok: false, error: "compacting your own context has been turned off. Go on with your work; the manager compacts it when needed." };
     if (r.goal) {
       return { ok: false, error: "you are working toward a goal: your turn goes on until it is met, so there is no moment to compact. Go on; a full context is compacted automatically." };
     }

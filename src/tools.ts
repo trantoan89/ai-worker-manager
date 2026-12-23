@@ -14,7 +14,6 @@ export const COMPACT_TOOL = `mcp__${AWM_SERVER}__compact_context`;
  */
 export function awmServer(store: Store, cfg: Config, worker: string, onSent: (to: string) => void) {
   const self = cfg.workers.find((w) => w.name === worker);
-  const compact = self && selfCompactFor(cfg, self);
   return createSdkMcpServer({
     name: AWM_SERVER,
     version: "1.0.0",
@@ -35,8 +34,8 @@ export function awmServer(store: Store, cfg: Config, worker: string, onSent: (to
           return { content: [{ type: "text", text: `Sent. message id=${r.id}` }] };
         },
       ),
-      // Only for a worker that may compact itself (`selfCompact`, DESIGN.md §7).
-      ...(compact?.enabled
+      // Only for a worker that may compact itself (`selfCompact`, DESIGN.md §7). Settings are read at each call: `awm self-compact off` may come meanwhile.
+      ...(self && selfCompactFor(cfg, self).enabled
         ? [
             tool(
               "compact_context",
@@ -46,7 +45,7 @@ export function awmServer(store: Store, cfg: Config, worker: string, onSent: (to
                 next: z.string().optional().describe("If you have work left: what to go on with. You get it as a message right after the compaction. Without it you stop until new mail arrives"),
               },
               async (args) => {
-                const r = requestSelfCompact(store, compact, worker, args);
+                const r = requestSelfCompact(store, selfCompactFor(cfg, self), worker, args);
                 if (!r.ok) return { content: [{ type: "text", text: `Error: ${r.error}` }], isError: true };
                 return { content: [{ type: "text", text: r.text }] };
               },

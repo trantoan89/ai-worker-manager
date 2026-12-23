@@ -27,6 +27,7 @@ import { relayRound, sshTransport, type RelayTransport } from "./peers.ts";
 import { runScript, SHUTDOWN_DELAY_SEC, shutdownCommand, shutdownComputer } from "./power.ts";
 import { newId, startOfToday, type MessageRow, type Store, type TurnKind, type WorkerRow } from "./store.ts";
 import { COMPACT_TOOL, SEND_MESSAGE_TOOL, awmServer } from "./tools.ts";
+import { syncSelfCompact } from "./self-compact.ts";
 import { nudgeBody, nudgesFor, parseNudgeState, parseTodo, readTodo, todoHash, type TodoList } from "./todo.ts";
 import { transcriptFile } from "./watch.ts";
 import { transcriptCost } from "./adopt.ts";
@@ -39,6 +40,8 @@ export interface ManagerDeps {
   notify: Notifier;
   tickMs: number;
   compactTimeoutMs: number;
+  /** Longest wait for a closed session's process to save its cost total before the session is resumed right away (`reopen`). */
+  closeSettleMs: number;
   interruptGraceMs: number;
   shutdownWaitMs: number;
   /** First retry delay after a failed turn or failed open; doubles per failure, capped. */
@@ -104,6 +107,7 @@ const DEFAULT_DEPS: Omit<ManagerDeps, "notify"> = {
   log: (line) => console.log(line),
   tickMs: 1000,
   compactTimeoutMs: 15 * 60_000,
+  closeSettleMs: 3_000, // the SDK kills the process about 2 s after close()
   interruptGraceMs: 60_000,
   shutdownWaitMs: 60_000,
   retryBaseMs: 15_000,
@@ -197,6 +201,8 @@ interface Live {
   prep?: boolean;
   /** Human mail of a turn that ended to compact itself and go on after: still to be answered (`checkHumanReply`). */
   owedReply?: string[];
+  /** Whether the session was opened with the compact_context tool (DESIGN.md §7). */
+  selfCompact: boolean;
 }
 
 /** The scheduler daemon (DESIGN.md §5–§8). */
@@ -262,6 +268,7 @@ export class Manager {
       fs.mkdirSync(w.workdir, { recursive: true });
       fs.mkdirSync(path.dirname(w.notes!), { recursive: true });
     }
+    syncSelfCompact(store, cfg);
     store.setMeta("stop", null);
     store.setMeta("outage", null);
     store.setMeta("power_off", null);
@@ -319,6 +326,7 @@ export class Manager {
     store.setMeta("heartbeat", String(now));
     if (store.getMeta("stop")) this.stopping = true;
     if (this.stopping) return this.shutdown();
+    syncSelfCompact(store, cfg);
 
     // Scheduled messages that are due become mail now, before anything looks at the queues (DESIGN.md §11).
     for (const m of releaseScheduled(store, now)) this.info(m.to_name, "scheduled-due", `${m.id} from ${m.from_name}`);
@@ -357,6 +365,13 @@ export class Manager {
       if (slots <= 0) break;
       const r = rows.get(name);
       if (r?.state === "IDLE" && !r.request && oldest.has(name) && this.ready(live, now) && !skipProbe(name)) {
+        // `awm self-compact` changed since it opened: the tool and the prompt are set at open, so resume it anew;
+        // a later tick delivers. Not while background tasks run (closing would stop them); a later delivery does it.
+        const on = selfCompactFor(cfg, this.workerConfig(name)).enabled;
+        if (on !== live.selfCompact && !live.session.bgTasks.length) {
+          void this.reopen(name, `self-compact turned ${on ? "on" : "off"}, reopening`);
+          continue;
+        }
         slots--;
         void this.deliver(name);
       }
@@ -905,6 +920,7 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
       failuresInRow: 0,
       costBase: resume ? this.resumeCostBase(name, r, resume) : 0,
       lastOutage: null,
+      selfCompact: selfCompactFor(this.cfg, w).enabled,
     });
     this.store.updateWorker(name, { state: "IDLE", idle_since: Date.now(), bg_tasks: 0, compacting_since: null });
     this.info(name, "open", resume ? `resume ${resume}` : "new session");
@@ -922,13 +938,7 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
    */
   private resumeCostBase(name: string, r: WorkerRow, sessionId: string): number {
     const ours = r.session_cost;
-    let saved: number | null = null;
-    try {
-      const file = transcriptFile(claudeConfigDir(this.cfg), this.workerConfig(name).workdir, sessionId);
-      saved = file ? transcriptCost(file) : null;
-    } catch {
-      /* unreadable: keep ours */
-    }
+    const saved = this.savedCost(name, sessionId); // null (none, unreadable): keep ours
     if (saved == null) return ours ?? 0;
     if (ours == null) return saved;
     if (saved < ours) {
@@ -936,6 +946,16 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
       return saved;
     }
     return ours;
+  }
+
+  /** The running total Claude Code last saved in the session's transcript; null if there is none. */
+  private savedCost(name: string, sessionId: string): number | null {
+    try {
+      const file = transcriptFile(claudeConfigDir(this.cfg), this.workerConfig(name).workdir, sessionId);
+      return file ? transcriptCost(file) : null;
+    } catch {
+      return null;
+    }
   }
 
   private async deliver(name: string) {
@@ -993,7 +1013,7 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
         }
       } else {
         // A worker that decides when to compact is told its size (after a compaction just now: the new one).
-        const size = selfCompactFor(this.cfg, this.workerConfig(name)).enabled ? this.store.worker(name)?.context_tokens : null;
+        const size = live.selfCompact && selfCompactFor(this.cfg, this.workerConfig(name)).enabled ? this.store.worker(name)?.context_tokens : null;
         s.send(formatBatch(msgs, live.preface, size ?? undefined));
       }
       live.preface = undefined;
@@ -1273,7 +1293,26 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
     }
   }
 
-  private async closeWorker(name: string, reason: string) {
+  /**
+   * Closes an idle worker and resumes its session at once, keeping its slot. Its
+   * process writes the cost total to the transcript as it exits; resumed before
+   * that, the total read there would be too low and the session's last turns
+   * counted twice (`resumeCostBase`). So it stays CLOSING until the total is
+   * there, at most closeSettleMs.
+   */
+  private async reopen(name: string, reason: string) {
+    await this.closeWorker(name, reason, async () => {
+      const r = this.store.worker(name);
+      if (!r?.session_id || !r.session_cost) return;
+      const until = Date.now() + this.deps.closeSettleMs;
+      while ((this.savedCost(name, r.session_id) ?? 0) < r.session_cost - 1e-9 && Date.now() < until) await sleep(50);
+    });
+    if (!this.stopping && !this.store.worker(name)?.request) this.open(name);
+    this.kick();
+  }
+
+  /** `settle`: awaited before the worker counts as closed (`reopen`). */
+  private async closeWorker(name: string, reason: string, settle?: () => Promise<void>) {
     const live = this.live.get(name);
     if (!live || live.closing) return;
     live.closing = true;
@@ -1290,6 +1329,7 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
     });
     s.close();
     if (live.inFlight) this.finishDelivery(name, false, `closed: ${reason}`);
+    if (settle) await settle();
     this.live.delete(name);
     this.store.updateWorker(name, { state: "CLOSED", bg_tasks: 0, turn_started_at: null, compacting_since: null });
     this.info(name, "close", reason);
@@ -1508,7 +1548,7 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
     clearInterval(this.timer);
     this.info(null, "stopping", "waiting for running turns");
     const until = Date.now() + this.deps.shutdownWaitMs;
-    const busy = () => [...this.live.values()].some((l) => l.inFlight || l.compacting) || [...this.links.values()].some((l) => l.running);
+    const busy = () => [...this.live.values()].some((l) => l.inFlight || l.compacting || l.closing) || [...this.links.values()].some((l) => l.running);
     while (busy() && Date.now() < until) await sleep(Math.min(500, this.deps.tickMs * 5));
     for (const name of [...this.live.keys()]) await this.closeWorker(name, "shutdown");
     this.proxy?.stop();
