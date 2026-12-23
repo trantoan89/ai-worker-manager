@@ -58,6 +58,7 @@ Add `bin/` to your PATH, or call `bin/awm` (bash) or `bin\awm.cmd` (cmd/PowerShe
 | `awm events [<worker>] [-n 40]` | Manager event log: open, close, deliver, compact, failures. |
 | `awm attach <worker> [--interrupt]` | Take over a worker's session. Prints the `claude --resume` command to run. |
 | `awm detach <worker>` | Give the worker back to the manager. |
+| `awm compact <worker\|pool>... [--no-wait]`, `awm compact --all` | Compact the context of one or more workers now, whatever its size, and print the size before and after. A busy worker is compacted when its turn ends; an idle or closed one at once, then closed. Needs the daemon. With a cold cache it reads the whole context at full price. |
 | `awm adopt <worker> <session-id> [--force]` | Make a session you started in Claude Code the worker's session (daemon stopped). The worker's `workdir` must be the directory the session was started in. Its earlier spend is not counted. |
 | `awm supervise` | Run the daemon and restart it after a crash; output goes to `<dataDir>/logs/awm.log`. |
 | `awm shutdown-mode [on\|off]` | Shut the computer down (60 s countdown, cancel with `shutdown /a`) once the workers have finished and are all closed with no mail waiting and no `awm job` running. It fires once, then turns itself off. With no argument it prints the current setting. To run something first (backup, push, report), set `"shutdownScript"` in the config: a command line run from the config's directory, killed after `"shutdownScriptTimeoutSec"` (default 30); the computer shuts down even if it fails. |

@@ -375,6 +375,9 @@ export class Manager {
       if (this.open(w.name)) void this.deliver(w.name);
     }
 
+    // Compactions asked for with `awm compact`: after the deliveries, so mail gets the slots (and an outage's probe) first.
+    this.compactRequested(now, slots);
+
     // Keep resting workers' caches warm (DESIGN.md §20), only while new API calls may start
     // (slots is Infinity only when no pause or outage holds them back). Before step 3, so
     // idle compaction sees which caches keep-warm holds.
@@ -963,7 +966,7 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
 
       if (tokens >= limit) {
         live.compacting = true;
-        await this.compact(name, live, tokens, `${warm ? "T2" : "T1"} (${limit}), cache ${warm ? "warm" : "cold"}`);
+        await this.compact(name, live, tokens, `>= ${warm ? "T2" : "T1"} (${limit}), cache ${warm ? "warm" : "cold"}`);
         this.store.updateWorker(name, { state: "BUSY" });
       }
 
@@ -1004,12 +1007,12 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
   /**
    * Sends /compact and waits for its result. The caller sets `live.compacting`
    * synchronously, before its first await. Throws if the compaction did not
-   * finish or failed.
+   * finish or failed. Success also answers a pending `awm compact`.
    */
   private async compact(name: string, live: Live, tokens: number, why: string) {
     const s = live.session;
     this.store.updateWorker(name, { state: "COMPACTING" });
-    this.info(name, "compact-start", `${tokens} tokens >= ${why}`);
+    this.info(name, "compact-start", `${tokens} tokens ${why}`);
     s.send("/compact");
     const cr = await s.nextResult(this.deps.compactTimeoutMs);
     live.compacting = false;
@@ -1018,6 +1021,7 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
     const after = await s.contextTokens();
     this.store.updateWorker(name, { context_tokens: after ?? null, last_api_time: this.apiTime(name, s) });
     this.info(name, "compact-done", `${tokens} -> ${after ?? "?"} tokens`);
+    this.store.clearRequest(name, "compact"); // after the event: `awm compact` reads it once the request is gone
   }
 
   /**
@@ -1029,18 +1033,21 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
    * as soon as it is idle, warm, instead of keeping the big context warm. Then it is closed: holding the slot
    * for the small compacted context's cache is not worth it. It stays open when
    * mail arrived meanwhile (delivered next, warm) or background tasks run
-   * (closing would stop them; step 3 closes it as usual).
+   * (closing would stop them; step 3 closes it as usual). `at = "request"`
+   * (`awm compact`): the same, whatever the context size.
    */
-  private async compactIdle(name: string, lastApi: number, at: "T1" | "T2" = "T1") {
+  private async compactIdle(name: string, lastApi: number, at: "T1" | "T2" | "request" = "T1") {
     const live = this.live.get(name);
     if (!live) return;
     const s = live.session;
-    const limit = at === "T2" ? this.cfg.t2 : this.cfg.t1;
+    const asked = at === "request";
+    const limit = asked ? 0 : at === "T2" ? this.cfg.t2 : this.cfg.t1;
+    let failed = false;
     // Claim synchronously, before the first await.
     live.compacting = true;
     live.idleCompactFor = lastApi;
     this.store.updateWorker(name, { state: "COMPACTING" });
-    let reason = at === "T2" ? "compacted while idle, over T2" : "compacted while idle, before the cache expired";
+    let reason = asked ? "compacted on request" : at === "T2" ? "compacted while idle, over T2" : "compacted while idle, before the cache expired";
     try {
       const tokens = (await s.contextTokens()) ?? this.store.worker(name)?.context_tokens ?? 0;
       if (tokens < limit) {
@@ -1053,17 +1060,19 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
         return;
       }
       const left = Math.max(0, Math.round((lastApi + this.cfg.cacheTtlSec * 1000 - Date.now()) / 1000));
-      await this.compact(name, live, tokens, `${at} (${limit}), idle, cache expires in ${left} s${live.extra ? ", opened beyond M" : ""}`);
+      const why = asked ? "on request (awm compact)" : `>= ${at} (${limit})`;
+      await this.compact(name, live, tokens, `${why}, idle, ${asked && !left ? "cache cold" : `cache expires in ${left} s`}${live.extra ? ", opened beyond M" : ""}`);
     } catch (e) {
       live.compacting = false;
       // The failed attempt may have moved the session's last API time: tried once per idle period all the same.
       live.idleCompactFor = Math.max(lastApi, this.apiTime(name, s) ?? 0);
-      reason = "idle compaction failed";
+      failed = true;
+      reason = asked ? "requested compaction failed" : "idle compaction failed";
       this.compactFailed.add(name);
       this.info(name, "compact-failed", String((e as Error)?.message ?? e));
+      this.store.clearRequest(name, "compact"); // one try per request
     }
     if (this.live.get(name) !== live || live.closing || s.ended) return;
-    const failed = reason === "idle compaction failed";
     // After a success, fresh mail is delivered on the warm compacted context; after a
     // failure the session's state is unknown, so close it anyway (the mail reopens it).
     // A session opened beyond M always closes: its mail reopens it through a slot.
@@ -1442,6 +1451,7 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
         if (this.store.dropSession(r.name)) this.info(r.name, "reset", `session ${sid ?? "-"} dropped; the next one starts from the notes file`);
         continue;
       }
+      if (r.request === "compact") continue; // an API call: step() starts it when one may start (compactRequested)
       // attach / attach-interrupt
       const live = this.live.get(r.name);
       if (!r.session_id && !live?.session.sessionId) {
@@ -1674,25 +1684,66 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
    * one it is opened anyway, beyond M (`Live.extra`): one such session at a
    * time, not counted in openCount (so it delays no one), and closed right
    * after the compaction even if mail came meanwhile. Also used for a closed
-   * worker still warm that keep-warm does not hold (`compactWarmClosed`).
+   * worker still warm that keep-warm does not hold (`compactWarmClosed`), and
+   * for `awm compact` (`at = "request"`: any size, warm or cold).
    */
-  private compactClosed(name: string, r: WorkerRow, lastApi: number, at: "T1" | "T2" = "T1"): boolean {
+  private compactClosed(name: string, r: WorkerRow, lastApi: number, at: "T1" | "T2" | "request" = "T1"): boolean {
     const { cfg, store } = this;
-    if (r.state !== "CLOSED" || !r.session_id || (r.context_tokens ?? 0) < (at === "T2" ? cfg.t2 : cfg.t1)) return false;
+    const limit = at === "request" ? 0 : at === "T2" ? cfg.t2 : cfg.t1;
+    if (r.state !== "CLOSED" || (r.context_tokens ?? 0) < limit) return false;
     if ((this.openBackoff.get(name)?.until ?? 0) > Date.now()) return false;
     const oldest = store.oldestQueued();
     const configured = new Set(cfg.workers.map((w) => w.name));
-    const waiting = store.workers().some((w) => configured.has(w.name) && w.state === "CLOSED" && oldest.has(w.name));
+    // Its own mail does not count, nor that of a worker with a request (not opened for mail now).
+    const waiting = store.workers().some((w) => w.name !== name && configured.has(w.name) && w.state === "CLOSED" && !w.request && oldest.has(w.name));
     const extra = waiting || this.openCount() >= cfg.maxOpen;
     if (extra && [...this.live.values()].some((l) => l.extra)) return false;
-    // open() would start a fresh session here (no transcript, own instructions changed): nothing to compact.
-    const own = (h: string | null) => h?.split(":")[0];
-    if (!transcriptExists(cfg, r.session_id)) return false;
-    if (r.prompt_hash && own(r.prompt_hash) !== own(promptHash(cfg, this.workerConfig(name)))) return false;
+    if (!this.wouldResume(name, r)) return false;
     if (!this.open(name)) return false;
     if (extra) this.live.get(name)!.extra = true;
     void this.compactIdle(name, lastApi, at);
     return true;
+  }
+
+  /** open() would resume this session. Otherwise (no session or transcript, own instructions changed) it starts fresh: nothing to compact. */
+  private wouldResume(name: string, r: WorkerRow): boolean {
+    if (!r.session_id || !transcriptExists(this.cfg, r.session_id)) return false;
+    const own = (h: string | null) => h?.split(":")[0];
+    return !r.prompt_hash || own(r.prompt_hash) === own(promptHash(this.cfg, this.workerConfig(name)));
+  }
+
+  /**
+   * Starts the compactions asked for with `awm compact` (DESIGN.md §7), at most
+   * `slots` of them: they are API calls, held back like deliveries. An idle
+   * worker is compacted in place, a closed one through `compactClosed` (a free
+   * slot, else the one session beyond M; without either it waits for a later
+   * tick), a busy one after its turn: it gets no mail while the request is
+   * pending. The request is cleared when the compaction ends, well or not.
+   */
+  private compactRequested(now: number, slots: number) {
+    for (const { name } of this.cfg.workers) {
+      if (slots <= 0) return;
+      const r = this.store.worker(name);
+      if (r?.request !== "compact") continue;
+      const live = this.live.get(name);
+      if (live) {
+        if (r.state !== "IDLE" || !this.ready(live, now)) continue;
+        slots--;
+        void this.compactIdle(name, this.apiTime(name, live.session) ?? 0, "request");
+        continue;
+      }
+      if (r.state !== "CLOSED" || (this.openBackoff.get(name)?.until ?? 0) > now) continue;
+      if (!this.wouldResume(name, r)) {
+        this.info(name, "compact-skipped", "no session to resume: its next one starts fresh");
+        this.store.clearRequest(name, "compact");
+      } else if (this.compactClosed(name, r, r.last_api_time ?? 0, "request")) {
+        slots--;
+      } else if ((this.openBackoff.get(name)?.until ?? 0) > now) {
+        // The session did not open just now (open-failed): one try per request.
+        this.info(name, "compact-failed", "the session could not be opened");
+        this.store.clearRequest(name, "compact");
+      }
+    }
   }
 
   /**

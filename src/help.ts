@@ -283,6 +283,29 @@ export const COMMANDS: Command[] = [
     notes: ["Refused while the worker is attached or another request for it is pending."],
   },
   {
+    name: "compact",
+    group: "Sessions",
+    usage: "awm compact <worker|pool>... [--no-wait] | awm compact --all [--no-wait]",
+    summary: "Compact the context of one or more workers now",
+    about: [
+      "Runs /compact in each worker's session, whatever its context size (t1/t2 do not matter).",
+      "An idle worker is compacted at once and then closed, unless it has mail or background tasks.",
+      "A closed one is opened for it, in a free slot or else one at a time beyond maxOpen. A busy one",
+      "is compacted when its turn ends. A worker gets no new mail until its compaction has ended.",
+      "Prints each worker's context size before and after.",
+    ],
+    args: [
+      ["<worker|pool>...", "One or more names; a pool means all its members."],
+      ["--all, -a", "Every worker that has a session and is not attached."],
+      ["--no-wait", "Return once the compactions are requested. Always so when a worker runs the command."],
+    ],
+    notes: [
+      "Needs the daemon. Each compaction is an API call that reads the whole context, at full price when the",
+      "cache is cold (awm status). It waits while the daily budget or an API outage pauses deliveries.",
+      "It is tried once; a failure is reported and shows in awm events.",
+    ],
+  },
+  {
     name: "shutdown-mode",
     group: "Machine",
     usage: "awm shutdown-mode [on|off]",

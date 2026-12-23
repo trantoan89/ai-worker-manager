@@ -53,6 +53,36 @@ function daemonAlive(store: Store): boolean {
   return Date.now() - hb < HEARTBEAT_STALE_MS;
 }
 
+/**
+ * `awm compact`: waits for the requested compactions and prints how each ended,
+ * from the manager's events after `since` (the newest event id before the requests).
+ */
+async function waitForCompactions(store: Store, names: string[], since: number): Promise<boolean> {
+  const left = new Set(names);
+  let ok = true;
+  while (left.size) {
+    for (const name of left) {
+      const w = store.worker(name)!;
+      if (w.request === "compact") continue;
+      left.delete(name);
+      const e = store.events(50, name).findLast((x) => x.id > since && /^compact-(done|failed|skipped)$/.test(x.kind));
+      if (e?.kind === "compact-done") console.log(`${name}: compacted, ${e.detail}`);
+      else {
+        ok = false;
+        const why = e ? `${e.kind === "compact-failed" ? "compaction failed" : "not compacted"}: ${e.detail}` : `not compacted: ${w.request ? `replaced by ${w.request}` : `the request was dropped (see: awm events ${name})`}`;
+        console.log(`${name}: ${paint("red", why)}`);
+      }
+    }
+    if (!left.size) break;
+    if (!daemonAlive(store)) {
+      console.log(`the daemon stopped; still requested, done once it runs again: ${[...left].join(", ")}`);
+      return false;
+    }
+    await sleep(500);
+  }
+  return ok;
+}
+
 /** `awm status`: the todo list's items and the reminders sent for it (DESIGN.md §19). */
 function todoLine(cfg: Config, store: Store): string {
   const t = cfg.todo!;
@@ -576,6 +606,42 @@ async function main() {
       const done = await waitFor(store, w.name, (x) => x.request !== "reset", 10_000);
       if (done) console.log(`${w.name}: session ${w.session_id ?? "-"} dropped; its next session starts fresh from its notes file`);
       else console.log(`${w.name} is ${store.worker(w.name)!.state}: it will be reset when its turn ends (see: awm events ${w.name})`);
+      return;
+    }
+
+    case "compact": {
+      const { values, positionals } = parseArgs({ args, allowPositionals: true, options: { all: { type: "boolean", short: "a" }, "no-wait": { type: "boolean" } } });
+      if (!!values.all === !!positionals.length) fail("usage: awm compact <worker|pool>... [--no-wait] | awm compact --all [--no-wait]");
+      const groups = pools(cfg);
+      const names = new Set(values.all ? workerNames : positionals.flatMap((p) => groups.get(p)?.map((m) => m.name) ?? [needWorker(p).name]));
+      if (!daemonAlive(store)) fail("no daemon is running: it does the compaction (awm start)");
+      const since = store.events(1)[0]?.id ?? 0;
+      const asked: string[] = [];
+      for (const name of names) {
+        const w = store.worker(name)!;
+        const why = !w.session_id
+          ? "it has no session yet"
+          : store.requestIfFree(name, "compact")
+            ? null
+            : w.state === "ATTACHED"
+              ? "it is attached (run /compact there, or detach it first)"
+              : `it has a pending ${store.worker(name)?.request ?? "request"}`;
+        if (why) {
+          console.log(`${name}: ${paint("yellow", `skipped: ${why}`)}`);
+          // With --all, workers that cannot be compacted are simply left out.
+          if (!values.all) process.exitCode = 1;
+          continue;
+        }
+        asked.push(name);
+        console.log(`${name}: ${w.context_tokens == null ? "unknown size" : `${ktok(w.context_tokens)} tokens`}, ${w.state === "BUSY" ? "compacted when its turn ends" : "compaction requested"}`);
+      }
+      if (!asked.length) return;
+      if (cfg.dailyBudgetUsd && store.costSince(startOfToday()) >= cfg.dailyBudgetUsd) console.log(paint("yellow", "the daily budget is reached: they start after midnight"));
+      else if (store.getMeta("outage")) console.log(paint("yellow", "the API is unavailable: they start when it can be tried again (see: awm status)"));
+      // A worker must not wait: its own compaction only starts once its turn ends.
+      if (values["no-wait"] || process.env.AWM_WORKER) return;
+      console.log("waiting (Ctrl+C stops only the waiting, not the compactions)...");
+      if (!(await waitForCompactions(store, asked, since))) process.exitCode = 1;
       return;
     }
 

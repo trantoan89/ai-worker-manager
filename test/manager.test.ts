@@ -82,6 +82,8 @@ describe("delivery", () => {
     assert.equal(stateLabel(h.worker("alice")), "IDLE");
     assert.equal(stateLabel({ state: "COMPACTING", request: null, compacting_since: 1 }), "COMPACTING");
     assert.equal(stateLabel({ state: "BUSY", request: "detach", compacting_since: 1 }), "BUSY (compacting, detach)");
+    assert.equal(stateLabel({ state: "BUSY", request: "compact", compacting_since: null }), "BUSY (compact requested)");
+    assert.equal(stateLabel({ state: "COMPACTING", request: "compact", compacting_since: 1 }), "COMPACTING");
   });
 
   test("a worker's send_message reaches the other worker, and replies keep the thread", async () => {
@@ -697,6 +699,153 @@ describe("awm reset", () => {
     h.store.updateWorker("alice", { request: null });
     assert.equal(h.store.dropSession("alice"), true);
     assert.equal(h.worker("alice").session_id, null);
+  });
+});
+
+describe("awm compact", () => {
+  /** A closed worker with a resumable session, below T1 and long cold. */
+  function closed(name: string, tokens = 30_000) {
+    const sid = `s-${name}`;
+    h.writeTranscript(sid);
+    h.tokensBySession.set(sid, tokens);
+    h.store.updateWorker(name, { session_id: sid, context_tokens: tokens });
+  }
+  const compactions = (name: string) => h.sessionsOf(name).flatMap((s) => s.sent).filter((t) => t === "/compact").length;
+
+  test("closed workers below T1 are resumed, compacted and closed", async () => {
+    h = new Harness();
+    closed("alice");
+    closed("bob");
+    h.start();
+    for (const w of ["alice", "bob"]) assert.ok(h.store.requestIfFree(w, "compact"));
+    await h.until(() => h.events("close").length === 2, "both closed again");
+    for (const w of ["alice", "bob"]) {
+      assert.equal(h.session(w).options.resume, `s-${w}`);
+      assert.deepEqual(h.session(w).sent, ["/compact"]);
+      assert.equal(h.worker(w).request, null);
+      assert.equal(h.worker(w).context_tokens, 10_000);
+      assert.match(h.events("compact-start", w)[0].detail!, /30000 tokens on request \(awm compact\), idle, cache cold$/);
+      assert.match(h.events("close", w)[0].detail!, /compacted on request/);
+    }
+  });
+
+  test("an idle worker is compacted in its open session", async () => {
+    h = new Harness().start();
+    const a = h.send("alice", "hi");
+    await h.until(() => h.msg(a).status === "done", "done");
+    assert.ok(h.store.requestIfFree("alice", "compact"));
+    await h.until(() => h.worker("alice").state === "CLOSED", "closed");
+    assert.equal(h.sessionsOf("alice").length, 1);
+    assert.equal(h.session("alice").sent[1], "/compact");
+  });
+
+  test("a busy worker finishes its turn, is compacted once, then gets the mail that waited", async () => {
+    h = new Harness();
+    h.behaviors.set("alice", (s, text) => (text === "/compact" ? s.compact(10_000) : s.turn({ delayMs: 100 })));
+    h.start();
+    const a = h.send("alice", "long task");
+    await h.until(() => h.worker("alice").state === "BUSY", "busy");
+    assert.ok(h.store.requestIfFree("alice", "compact"));
+    const b = h.send("alice", "more");
+    await h.until(() => h.msg(b).status === "done", "second message done");
+    assert.equal(h.msg(a).status, "done");
+    assert.equal(h.sessionsOf("alice").length, 1, "kept open for its mail");
+    const { sent } = h.session("alice");
+    assert.deepEqual([sent.length, sent[1]], [3, "/compact"]);
+  });
+
+  test("with no free slot, closed workers are compacted one at a time beyond M", async () => {
+    h = new Harness({ maxOpen: 1 }, ["alice", "bob", "carol"]);
+    closed("alice");
+    closed("bob");
+    h.behaviors.set("carol", (s) => s.turn({ delayMs: 10_000 }));
+    let most = 0;
+    for (const w of ["alice", "bob"])
+      h.behaviors.set(w, (s) => {
+        most = Math.max(most, h.sessions.filter((x) => !x.ended).length);
+        setTimeout(() => s.compact(10_000), 30);
+      });
+    h.start();
+    h.send("carol", "long task");
+    await h.until(() => h.worker("carol").state === "BUSY", "carol busy");
+    for (const w of ["alice", "bob"]) assert.ok(h.store.requestIfFree(w, "compact"));
+    await h.until(() => h.events("compact-done").length === 2, "both compacted");
+    assert.equal(most, 2, "carol plus one");
+    await h.until(() => h.worker("alice").state === "CLOSED" && h.worker("bob").state === "CLOSED", "closed");
+  });
+
+  test("a failed compaction is not tried again and does not hold the worker's mail", async () => {
+    h = new Harness();
+    closed("alice");
+    h.behaviors.set("alice", (s, text) => s.turn({ subtype: text === "/compact" ? "error_during_execution" : "success" }));
+    h.start();
+    assert.ok(h.store.requestIfFree("alice", "compact"));
+    await h.until(() => h.events("compact-failed", "alice").length === 1, "failed");
+    const a = h.send("alice", "hi");
+    await h.until(() => h.msg(a).status === "done", "mail delivered");
+    assert.equal(compactions("alice"), 1);
+    assert.equal(h.worker("alice").request, null);
+  });
+
+  test("a session that cannot be opened fails the request", async () => {
+    h = new Harness();
+    closed("alice");
+    h.failOpen.add("alice");
+    h.start();
+    assert.ok(h.store.requestIfFree("alice", "compact"));
+    await h.until(() => h.worker("alice").request === null, "request cleared");
+    assert.match(h.events("compact-failed", "alice")[0].detail!, /could not be opened/);
+  });
+
+  test("skipped when the next session would start fresh", async () => {
+    h = new Harness();
+    h.store.updateWorker("alice", { session_id: "transcript-gone", context_tokens: 30_000 });
+    h.start();
+    assert.ok(h.store.requestIfFree("alice", "compact"));
+    await h.until(() => h.events("compact-skipped", "alice").length === 1, "skipped");
+    assert.equal(h.sessions.length, 0);
+    assert.equal(h.worker("alice").request, null);
+  });
+
+  test("waits while the daily budget is reached", async () => {
+    h = new Harness({ dailyBudgetUsd: 0.1 });
+    h.start();
+    const a = h.send("alice", "hi"); // costs 0.25
+    await h.until(() => h.msg(a).status === "done", "done");
+    assert.ok(h.store.requestIfFree("alice", "compact"));
+    await sleep(80);
+    assert.equal(compactions("alice"), 0);
+    assert.equal(h.worker("alice").request, "compact", "still pending");
+  });
+
+  test("during an API outage it serves as the probe, so waiting mail is not stuck behind it", async () => {
+    h = new Harness();
+    let down = true;
+    h.behaviors.set("alice", (s, text) => {
+      if (down) return s.turn({ apiError: { error: "overloaded", status: 529 } });
+      answer(s, text);
+    });
+    h.start();
+    const a = h.send("alice", "hi");
+    await h.until(() => h.events("api-unavailable").length === 1, "outage");
+    assert.ok(h.store.requestIfFree("alice", "compact"));
+    down = false;
+    await h.until(() => h.msg(a).status === "done", "mail delivered");
+    assert.equal(h.events("compact-done", "alice").length, 1);
+    assert.equal(h.events("api-available").length, 1);
+  });
+
+  test("an attach during the compaction waits for it and is kept", async () => {
+    h = new Harness();
+    closed("alice");
+    h.behaviors.set("alice", (s) => void setTimeout(() => s.compact(10_000), 80));
+    h.start();
+    assert.ok(h.store.requestIfFree("alice", "compact"));
+    await h.until(() => h.worker("alice").state === "COMPACTING", "compacting");
+    h.store.updateWorker("alice", { request: "attach" });
+    await h.until(() => h.worker("alice").state === "ATTACHED", "attached");
+    assert.equal(h.events("compact-done", "alice").length, 1);
+    assert.equal(h.store.requestIfFree("alice", "compact"), false, "refused while attached");
   });
 });
 

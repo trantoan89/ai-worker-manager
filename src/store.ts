@@ -9,8 +9,11 @@ export type WorkerState = "CLOSED" | "STARTING" | "IDLE" | "BUSY" | "COMPACTING"
  * scheduled: waits for its `due` time (`awm send --at/--in`, DESIGN.md §11); cancelled: a scheduled one called off.
  */
 export type MessageStatus = "queued" | "in_flight" | "done" | "failed" | "blocked" | "outbound" | "scheduled" | "cancelled";
-/** reset: drop the session, so the next open starts a new one from the notes file (`awm reset`). */
-export type WorkerRequest = "attach" | "attach-interrupt" | "detach" | "reset";
+/**
+ * reset: drop the session, so the next open starts a new one from the notes file (`awm reset`).
+ * compact: compact the session whatever its size (`awm compact`); stays set until the compaction has ended.
+ */
+export type WorkerRequest = "attach" | "attach-interrupt" | "detach" | "reset" | "compact";
 
 export interface WorkerRow {
   name: string;
@@ -350,13 +353,14 @@ export class Store {
 
   /**
    * Forgets a closed worker's session (and the goal set in it): its next open starts a new one. Only
-   * when the worker is CLOSED with no request pending, checked in the same
-   * statement, so a daemon cannot open it in between. Returns whether it did.
+   * when the worker is CLOSED with no request pending (a pending compaction is
+   * dropped with the session), checked in the same statement, so a daemon
+   * cannot open it in between. Returns whether it did.
    */
   dropSession(name: string): boolean {
     const r = this.db
       .prepare(
-        "UPDATE workers SET session_id = NULL, context_tokens = NULL, prompt_hash = NULL, goal = NULL, request = NULL WHERE name = ? AND state = 'CLOSED' AND (request IS NULL OR request = 'reset')",
+        "UPDATE workers SET session_id = NULL, context_tokens = NULL, prompt_hash = NULL, goal = NULL, request = NULL WHERE name = ? AND state = 'CLOSED' AND (request IS NULL OR request IN ('reset', 'compact'))",
       )
       .run(name);
     return Number(r.changes) === 1;
@@ -368,6 +372,11 @@ export class Store {
       .prepare("UPDATE workers SET request = ? WHERE name = ? AND state != 'ATTACHED' AND (request IS NULL OR request = ?)")
       .run(request, name, request);
     return Number(r.changes) === 1;
+  }
+
+  /** Clears `request` if it is still the pending one: another process may have replaced it (`awm attach`). */
+  clearRequest(name: string, request: WorkerRequest) {
+    this.db.prepare("UPDATE workers SET request = NULL WHERE name = ? AND request = ?").run(name, request);
   }
 
   // ------------------------------------------------------------ messages

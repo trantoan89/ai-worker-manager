@@ -48,6 +48,6 @@ export const usd = (n: number) => `$${n.toFixed(2)}`;
 export function stateLabel(w: Pick<WorkerRow, "state" | "request" | "compacting_since">): string {
   const notes: string[] = [];
   if (w.compacting_since && w.state !== "COMPACTING") notes.push("compacting");
-  if (w.request) notes.push(w.request);
+  if (w.request && !(w.request === "compact" && w.state === "COMPACTING")) notes.push(w.request === "compact" ? "compact requested" : w.request);
   return w.state + (notes.length ? ` (${notes.join(", ")})` : "");
 }

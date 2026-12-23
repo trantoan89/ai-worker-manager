@@ -137,7 +137,7 @@ One loop, driven by events. It wakes on:
 - a turn ending,
 - a session finishing opening, closing or compacting,
 - a background shell ending,
-- a timer tick every second, which catches idle timeouts, stuck turns, the end of a retry or outage pause, scheduled messages coming due (§11), and `awm` CLI requests (attach, detach, stop) written to the database.
+- a timer tick every second, which catches idle timeouts, stuck turns, the end of a retry or outage pause, scheduled messages coming due (§11), and `awm` CLI requests (attach, detach, reset, compact, stop) written to the database.
 
 ```
 cacheWarm(w)   = now - w.last_api_time < C - CACHE_MARGIN
@@ -169,6 +169,9 @@ on wake:
               close(v, "preempted for w"); open(w); deliver(w)
           else:
               break                     # no slot; wait for next event (step 3 frees one)
+
+  # 2b. Compactions asked for with awm compact (§7): idle workers in place, closed
+  #     ones in a free slot or as the one session beyond M
 
   # 3a. Keep caches warm (§20, keepWarm on): a resting worker whose last request is
   #     about to leave the cache -> replay it with max_tokens 0 (no slot needed).
@@ -264,7 +267,7 @@ You have 2 new messages.
   - Cost: it is wasted only when the worker never gets mail again (the context read at cache-read price plus the summary's output). Mail days later still benefits, because the session resumes already compacted.
   - The worker closes right after: keeping the slot for a small compacted context's cache is not worth delaying a waiting worker by another `C`. Exceptions: mail arrived during the compaction (delivered next, on the warm compacted context), or a background shell runs (closing would stop it; it closes on the normal schedule).
   - A failed or timed-out idle compaction logs `compact-failed` and closes the worker too (unless a background shell runs); it is tried once per idle period.
-  - It starts only when a delivery could (not during a daily-budget, outage or power-off pause), never for an `ATTACHED` worker or one with a pending attach request. An attach request made during it waits until it ends.
+  - It starts only when a delivery could (not during a daily-budget, outage or power-off pause), never for an `ATTACHED` worker or one with a pending request. An attach request made during it waits until it ends.
   - A human who attaches later sees the compacted conversation.
 - **Over `T2`, right away.** An idle worker with no mail at or over `T2` whose cache is still warm (more than `CACHE_MARGIN` left) is compacted at once, not in the margin, and then closed like any idle compaction (`compactIdle(…, "T2")`, `compact-start` says `T2`, `close` says "compacted while idle, over T2").
   - Why: its next delivery compacts it anyway (warm, it is over `T2`; cold, over `T1`), and so does idle compaction if no mail comes. Waiting only keeps a context that will be thrown away warm, by keep-warm refreshes or by holding the slot. Same cache-read price now as at the delivery, and the next mail starts without the compaction's delay.
@@ -274,7 +277,14 @@ You have 2 new messages.
 - **Closed, but still warm** (`Manager.compactWarmClosed`, each tick just after keep-warm). A closed worker at or over `T1` whose cache is still warm by `workers.last_api_time`, and that keep-warm does not hold, is compacted on that cache like an idle one: at `T1` in the last `CACHE_MARGIN`, at `T2` right away, through `compactClosed` (free slot, else the one session beyond `M`), then closed.
   - Why: `awm stop` closes idle workers as they are, before their idle compaction is due, and keep-warm's stored requests do not survive the restart (§20). Seen on cinecast, 2026-12-13: backend at 326K and qa at 295K were closed by `awm stop` 2 minutes after their last turn, the daemon was started again 17 s later, and nothing compacted them before their caches expired; they would have been compacted cold at their next mail.
   - It also retries a worker whose keep-warm ended without the compaction it should have had (the extra session was in use, team done before any refresh), while its cache lasts.
-  - Same limits as idle compaction: only when a delivery could start, not for a worker with an attach/reset request, not again after a failed idle compaction until a turn succeeds.
+  - Same limits as idle compaction: only when a delivery could start, not for a worker with a request pending, not again after a failed idle compaction until a turn succeeds.
+- **On request** (`awm compact <worker|pool>...` or `--all`, `Manager.compactRequested`). The human compacts workers now, whatever their context size and cache, for example before a new piece of work.
+  - The CLI sets `workers.request = compact` (not for an `ATTACHED` worker, one with another request, or one with no session) and needs the daemon, which holds the sessions. While the request is pending the worker gets no mail.
+  - An `IDLE` worker is compacted in its open session, a `BUSY` one when its turn ends. Both then close like after an idle compaction, or stay open for mail or a background shell. A `CLOSED` one goes through `compactClosed`: a free slot that no other closed worker with mail waits for, else the one session beyond `M`. With neither free, it waits for a later tick, so many closed workers on a full machine are compacted one after another.
+  - A closed worker that would not resume its session (transcript gone, own instructions changed) has nothing to compact: `compact-skipped`.
+  - It is an API call, so it starts only when a delivery could (budget, outage and power-off pauses). After an outage's pause it may be the probe (§13): the worker's own mail waits behind it, so holding it back until the outage ends could hold both forever.
+  - One try: the request is cleared when the compaction ends, well (`compact-done`) or not (`compact-failed`), so a failure does not hold the worker's mail. Any other compaction that finishes meanwhile answers it too. It survives a daemon restart, and `awm attach` or, without a daemon, `awm reset` replaces it.
+  - The CLI waits and prints each outcome from the events. With `--no-wait`, or run by a worker (`AWM_WORKER`), it returns at once: a worker's own compaction only starts after the turn that asked for it.
 
 ## 8. Closing and background work
 
@@ -549,7 +559,7 @@ Notes:
 
 ### 15.2 Manager CLI
 
-`awm start`, `awm supervise`, `awm stop`, `awm send` (`--at`/`--in` and `awm scheduled`, §11), `awm job`/`awm jobs` (§8), `awm status`, `awm cost`, `awm context`, `awm inbox`, `awm log`, `awm events`, `awm watch`, `awm attach`, `awm detach`, `awm adopt`, `awm reset` (§11), `awm shutdown-mode` (§15.5), `awm sync`/`awm relay` (§17), `awm goal` (§18).
+`awm start`, `awm supervise`, `awm stop`, `awm send` (`--at`/`--in` and `awm scheduled`, §11), `awm job`/`awm jobs` (§8), `awm status`, `awm cost`, `awm context`, `awm inbox`, `awm log`, `awm events`, `awm watch`, `awm attach`, `awm detach`, `awm adopt`, `awm reset` (§11), `awm compact` (§7), `awm shutdown-mode` (§15.5), `awm sync`/`awm relay` (§17), `awm goal` (§18).
 
 `awm send` with no `--to` in a terminal shows the workers, pools and the workers peers have listed, and the human picks one with the arrow keys (`src/compose.ts`). With no text, it creates an empty Markdown draft (`<tmp>/awm-send-<time>.md`) and opens it in `$VISUAL`, else `$EDITOR`, else Notepad on Windows and vim elsewhere. When the editor exits, the file's text, trimmed, is the message. An empty draft or a non-zero exit (vim's `:cq`) sends nothing. If `sendMessage` refuses the message, the draft is kept and its path printed, so the text is not lost.
 
@@ -881,7 +891,7 @@ A short prompt sent into the session instead was rejected:
 
 Each tick, just before idle close and idle compaction (§6 step 3, which needs to know which caches keep-warm holds), the manager refreshes a worker whose stored request (or last refresh) started `cacheTtlSec − cacheMarginSec` ago, if all of these hold:
 - New turns may start: no daily budget pause, outage pause or shutdown power-off. A cache that expires during a pause is let go.
-- The worker is closed, or open and idle with nothing in flight (not busy, compacting, closing or attached), and has no attach/reset request. Mail waiting for a slot does not stop it: that worker needs its cache soon.
+- The worker is closed, or open and idle with nothing in flight (not busy, compacting, closing or attached), and has no request pending. Mail waiting for a slot does not stop it: that worker needs its cache soon.
 - The stored request belongs to the worker's current session (`x-claude-code-session-id`, which is the SDK session id). A fresh session (reset, changed prompt, lost transcript) does not start from it.
 - The model's price is known (`PRICES`; event `keep-warm-skip` once per unknown model).
 - Its context (`workers.context_tokens`) is at least `minContextTokens`.
