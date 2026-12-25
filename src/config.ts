@@ -27,8 +27,8 @@ export type WorkerMcpServer = McpStdioServerConfig | McpSSEServerConfig | McpHtt
 export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
 
 /**
- * dontAsk: a worker may use only its allowedTools. bypassPermissions: it may do
- * anything its disallowedTools do not deny (DESIGN.md §12).
+ * dontAsk: a worker may use only its allowedTools, minus its disallowedTools.
+ * bypassPermissions: it may do anything; both lists are ignored (DESIGN.md §12).
  */
 export const PERMISSION_MODES = ["dontAsk", "bypassPermissions"] as const;
 export type WorkerPermissionMode = (typeof PERMISSION_MODES)[number];
@@ -241,12 +241,6 @@ export function loadConfig(file = configPath()): Config {
     }
     if (w.permissionMode === null) delete w.permissionMode;
     if (w.permissionMode !== undefined) checkPermissionMode(w.permissionMode, `${w.name}: permissionMode`);
-    if (w.allowedTools && permissionModeFor(c, w) === "bypassPermissions") {
-      throw new Error(
-        `${w.name}: allowedTools does not limit a worker with permissionMode "bypassPermissions": ` +
-          `remove it (disallowedTools still applies), or set "permissionMode": "dontAsk" for this worker`,
-      );
-    }
     if (w.env === null) delete w.env;
     if (w.env !== undefined) checkEnv(w.env, `${w.name}: env`, true);
     w.workdir = path.resolve(base, w.workdir);

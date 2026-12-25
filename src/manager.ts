@@ -1592,6 +1592,8 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
     const env = workerEnv(cfg, w);
     if (this.proxy && keepWarmFor(cfg, w).enabled) this.routeThroughProxy(w.name, env, settings);
     const permissionMode = permissionModeFor(cfg, w);
+    // The worker's own tool lists count only in dontAsk mode (DESIGN.md §12).
+    const bypass = permissionMode === "bypassPermissions";
     return {
       cwd: w.workdir,
       model,
@@ -1600,14 +1602,14 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
       settings,
       env,
       permissionMode,
-      ...(permissionMode === "bypassPermissions" ? { allowDangerouslySkipPermissions: true } : {}),
+      ...(bypass ? { allowDangerouslySkipPermissions: true } : {}),
       allowedTools: [
-        ...(w.allowedTools ?? DEFAULT_ALLOWED_TOOLS),
+        ...(bypass ? [] : (w.allowedTools ?? DEFAULT_ALLOWED_TOOLS)),
         SEND_MESSAGE_TOOL,
         ...(selfCompactFor(cfg, w).enabled ? [COMPACT_TOOL] : []),
         ...Object.keys(w.mcpServers ?? {}).map((s) => `mcp__${s}`),
       ],
-      disallowedTools: w.disallowedTools ?? [],
+      disallowedTools: bypass ? [] : (w.disallowedTools ?? []),
       additionalDirectories: [path.dirname(w.notes!), ...(todoFile ? [path.dirname(todoFile)] : [])],
       hooks: { PreToolUse: [notesFileHook(w.notes!, todoFile)] },
       mcpServers: { ...w.mcpServers, [AWM_SERVER]: awmServer(this.store, cfg, w.name, () => this.kick()) },

@@ -492,12 +492,12 @@ awm detach planner             # manager: state = CLOSED; queued messages are de
 - Each worker gets its own git worktree, or a clearly owned set of directories, so two workers don't edit the same files at once.
 - Workers run unattended, so a permission prompt would hang a turn forever.
   - By default each worker runs with `permission_mode = "dontAsk"` and a **pre-approved permission allowlist** (`allowed_tools`) for its role.
-  - `disallowed_tools` holds dangerous patterns, which are denied in every mode.
+  - `disallowed_tools` holds dangerous patterns, which are denied even if allowed (not under `bypassPermissions`, below).
   - In `dontAsk`, anything that would prompt is denied instead of waiting.
   - `BUSY_TIMEOUT` catches anything that still hangs.
-- **Workers that may do anything** (`permissionMode: "bypassPermissions"`, top level or per worker; the worker's own value wins; default `dontAsk`). Opt-in, for people who accept the risk: nothing is asked and nothing is denied except `disallowedTools`. Measured in probe t13 (§16.4, test 13): writes outside the `workdir` and under `.claude/` and `.git/` go through.
-  - `allowed_tools` does not limit this mode. So `loadConfig` rejects a worker that has `allowedTools` and ends up in it, also through the top-level key: otherwise a read-only reviewer would silently get full access. Remove its `allowedTools` or give it `"permissionMode": "dontAsk"`.
-  - `disallowed_tools` patterns match the command as written, so they stop accidents, not a worker that runs a script.
+- **Workers that may do anything** (`permissionMode: "bypassPermissions"`, top level or per worker; the worker's own value wins; default `dontAsk`). Opt-in, for people who accept the risk: nothing is asked and nothing is denied. Measured in probe t13 (§16.4, test 13): writes outside the `workdir` and under `.claude/` and `.git/` go through.
+  - awm ignores the worker's `allowedTools` and `disallowedTools` in this mode (`Manager.options`), so the lists can stay in the config while the mode is switched. The SDK itself would ignore only the first: a `disallowedTools` passed to it still denies (§16.4, test 13), so awm passes an empty list.
+  - Set at the top level, the mode also reaches read-only roles; one that must stay limited needs its own `"permissionMode": "dontAsk"`.
   - The system prompt still tells the worker to work only inside its `workdir`. That is an instruction, not a limit.
   - The mode is a process option, like the tool lists (§9): it applies at the next open after a daemon restart, and the session is resumed. It is not part of `prompt_hash`.
   - Claude Code refuses the mode as root on Linux and macOS ("cannot be used with root/sudo privileges"), so the worker's session would fail to open.
