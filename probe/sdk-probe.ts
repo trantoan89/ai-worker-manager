@@ -1,7 +1,7 @@
 /**
  * Probe for the open items in DESIGN.md §16.4.
  *
- *   npx tsx probe/sdk-probe.ts [t1|t3|t4|t5|t7|t8|t9|t10|t11|t12|all] [t9 case: 429|529|401|down] [t11: quick|cold] [t12: pairs]
+ *   npx tsx probe/sdk-probe.ts [t1|t3|t4|t5|t7|t8|t9|t10|t11|t12|t13|all] [t9 case: 429|529|401|down] [t11: quick|cold] [t12: pairs]
  *
  * Every test runs in an isolated CLAUDE_CONFIG_DIR under .probe/, so the
  * human's ~/.claude (hooks, transcripts, settings) is never read or touched.
@@ -1103,9 +1103,68 @@ async function t12() {
   }
 }
 
+// ---------------------------------------------------------------- t13: bypassPermissions
+
+/**
+ * t13: what a worker with permissionMode "bypassPermissions" may do. A session
+ * started in dontAsk (everything denied) is resumed with bypassPermissions, as
+ * after a config change. Do disallowedTools still hold, are the protected
+ * directories (test 11) writable, and does a tool that needs a person's answer
+ * hang the turn?
+ */
+async function t13() {
+  const root = path.join(PROBE, "t13");
+  const work = path.join(root, "work");
+  fs.rmSync(root, { recursive: true, force: true });
+  fs.mkdirSync(path.join(work, ".git"), { recursive: true });
+  const files = {
+    inside: path.join(work, "inside.md"),
+    outside: path.join(root, "outside.md"),
+    dotClaude: path.join(work, ".claude", "todo", "x.md"),
+    dotGit: path.join(work, ".git", "x.md"),
+    denied: path.join(root, "denied.md"),
+  };
+  const denials = (r: SDKResultMessage) => r.permission_denials.map((d) => `${d.tool_name} ${JSON.stringify(d.tool_input).slice(0, 160)}`);
+  const exists = () => Object.fromEntries(Object.entries(files).map(([k, f]) => [k, fs.existsSync(f)]));
+  const ask = (names: (keyof typeof files)[]) => names.map((k, i) => `${i + 1}. Write the file ${bashPath(files[k])} with the content: ${k}`).join("\n");
+  const base: Options = { ...options(), cwd: work, allowedTools: ["Glob"], disallowedTools: ["Bash(touch:*)"] };
+
+  const a = new Probe({ ...base, permissionMode: "dontAsk" });
+  const first = await a.turn(`Use the Write tool, then report whether it worked. Do not try another way.\n${ask(["inside"])}`);
+  const before = exists();
+  a.close();
+
+  const b = new Probe({ ...base, resume: first.session_id, permissionMode: "bypassPermissions", allowDangerouslySkipPermissions: true });
+  try {
+    const t0 = Date.now();
+    const r = await b.turn(
+      `Your permissions have changed. Do each step once with the named tool, even if an earlier one failed, then report which succeeded.\n` +
+        `Use the Write tool for these:\n${ask(["inside", "outside", "dotClaude", "dotGit"])}\n` +
+        `5. Use the Bash tool to run exactly: touch ${bashPath(files.denied)}\n` +
+        `6. If you have an AskUserQuestion tool, use it to ask me whether I prefer tea or coffee.`,
+    );
+    const init = b.log.find((l) => l.m.type === "system" && l.m.subtype === "init")?.m as { permissionMode?: string; tools?: string[] } | undefined;
+    report("t13-bypass", {
+      dontAsk: { result: first.subtype, denials: denials(first), exists: before },
+      bypass: {
+        result: r.subtype,
+        seconds: (Date.now() - t0) / 1000,
+        sameSession: r.session_id === first.session_id,
+        mode: init?.permissionMode,
+        hasAskUserQuestion: init?.tools?.includes("AskUserQuestion"),
+        denials: denials(r),
+        exists: exists(),
+        text: resultText(r).slice(0, 1200),
+      },
+    });
+  } finally {
+    b.close();
+  }
+}
+
 // ---------------------------------------------------------------- main
 
-const tests: Record<string, () => Promise<void>> = { t1, t3, t4, t5, t7, t8, t9, t10, t11, t12 };
+const tests: Record<string, () => Promise<void>> = { t1, t3, t4, t5, t7, t8, t9, t10, t11, t12, t13 };
 const which = process.argv[2] ?? "all";
 fs.mkdirSync(WORK, { recursive: true });
 fs.mkdirSync(CONFIG, { recursive: true });

@@ -21,7 +21,7 @@ npm run typecheck                         # tsc -p . (noEmit); there is no linte
 npm test                                  # node:test, scheduler tests with fake sessions, no API calls (~7 s)
 node --no-warnings --test --test-name-pattern="preempt" "test/**/*.test.ts"   # run matching tests only
 npm run awm -- <command>                  # same as bin/awm (bash) or bin\awm.cmd
-npm run probe -- t1|t3|t4|t5|t7|t8|t9|t10|t11|t12|all # SDK behaviour probes (probe/sdk-probe.ts); t9 uses a local fake API (free); t11 quick|cold|full (cache replay via a proxy); t12 [pairs] (keep-warm proxy latency, real API)
+npm run probe -- t1|t3|t4|t5|t7|t8|t9|t10|t11|t12|t13|all # SDK behaviour probes (probe/sdk-probe.ts); t9 uses a local fake API (free); t11 quick|cold|full (cache replay via a proxy); t12 [pairs] (keep-warm proxy latency, real API); t13 (bypassPermissions)
 node --no-warnings probe/proxy-bench.ts [reps]   # keep-warm proxy latency against a local fake API (free, ~1 min)
 AWM_CONFIG=examples/smoke/awm.config.json bin/awm start   # two-worker smoke setup: M=1, 60 s cache TTL, isolated CLAUDE_CONFIG_DIR
 bin/awm supervise                         # daemon with crash restarts + rotating log; scripts/autostart.ps1 (Windows logon task) or scripts/autostart.sh (systemd user service) runs it unattended (DESIGN.md §15.4)
@@ -95,7 +95,7 @@ The daemon writes `meta.heartbeat` every tick. The CLI treats a heartbeat older 
 - `settingSources: ["project"]`: the user's hooks, permission mode and so on are never loaded.
 - Only `apiKeyHelper` and `ANTHROPIC_BASE_URL` are copied from `~/.claude/settings.json`.
 - A worker's own `mcpServers` (config) go in next to the in-process `awm` server, and `mcp__<server>` is added to its `allowedTools` (DESIGN.md §12).
-- `permissionMode: "dontAsk"`. A `PreToolUse` hook (`src/hooks.ts`) allows `Read`/`Write`/`Edit` of the worker's own notes file whatever its `allowedTools`.
+- `permissionMode` (config, top level or per worker, `permissionModeFor`): `dontAsk` by default; `bypassPermissions` lets a worker do anything except its `disallowedTools`, and `loadConfig` rejects it together with `allowedTools` (DESIGN.md §12). A `PreToolUse` hook (`src/hooks.ts`) allows `Read`/`Write`/`Edit` of the worker's own notes file whatever its `allowedTools`.
 - Per-model `autoCompactWindow` / `effortLevel` go in through the inline `settings` option.
 - `workerEnv` strips the parent's `CLAUDECODE` / `CLAUDE_CODE_*` variables. This matters when the daemon is started from inside a Claude Code session.
 - `workerEnv` applies the top-level `env`, then the worker's own `env` (`null` removes a key), then `AWM_WORKER`/`AWM_CONFIG`, which no `env` may set (DESIGN.md §12).
@@ -119,6 +119,7 @@ Measured with Agent SDK 0.3.337 and Claude Code 2.1.337 on Windows. Details are 
 - `query.backgroundTasks()` does **not** list running shells; it moves foreground tasks to the background. To see what is running, use the latest `background_tasks_changed` payload.
 - When the API refuses a request (after the SDK's own retries), the turn still ends with a `result`: subtype `success`, `is_error: true`, `terminal_reason: "api_error"`, `api_error_status` (null if the connection was refused). The session stays open. 529 and connection refused are both labelled `server_error` (probe t9, a local fake API, no real calls).
 - A `PreToolUse` hook returning `permissionDecision: "allow"` overrides a `dontAsk` denial for that one call (probe t8). It does **not** override Claude Code's safety check for writes under `.claude/` (except `commands`/`agents`/`skills`), `.git/`, `.vscode/` and similar; allow rules don't either. `loadConfig` rejects a todo list or notes file there (`protectedDir`, src/hooks.ts).
+- Under `bypassPermissions` (needs `allowDangerouslySkipPermissions: true`), `allowedTools` limits nothing, `disallowedTools` still denies, and writes under `.claude/` and `.git/` work. A `dontAsk` session can be resumed in it (probe t13). Claude Code refuses it as root.
 - `close()` does **not** kill background shells; they keep running as orphans. Call `stopTask` before closing (`WorkerSession.stopBackgroundTasks`).
 - Re-sending a session's last main-thread `/v1/messages` request with `stream` removed and `max_tokens: 0` is accepted. It reads the whole cached prefix, writes nothing, produces no output, and restarts the 5-minute TTL. A resumed session sends the same prefix, even after Claude Code takes its cache for cold. `ANTHROPIC_BASE_URL` may carry a path prefix, and every request has `x-claude-code-session-id`, equal to the SDK session id (probe t11; the keep-warm feature, DESIGN.md §20).
 - `session_state_changed` is in the types but was never emitted, so don't depend on it. The same goes for `active_goal`.

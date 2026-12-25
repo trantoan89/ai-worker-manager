@@ -26,6 +26,13 @@ export type WorkerMcpServer = McpStdioServerConfig | McpSSEServerConfig | McpHtt
 
 export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
 
+/**
+ * dontAsk: a worker may use only its allowedTools. bypassPermissions: it may do
+ * anything its disallowedTools do not deny (DESIGN.md §12).
+ */
+export const PERMISSION_MODES = ["dontAsk", "bypassPermissions"] as const;
+export type WorkerPermissionMode = (typeof PERMISSION_MODES)[number];
+
 export interface WorkerConfig {
   name: string;
   role: string;
@@ -39,6 +46,8 @@ export interface WorkerConfig {
    * loadConfig reads it into `instructions`. Not together with `instructions`.
    */
   instructionsFile?: string;
+  /** Overrides the top-level `permissionMode`. */
+  permissionMode?: WorkerPermissionMode;
   allowedTools?: string[];
   disallowedTools?: string[];
   /**
@@ -108,6 +117,8 @@ export interface Config {
   dbPath: string;
   model: string;
   effort: Effort;
+  /** What workers may do without their own `permissionMode` (DESIGN.md §12). */
+  permissionMode: WorkerPermissionMode;
   /** M: max open sessions (busy, idle or attached). */
   maxOpen: number;
   /** C: prompt cache lifetime. */
@@ -171,6 +182,7 @@ export const DEFAULTS = {
   dataDir: ".awm",
   model: "claude-opus-5-5",
   effort: "high" as Effort,
+  permissionMode: "dontAsk" as WorkerPermissionMode,
   maxOpen: 3,
   cacheTtlSec: 300,
   cacheMarginSec: 30,
@@ -212,6 +224,8 @@ export function loadConfig(file = configPath()): Config {
   if (c.claudeConfigDir) c.claudeConfigDir = path.resolve(base, c.claudeConfigDir);
 
   checkEnv(c.env, "env", false);
+  c.permissionMode ??= DEFAULTS.permissionMode;
+  checkPermissionMode(c.permissionMode, "permissionMode");
   c.workers = expandPools(c.workers);
   const names = new Set<string>();
   for (const w of c.workers) {
@@ -224,6 +238,14 @@ export function loadConfig(file = configPath()): Config {
       if (!/^[a-z0-9_-]+$/i.test(server)) throw new Error(`${w.name}: invalid MCP server name "${server}"`);
       const ok = spec && typeof spec === "object" && ("command" in spec ? typeof spec.command === "string" : typeof (spec as { url?: unknown }).url === "string");
       if (!ok) throw new Error(`${w.name}: MCP server "${server}" needs a "command" (stdio) or a "url" (http, sse)`);
+    }
+    if (w.permissionMode === null) delete w.permissionMode;
+    if (w.permissionMode !== undefined) checkPermissionMode(w.permissionMode, `${w.name}: permissionMode`);
+    if (w.allowedTools && permissionModeFor(c, w) === "bypassPermissions") {
+      throw new Error(
+        `${w.name}: allowedTools does not limit a worker with permissionMode "bypassPermissions": ` +
+          `remove it (disallowedTools still applies), or set "permissionMode": "dontAsk" for this worker`,
+      );
     }
     if (w.env === null) delete w.env;
     if (w.env !== undefined) checkEnv(w.env, `${w.name}: env`, true);
@@ -279,6 +301,15 @@ export function loadConfig(file = configPath()): Config {
     );
   }
   return c;
+}
+
+function checkPermissionMode(v: unknown, where: string): void {
+  if (!(PERMISSION_MODES as readonly unknown[]).includes(v)) throw new Error(`${where} must be one of ${PERMISSION_MODES.join(", ")}, got ${JSON.stringify(v)}`);
+}
+
+/** A worker's permission mode: its own, else the top-level one (DESIGN.md §12). */
+export function permissionModeFor(cfg: Pick<Config, "permissionMode">, w: Pick<WorkerConfig, "permissionMode">): WorkerPermissionMode {
+  return w.permissionMode ?? cfg.permissionMode;
 }
 
 /** Validates a `keepWarm` block (all keys optional). */

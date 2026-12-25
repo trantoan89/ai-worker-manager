@@ -7,6 +7,7 @@ import {
   claudeConfigDir,
   DEFAULT_ALLOWED_TOOLS,
   keepWarmFor,
+  permissionModeFor,
   pools,
   readUserAuth,
   selfCompactFor,
@@ -1590,6 +1591,7 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
     const todoFile = cfg.todo?.worker === w.name ? cfg.todo.file : undefined;
     const env = workerEnv(cfg, w);
     if (this.proxy && keepWarmFor(cfg, w).enabled) this.routeThroughProxy(w.name, env, settings);
+    const permissionMode = permissionModeFor(cfg, w);
     return {
       cwd: w.workdir,
       model,
@@ -1597,7 +1599,8 @@ ${systemPromptAppend(this.cfg, w, this.peerDirs())}
       settingSources: ["project"],
       settings,
       env,
-      permissionMode: "dontAsk",
+      permissionMode,
+      ...(permissionMode === "bypassPermissions" ? { allowDangerouslySkipPermissions: true } : {}),
       allowedTools: [
         ...(w.allowedTools ?? DEFAULT_ALLOWED_TOOLS),
         SEND_MESSAGE_TOOL,

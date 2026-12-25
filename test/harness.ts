@@ -250,6 +250,7 @@ export class Harness {
       turnHeadroom: 50_000,
       bgHoldMaxSec: 60,
       preempt: false,
+      permissionMode: "dontAsk",
       keepWarm: { enabled: false, minContextTokens: 0 },
       selfCompact: { enabled: false, minContextTokens: 0 },
       maxHops: 20,
